@@ -1,0 +1,296 @@
+package com.allen.televault.data.repository
+
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.StatFs
+import android.provider.OpenableColumns
+import android.provider.MediaStore
+import android.provider.DocumentsContract
+import androidx.work.*
+import androidx.core.net.toUri
+import coil3.SingletonImageLoader
+import com.allen.televault.data.local.*
+import com.allen.televault.data.preferences.VaultPreferences
+import com.allen.televault.domain.model.*
+import com.allen.televault.domain.repository.CloudStorageProvider
+import com.allen.televault.domain.usecase.CloudIndexStore
+import com.allen.televault.domain.usecase.RebuildCloudIndex
+import com.allen.televault.domain.usecase.FindVerifiedDuplicate
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.io.File
+import java.security.MessageDigest
+import java.util.UUID
+import java.util.concurrent.TimeUnit
+import javax.inject.Inject
+import javax.inject.Singleton
+
+@Singleton
+class VaultRepository @Inject constructor(
+    @param:ApplicationContext private val context: Context,
+    val provider: CloudStorageProvider,
+    private val dao: VaultDao,
+    private val preferences: VaultPreferences,
+) {
+    val destination = MutableStateFlow<Destination?>(null)
+    private val operationMutex = Mutex()
+    private val destinationMutex = Mutex()
+    private val transfers get() = WorkManager.getInstance(context)
+
+    suspend fun restoreDestination(): Boolean {
+        destination.value = null
+        val account = provider.currentAccountId()
+        val id = preferences.destination(account)
+        if (id == 0L) return false
+        destination.value = provider.verifyDestination(id)
+        return true
+    }
+    suspend fun selectDestination(id: Long) = destinationMutex.withLock {
+        val account = provider.currentAccountId()
+        val verified = provider.verifyDestination(id)
+        preferences.destination(account, verified.id)
+        preferences.creationPending(account, false)
+        destination.value = verified
+    }
+    suspend fun createDestination() = destinationMutex.withLock {
+        val account = provider.currentAccountId()
+        check(preferences.destination(account) == 0L) { "A storage destination is already configured. Restore it before creating another." }
+        val candidates = provider.discoverDestinations()
+        check(candidates.isEmpty()) { "A TeleVault channel already exists. Choose it from Find existing storage to avoid duplicates." }
+        check(!preferences.creationPending(account)) { "A previous creation attempt has an uncertain result. Find existing storage in Telegram before trying again; automatic channel recreation is disabled." }
+        preferences.creationPending(account, true)
+        val created = provider.createDestination()
+        preferences.destination(account, created.id)
+        preferences.creationPending(account, false)
+        destination.value = created
+    }
+    fun files(account: Long, chat: Long) = dao.observeFiles(account, chat)
+    fun transfers(account: Long) = dao.observeTransfers(account)
+
+    suspend fun queueUpload(uris: List<Uri>) = withContext(Dispatchers.IO) {
+        val account = provider.currentAccountId()
+        val chat = requireNotNull(destination.value) { "Choose a private storage channel in Settings first." }
+        provider.verifyDestination(chat.id)
+        for (uri in uris) {
+            require(uri.scheme == "content") { "Choose a file using Android's file picker." }
+            runCatching { context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+            var name = "Selected file"
+            var size = 0L
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) { name = cursor.getString(0) ?: name; if (!cursor.isNull(1)) size = cursor.getLong(1) }
+            }
+            require(size in 0..FileMetadata.MAX_FILE_SIZE) { "$name exceeds TeleVault's conservative 2 GB per-file limit." }
+            name = safeName(name)
+            val mime = context.contentResolver.getType(uri)?.takeIf { it.length <= 128 && it.contains('/') && it.none(Char::isISOControl) } ?: "application/octet-stream"
+            val transfer = TransferEntity(UUID.randomUUID().toString(), account, chat.id, TransferDirection.UPLOAD.name,
+                name = name, sourceUri = uri.toString(), mimeType = mime, totalBytes = size, originalCreatedAt = originalTimestamp(uri))
+            dao.upsertTransfer(transfer)
+            schedule(transfer.id)
+        }
+    }
+    suspend fun queueDownload(file: CloudFileEntity) {
+        check(provider.currentAccountId() == file.accountId)
+        val transfer = TransferEntity(UUID.randomUUID().toString(), file.accountId, file.chatId, TransferDirection.DOWNLOAD.name,
+            name = file.name, totalBytes = file.size, cloudKey = file.key)
+        dao.upsertTransfer(transfer)
+        schedule(transfer.id)
+    }
+    private suspend fun schedule(id: String) {
+        val prefs = preferences.values.first()
+        val constraints = Constraints.Builder().setRequiredNetworkType(if (prefs.wifiOnly) NetworkType.UNMETERED else NetworkType.CONNECTED)
+            .setRequiresCharging(prefs.chargingOnly).build()
+        val request = OneTimeWorkRequestBuilder<TransferWorker>().setInputData(workDataOf("id" to id))
+            .setConstraints(constraints).setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
+            .addTag("televault-transfer").build()
+        transfers.enqueueUniqueWork(id, ExistingWorkPolicy.KEEP, request)
+    }
+    suspend fun retry(id: String) {
+        val transfer = requireNotNull(dao.transfer(id))
+        check(transfer.accountId == provider.currentAccountId())
+        check(transfer.state in setOf(TransferState.FAILED.name, TransferState.CANCELLED.name))
+        // A send that outlived the process is recovered before another send is considered.
+        if (transfer.direction == TransferDirection.UPLOAD.name && transfer.pendingMessageId != null) {
+            rebuildIndex(transfer.chatId)
+            dao.byMetadataId(transfer.accountId, transfer.chatId, transfer.id)?.let {
+                dao.confirm(it.model(), id, reconciliation = true)
+                return
+            }
+            error("The prior send has an uncertain outcome. Check the approved channel in Telegram and rebuild the index. Select the file again only after confirming it was not uploaded.")
+        }
+        dao.upsertTransfer(transfer.copy(state = TransferState.QUEUED.name, error = null, transferredBytes = 0))
+        schedule(id)
+    }
+    suspend fun cancel(id: String) {
+        val transfer = requireNotNull(dao.transfer(id))
+        check(transfer.accountId == provider.currentAccountId())
+        if (TransferState.valueOf(transfer.state) in TransferRules.terminal) return
+        dao.state(id, TransferState.CANCELLED.name, if (transfer.direction == TransferDirection.UPLOAD.name && transfer.pendingMessageId != null)
+            "Stopped locally. Telegram may already have accepted this upload. Rebuild the cloud index to reconcile it." else null)
+        transfers.cancelUniqueWork(id)
+    }
+    suspend fun logout() {
+        val account = provider.currentAccountId()
+        dao.activeTransfers(account).forEach { cancel(it.id) }
+        provider.logout()
+        destination.value = null
+    }
+
+    suspend fun executeTransfer(id: String): Boolean = operationMutex.withLock {
+        withContext(Dispatchers.IO) {
+            var transfer = requireNotNull(dao.transfer(id))
+            if (transfer.state == TransferState.CANCELLED.name || transfer.state == TransferState.COMPLETED.name) return@withContext
+            try {
+                withTimeout(45_000) { provider.auth.first { it.step !in setOf(AuthStep.STARTING, AuthStep.CLOSING) && (it.step != AuthStep.READY || it.accountId != 0L) } }
+                check(provider.currentAccountId() == transfer.accountId) { "Reconnect the account that queued this transfer." }
+                check(transfer.state == TransferState.QUEUED.name) { "This transfer was interrupted. Rebuild your cloud index before retrying." }
+                state(id, TransferState.PREPARING)
+                if (transfer.direction == TransferDirection.UPLOAD.name) {
+                    transfer = stage(transfer)
+                    val duplicate = dao.duplicate(transfer.accountId, transfer.chatId, requireNotNull(transfer.sha256))
+                    val verifiedDuplicate = FindVerifiedDuplicate(provider).run(transfer.accountId, transfer.chatId, requireNotNull(transfer.sha256), duplicate?.model())
+                    if (verifiedDuplicate != null) { dao.confirm(verifiedDuplicate, id); cleanupStage(transfer); return@withContext }
+                    state(id, TransferState.UPLOADING)
+                    val metadata = FileMetadata(transfer.id, transfer.name, transfer.mimeType, transfer.totalBytes,
+                        transfer.originalCreatedAt, requireNotNull(transfer.sha256))
+                    // Persist intent before invoking TDLib, including the response-loss window.
+                    check(dao.pending(id, Long.MIN_VALUE) == 1) { "Transfer was cancelled before sending." }
+                    val cloud = provider.upload(transfer.chatId, File(requireNotNull(transfer.stagedPath)), metadata,
+                        onProgress = { dao.progress(id, it.coerceAtMost(transfer.totalBytes), transfer.totalBytes) },
+                        onPending = { messageId -> check(dao.pending(id, messageId) == 1) { "Transfer was cancelled after sending. Rebuild your index to reconcile." } })
+                    ensureNotCancelled(id)
+                    state(id, TransferState.VERIFYING)
+                    dao.confirm(cloud, id)
+                    cleanupStage(transfer)
+                } else {
+                    val file = requireNotNull(dao.file(requireNotNull(transfer.cloudKey))) { "Rebuild the cloud index to locate this file." }
+                    state(id, TransferState.DOWNLOADING)
+                    val downloaded = provider.download(file.model()) { dao.progress(id, it.coerceAtMost(file.size), file.size) }
+                    state(id, TransferState.VERIFYING)
+                    require(hash(downloaded) == file.sha256) { "Download verification failed: SHA-256 does not match. This file has not been marked complete." }
+                    ensureNotCancelled(id)
+                    dao.localPath(file.key, downloaded.path)
+                    state(id, TransferState.COMPLETED)
+                }
+            } catch (cancelled: CancellationException) {
+                withContext(NonCancellable) {
+                    val current = dao.transfer(id)
+                    if (current != null && current.state !in TransferRules.terminal.map { it.name })
+                        dao.state(id, TransferState.FAILED.name, "Transfer interrupted. Rebuild the cloud index before retrying; Telegram may have accepted an upload.")
+                }
+                throw cancelled
+            } catch (exception: Exception) {
+                if (dao.transfer(id)?.state != TransferState.CANCELLED.name)
+                    dao.state(id, TransferState.FAILED.name, friendlyError(exception))
+            }
+        }
+        dao.transfer(id)?.state == TransferState.COMPLETED.name
+    }
+
+    private suspend fun state(id: String, next: TransferState) {
+        val current = requireNotNull(dao.transfer(id))
+        TransferRules.requireTransition(TransferState.valueOf(current.state), next)
+        check(dao.transition(id, current.state, next.name) == 1) { "Transfer state changed. It may have been cancelled." }
+    }
+    private fun originalTimestamp(uri: Uri): Long {
+        val fallback = System.currentTimeMillis()
+        return runCatching {
+            val isMedia = uri.authority == MediaStore.AUTHORITY
+            val column = if (isMedia) MediaStore.Images.ImageColumns.DATE_TAKEN else DocumentsContract.Document.COLUMN_LAST_MODIFIED
+            context.contentResolver.query(uri, arrayOf(column), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getLong(0).takeIf { it in 1..(fallback + 86_400_000) } else null
+            } ?: fallback
+        }.getOrDefault(fallback)
+    }
+    private suspend fun ensureNotCancelled(id: String) {
+        currentCoroutineContext().ensureActive()
+        check(dao.transfer(id)?.state != TransferState.CANCELLED.name) { "Transfer was cancelled." }
+    }
+    private suspend fun stage(original: TransferEntity): TransferEntity {
+        val directory = File(context.noBackupFilesDir, "upload_staging/${original.id}").apply { mkdirs() }
+        val file = File(directory, original.name)
+        var total = 0L
+        val digest = MessageDigest.getInstance("SHA-256")
+        try {
+            context.contentResolver.openInputStream(original.sourceUri.toUri()).use { input ->
+                requireNotNull(input) { "Cannot read this file. Choose it again in the file picker." }
+                file.outputStream().use { output ->
+                    val buffer = ByteArray(256 * 1024)
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
+                        val count = input.read(buffer)
+                        if (count < 0) break
+                        total += count
+                        require(total <= FileMetadata.MAX_FILE_SIZE) { "This file exceeds the 2 GB per-file limit." }
+                        require(StatFs(directory.path).availableBytes > count + 32 * 1024 * 1024) { "Not enough free space to prepare this file safely." }
+                        digest.update(buffer, 0, count)
+                        output.write(buffer, 0, count)
+                    }
+                }
+            }
+            require(total > 0) { "Empty files cannot be uploaded in this version." }
+            return original.copy(state = TransferState.PREPARING.name, totalBytes = total, stagedPath = file.path,
+                sha256 = digest.digest().joinToString("") { "%02x".format(it) }).also {
+                check(dao.staged(it.id, it.totalBytes, file.path, requireNotNull(it.sha256)) == 1) { "Transfer was cancelled during preparation." }
+            }
+        } catch (error: Exception) { file.delete(); throw error }
+    }
+    private fun cleanupStage(transfer: TransferEntity) { transfer.stagedPath?.let { File(it).delete() } }
+
+    suspend fun rebuildIndex(chatId: Long = requireNotNull(destination.value).id) = operationMutex.withLock {
+        val account = provider.currentAccountId()
+        check(dao.activeTransfers(account).isEmpty()) { "Wait for active transfers to finish or cancel them before rebuilding the index." }
+        RebuildCloudIndex(provider, object : CloudIndexStore {
+            override suspend fun writePage(files: List<CloudFile>, generation: String) {
+                dao.upsertFiles(files.map { CloudFileEntity.from(it).copy(indexGeneration = generation) })
+            }
+            override suspend fun finish(accountId: Long, chatId: Long, generation: String) {
+                dao.pruneGeneration(accountId, chatId, generation)
+            }
+        }).run(account, chatId)
+        dao.metadata(AppMetadataEntity("last_index_$account:$chatId", System.currentTimeMillis().toString()))
+    }
+    suspend fun delete(file: CloudFileEntity) = operationMutex.withLock {
+        check(provider.currentAccountId() == file.accountId)
+        provider.delete(file.model())
+        dao.deleteFile(file.key)
+    }
+    suspend fun export(file: CloudFileEntity, uri: Uri) = withContext(Dispatchers.IO) {
+        check(provider.currentAccountId() == file.accountId)
+        val path = requireNotNull(dao.file(file.key)?.localPath) { "Download and verify this file before saving a copy." }
+        val local = File(path)
+        check(local.isFile && local.length() == file.size && hash(local) == file.sha256) { "The cached copy is unavailable or changed. Download it again." }
+        require(uri.scheme == "content")
+        context.contentResolver.openOutputStream(uri, "w").use { out ->
+            requireNotNull(out) { "Cannot write to the selected destination." }
+            local.inputStream().use { it.copyTo(out) }
+        }
+    }
+    suspend fun cacheBytes(): Long = withContext(Dispatchers.IO) { context.cacheDir.walkTopDown().filter(File::isFile).sumOf(File::length) }
+    suspend fun clearCache() = withContext(Dispatchers.IO) {
+        check(dao.activeTransfers(provider.auth.value.accountId).isEmpty()) { "Wait for transfers to finish before clearing cache." }
+        SingletonImageLoader.get(context).memoryCache?.clear()
+        SingletonImageLoader.get(context).diskCache?.clear()
+        context.cacheDir.listFiles()?.forEach { it.deleteRecursively() }
+    }
+    companion object {
+        fun safeName(value: String): String = value.replace(Regex("[\\p{Cntrl}/\\\\]"), "_").trim().take(160).takeUnless { it.isBlank() || it in setOf(".", "..") } ?: "file"
+        suspend fun hash(file: File): String = withContext(Dispatchers.IO) {
+            val digest = MessageDigest.getInstance("SHA-256")
+            file.inputStream().use { input ->
+                val buffer = ByteArray(256 * 1024)
+                while (true) { currentCoroutineContext().ensureActive(); val count = input.read(buffer); if (count < 0) break; digest.update(buffer, 0, count) }
+            }
+            digest.digest().joinToString("") { "%02x".format(it) }
+        }
+        fun friendlyError(error: Throwable): String = when (error) {
+            is SecurityException -> "Access to this file expired. Select it again in Android's file picker."
+            is java.io.IOException -> "A file could not be read or written. Check free space and try again."
+            is TimeoutCancellationException -> "The operation timed out. Check your connection and rebuild the cloud index before retrying an upload."
+            else -> error.message?.take(280) ?: "The operation could not be completed. Please retry."
+        }
+    }
+}

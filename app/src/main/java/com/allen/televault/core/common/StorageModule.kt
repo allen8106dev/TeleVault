@@ -1,0 +1,22 @@
+package com.allen.televault.core.common
+
+import android.content.Context
+import androidx.room.Room
+import com.allen.televault.data.local.*
+import com.allen.televault.domain.repository.CloudStorageProvider
+import com.allen.televault.telegram.storage.TelegramStorageProvider
+import dagger.Module
+import dagger.Provides
+import dagger.hilt.InstallIn
+import dagger.hilt.android.qualifiers.ApplicationContext
+import dagger.hilt.components.SingletonComponent
+import javax.inject.Singleton
+
+@Module
+@InstallIn(SingletonComponent::class)
+object StorageModule {
+    @Provides @Singleton fun database(@ApplicationContext context: Context): VaultDatabase =
+        Room.databaseBuilder(context, VaultDatabase::class.java, "televault.db").build()
+    @Provides fun dao(database: VaultDatabase): VaultDao = database.dao()
+    @Provides @Singleton fun provider(real: TelegramStorageProvider): CloudStorageProvider = real
+}

@@ -1,0 +1,3 @@
+# Copy to telegram.properties (ignored by Git). Obtain these at https://my.telegram.org/apps
+TELEGRAM_API_ID=
+TELEGRAM_API_HASH=
