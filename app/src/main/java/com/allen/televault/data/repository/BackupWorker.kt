@@ -22,6 +22,10 @@ class BackupWorker(context: Context, parameters: WorkerParameters) : CoroutineWo
             }
             Result.success()
         } catch (cancelled: CancellationException) { throw cancelled }
-        catch (_: Exception) { if (runAttemptCount < 3) Result.retry() else Result.failure() }
+        catch (_: Exception) {
+            val account = inputData.getLong("account", 0)
+            if (repository.hasKnownCooldown(account)) Result.success()
+            else if (runAttemptCount < 3) Result.retry() else Result.failure()
+        }
     }
 }

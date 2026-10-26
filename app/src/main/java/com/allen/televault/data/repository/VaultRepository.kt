@@ -6,6 +6,8 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.StatFs
+import android.os.SystemClock
+import android.provider.Settings
 import android.provider.OpenableColumns
 import android.provider.MediaStore
 import android.provider.DocumentsContract
@@ -152,12 +154,14 @@ class VaultRepository @Inject constructor(
     fun files(account: Long, chat: Long) = dao.observeFiles(account, chat)
     fun transfers(account: Long) = dao.observeTransfers(account)
 
-    suspend fun queueUpload(uris: List<Uri>) = withContext(Dispatchers.IO) {
+    suspend fun queueUpload(uris: List<Uri>): Int = withContext(Dispatchers.IO) {
         val account = provider.currentAccountId()
         val chat = requireNotNull(destination.value) { "Choose a private storage channel in Settings first." }
         provider.verifyDestination(chat.id)
-        for (uri in uris) {
+        var queued = 0
+        for (uri in uris.distinctBy(Uri::toString)) {
             require(uri.scheme == "content") { "Choose a file using Android's file picker." }
+            if (dao.transferForSource(account, chat.id, uri.toString()) != null) continue
             runCatching { context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
             var name = "Selected file"
             var size = 0L
@@ -171,10 +175,23 @@ class VaultRepository @Inject constructor(
                 name = name, sourceUri = uri.toString(), mimeType = mime, totalBytes = size, originalCreatedAt = originalTimestamp(uri))
             dao.upsertTransfer(transfer)
             schedule(transfer.id)
+            queued++
         }
+        queued
     }
     suspend fun queueDownload(file: CloudFileEntity) {
         check(provider.currentAccountId() == file.accountId)
+        val cached = file.localPath?.let(::File)
+        val hasVerifiedCache = cached != null && cached.isFile && cached.length() == file.size && file.sha256 != null && hash(cached) == file.sha256
+        if (hasVerifiedCache) return
+        val existing = dao.downloadForFile(file.accountId, file.chatId, file.key)
+        if (existing != null) {
+            if (existing.state !in setOf(TransferState.FAILED.name, TransferState.CANCELLED.name, TransferState.COMPLETED.name)) return
+            if (existing.state == TransferState.FAILED.name) {
+                retry(existing.id)
+                return
+            }
+        }
         val transfer = TransferEntity(UUID.randomUUID().toString(), file.accountId, file.chatId, TransferDirection.DOWNLOAD.name,
             name = file.name, totalBytes = file.size, cloudKey = file.key)
         dao.upsertTransfer(transfer)
@@ -246,13 +263,22 @@ class VaultRepository @Inject constructor(
                 state(id, TransferState.PREPARING)
                 if (transfer.direction == TransferDirection.UPLOAD.name) {
                     check(preferences.destination(transfer.accountId) == transfer.chatId) { "The storage destination changed. This upload is suspended." }
-                    val cooldown = dao.metadata("cooldown_${transfer.accountId}")?.value?.toLongOrNull() ?: 0
-                    check(BackupCooldown.canSend(System.currentTimeMillis(), cooldown)) { "Telegram requested a wait. This upload will not be sent until the cooldown expires." }
+                    val cooldownRaw = dao.metadata("cooldown_${transfer.accountId}")?.value
+                    val cooldown = BackupCooldown.deadline(cooldownRaw)
+                    if (cooldown != null) {
+                        val nowWall = System.currentTimeMillis(); val nowElapsed = SystemClock.elapsedRealtime(); val boot = bootCount()
+                        BackupCooldown.rebaseAfterReboot(cooldown, nowWall, nowElapsed, boot)?.let {
+                            dao.metadata(AppMetadataEntity("cooldown_${transfer.accountId}", it))
+                        }
+                        check(BackupCooldown.remainingMillis(cooldown, nowWall, nowElapsed, boot) == 0L) {
+                            "Telegram requested a wait. This upload will resume when the cooldown expires."
+                        }
+                    }
                     beforeUpload()
                     transfer = stage(transfer)
                     val duplicate = dao.duplicate(transfer.accountId, transfer.chatId, requireNotNull(transfer.sha256))
                     val verifiedDuplicate = FindVerifiedDuplicate(provider).run(transfer.accountId, transfer.chatId, requireNotNull(transfer.sha256), duplicate?.model())
-                    if (verifiedDuplicate != null) { dao.confirm(verifiedDuplicate, id); cleanupStage(transfer); return@withContext }
+                    if (verifiedDuplicate != null) { dao.confirm(verifiedDuplicate, id); clearUnknownCooldown(transfer.accountId); cleanupStage(transfer); return@withContext }
                     state(id, TransferState.UPLOADING)
                     val metadata = FileMetadata(transfer.id, transfer.name, transfer.mimeType, transfer.totalBytes,
                         transfer.originalCreatedAt, requireNotNull(transfer.sha256))
@@ -277,6 +303,7 @@ class VaultRepository @Inject constructor(
                     ensureNotCancelled(id)
                     state(id, TransferState.VERIFYING)
                     dao.confirm(cloud, id)
+                    clearUnknownCooldown(transfer.accountId)
                     onUploadConfirmed(transfer.totalBytes)
                     cleanupStage(transfer)
                 } else {
@@ -286,8 +313,11 @@ class VaultRepository @Inject constructor(
                     state(id, TransferState.VERIFYING)
                     require(downloaded.length() == file.size && hash(downloaded) == file.sha256) { "Download verification failed: size or SHA-256 does not match. This file has not been marked complete." }
                     ensureNotCancelled(id)
-                    dao.localPath(file.key, downloaded.path)
+                    val retained = retainVerifiedDownload(file, downloaded)
+                    require(retained.length() == file.size && hash(retained) == file.sha256) { "The retained download failed verification." }
+                    dao.localPath(file.key, retained.path)
                     state(id, TransferState.COMPLETED)
+                    clearUnknownCooldown(transfer.accountId)
                 }
             } catch (cancelled: CancellationException) {
                 withContext(NonCancellable) {
@@ -298,7 +328,11 @@ class VaultRepository @Inject constructor(
                 throw cancelled
             } catch (exception: Exception) {
                 val retryAfter = (exception as? CloudOperationException)?.retryAfterSeconds
-                if (retryAfter != null) dao.metadata(AppMetadataEntity("cooldown_${transfer.accountId}", (System.currentTimeMillis() + retryAfter.coerceIn(1, 604800) * 1000).toString()))
+                if ((exception as? CloudOperationException)?.rateLimited == true) {
+                    val value = retryAfter?.let { BackupCooldown.extend(
+                        dao.metadata("cooldown_${transfer.accountId}")?.value, it, System.currentTimeMillis(), SystemClock.elapsedRealtime(), bootCount()) } ?: "unknown"
+                    dao.metadata(AppMetadataEntity("cooldown_${transfer.accountId}", value))
+                } else clearUnknownCooldown(transfer.accountId)
                 if (dao.candidate(id) != null && dao.transfer(id)?.pendingMessageId == null &&
                     (exception is java.io.IOException || (exception as? CloudOperationException)?.transient == true)) {
                     val attempts = (dao.metadata("attempts_$id")?.value?.toIntOrNull() ?: 0) + 1
@@ -310,6 +344,14 @@ class VaultRepository @Inject constructor(
             }
         }
         dao.transfer(id)?.state == TransferState.COMPLETED.name
+    }
+
+    private fun bootCount(): Int = runCatching {
+        Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT, -1)
+    }.getOrDefault(-1)
+
+    private suspend fun clearUnknownCooldown(account: Long) {
+        if (dao.metadata("cooldown_$account")?.value == "unknown") dao.deleteMetadata("cooldown_$account")
     }
 
     private suspend fun state(id: String, next: TransferState) {
@@ -362,6 +404,27 @@ class VaultRepository @Inject constructor(
     }
     private fun cleanupStage(transfer: TransferEntity) { transfer.stagedPath?.let { File(it).delete() } }
 
+    private suspend fun retainVerifiedDownload(file: CloudFileEntity, source: File): File = withContext(Dispatchers.IO) {
+        val directory = File(context.filesDir, "downloads/${file.accountId}_${file.chatId}_${file.messageId}").apply { check(isDirectory || mkdirs()) }
+        val target = File(directory, safeName(file.name))
+        if (target.isFile && target.length() == file.size && hash(target) == file.sha256) return@withContext target
+        val temporary = File(directory, "${target.name}.partial")
+        try {
+            source.inputStream().use { input ->
+                java.io.FileOutputStream(temporary).use { output ->
+                    input.copyTo(output, 256 * 1024)
+                    output.fd.sync()
+                }
+            }
+            check(temporary.length() == file.size && hash(temporary) == file.sha256) { "The retained download failed verification." }
+            check(temporary.renameTo(target)) { "Could not save the verified download in TeleVault storage." }
+            target
+        } catch (error: Exception) {
+            temporary.delete()
+            throw error
+        }
+    }
+
     suspend fun rebuildIndex(chatId: Long = requireNotNull(destination.value).id) = operationGate.withPermit {
         val account = provider.currentAccountId()
         rebuildLocked(chatId)
@@ -396,6 +459,20 @@ class VaultRepository @Inject constructor(
             requireNotNull(out) { "Cannot write to the selected destination." }
             local.inputStream().use { it.copyTo(out) }
         }
+    }
+    suspend fun open(file: CloudFileEntity) = withContext(Dispatchers.IO) {
+        check(provider.currentAccountId() == file.accountId) { "Reconnect the account that owns this file." }
+        val local = dao.file(file.key)?.localPath?.let(::File)
+        check(local != null && local.isFile && local.length() == file.size && hash(local) == file.sha256) {
+            "Download and verify this file before opening it."
+        }
+        val retained = retainVerifiedDownload(file, local)
+        dao.localPath(file.key, retained.path)
+        val uri = androidx.core.content.FileProvider.getUriForFile(context, "${context.packageName}.files", retained)
+        val intent = Intent(Intent.ACTION_VIEW).setDataAndType(uri, file.mimeType.ifBlank { "application/octet-stream" })
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        try { context.startActivity(Intent.createChooser(intent, "Open ${safeName(file.name)}").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+        catch (_: android.content.ActivityNotFoundException) { error("No installed app can open this file. Save a verified copy to choose another app.") }
     }
     suspend fun cacheBytes(): Long = mediaCache.bytes() + thumbnailCache.bytes()
     suspend fun trimCache() = mediaCache.trim(preferences.values.first().cacheMb * 1024L * 1024)

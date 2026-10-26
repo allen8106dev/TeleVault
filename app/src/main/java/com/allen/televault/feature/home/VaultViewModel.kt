@@ -38,11 +38,14 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
     val devicePhotos = MutableStateFlow<List<DevicePhoto>>(emptyList())
     val cacheBytes = MutableStateFlow(0L)
     val backupPrefs = backup.settings.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), BackupPreferences())
+    val backupCooldown = auth.map { it.accountId }.distinctUntilChanged().flatMapLatest { backup.cooldown(it) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
     private val storageScope = combine(auth, destination) { a, d -> a.accountId to (d?.id ?: 0) }
     val backupCounts = storageScope.flatMapLatest { (a, d) -> backup.counts(a, d) }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), BackupCounts())
     val backupCandidates = storageScope.flatMapLatest { (a, d) -> backup.candidates(a, d) }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
     val backupActivity = storageScope.flatMapLatest { (a, d) -> backup.activity(a, d) }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), "No backup scan yet")
     val backupThroughput = backup.throughput.asStateFlow()
+    fun cooldownRemainingMillis(raw: String?) = backup.cooldownRemainingMillis(raw)
     val lastIndex = storageScope.flatMapLatest { (a, d) -> backup.indexStatus(a, d) }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
     val backupPreview = MutableStateFlow<BackupPreview?>(null)
     val mediaAccess = MutableStateFlow(media.access())
@@ -113,13 +116,17 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
         }
     }
     fun createDestination() = action("Your private TeleVault channel is ready.") { repository.createDestination() }
-    fun upload(uris: List<Uri>) { if (uris.isNotEmpty()) action("Files queued. Progress is in Transfers.") { repository.queueUpload(uris) } }
+    fun upload(uris: List<Uri>) { if (uris.isNotEmpty()) action {
+        val count = repository.queueUpload(uris)
+        message.value = if (count == 0) "These files are already queued or uploaded." else "$count ${if (count == 1) "file" else "files"} queued. Progress is shown in Files and Backup."
+    } }
     fun download(file: CloudFileEntity) = action("Download queued. Save a copy after verification finishes.") { repository.queueDownload(file) }
     fun retry(id: String) = action { repository.retry(id) }
     fun cancel(id: String) = action { repository.cancel(id) }
     fun delete(file: CloudFileEntity) = action("Deleted from your Telegram storage.") { repository.delete(file) }
     fun rebuild() = action("Cloud index rebuilt from verified message metadata.") { repository.rebuildIndex() }
     fun export(file: CloudFileEntity, uri: Uri) = action("Verified copy saved to your chosen location.") { repository.export(file, uri) }
+    fun open(file: CloudFileEntity) = action { repository.open(file) }
     fun theme(value: String) = action { preferences.theme(value) }
     fun wifi(value: Boolean) = action { preferences.wifi(value) }
     fun charging(value: Boolean) = action { preferences.charging(value) }

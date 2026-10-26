@@ -63,7 +63,86 @@ object BackupQueueScheduling {
 
 object BackupCooldown {
     fun canSend(nowMillis: Long, cooldownUntilMillis: Long): Boolean = nowMillis >= cooldownUntilMillis
+    fun resumeDelayMillis(remainingMillis: Long): Long? = remainingMillis.takeIf { it > 0 }
+
+    /** Stored in the existing account cooldown metadata row; old epoch-only values remain readable. */
+    fun encode(seconds: Long, wallNow: Long, elapsedNow: Long, bootCount: Int): String {
+        val duration = seconds.coerceIn(1, 604_800) * 1_000
+        return "v2|${wallNow + duration}|${elapsedNow + duration}|$bootCount|$duration"
+    }
+
+    fun extend(raw: String?, seconds: Long, wallNow: Long, elapsedNow: Long, bootCount: Int): String {
+        val requestedMillis = seconds.coerceIn(1, 604_800) * 1_000
+        val existingMillis = if (raw == "unknown") 0 else deadline(raw)?.let {
+            remainingMillis(it, wallNow, elapsedNow, bootCount)
+        } ?: 0
+        val duration = maxOf(requestedMillis, existingMillis)
+        return encode((duration + 999) / 1_000, wallNow, elapsedNow, bootCount)
+    }
+
+    fun deadline(raw: String?): PersistedBackupCooldown? {
+        if (raw == null) return null
+        val fields = raw.split('|')
+        if (fields.size == 5 && fields[0] == "v2") {
+            val wall = fields[1].toLongOrNull() ?: return null
+            val elapsed = fields[2].toLongOrNull() ?: return null
+            val boot = fields[3].toIntOrNull() ?: return null
+            val duration = fields[4].toLongOrNull()?.coerceAtLeast(0) ?: return null
+            return PersistedBackupCooldown(wall, elapsed, boot, duration)
+        }
+        // Migrate the previously persisted epoch-millis representation in memory.
+        val legacyDeadline = raw.toLongOrNull() ?: return null
+        return PersistedBackupCooldown(legacyDeadline, null, null, 0)
+    }
+
+    fun remainingMillis(state: PersistedBackupCooldown, wallNow: Long, elapsedNow: Long, bootCount: Int): Long {
+        val wallRemaining = state.wallDeadlineMillis - wallNow
+        if (state.bootCount != null && state.bootCount != bootCount && state.durationMillis > 0)
+            return maxOf(wallRemaining, state.durationMillis)
+        val elapsedRemaining = if (state.bootCount == bootCount && state.elapsedDeadlineMillis != null)
+            state.elapsedDeadlineMillis - elapsedNow else 0L
+        return maxOf(wallRemaining, elapsedRemaining, 0L)
+    }
+
+    fun rebaseAfterReboot(state: PersistedBackupCooldown, wallNow: Long, elapsedNow: Long, bootCount: Int): String? =
+        if (state.bootCount != null && state.bootCount != bootCount && state.durationMillis > 0)
+            encode(state.durationMillis / 1_000, wallNow, elapsedNow, bootCount) else null
+
+    fun formatCountdown(remainingMillis: Long): String {
+        val totalSeconds = ((remainingMillis.coerceAtLeast(0) + 999) / 1_000)
+        val hours = totalSeconds / 3_600
+        val minutes = totalSeconds % 3_600 / 60
+        val seconds = totalSeconds % 60
+        return if (hours > 0) "%02d:%02d:%02d".format(hours, minutes, seconds)
+        else "%02d:%02d".format(totalSeconds / 60, seconds)
+    }
+
+    fun cardStatus(raw: String?, remainingMillis: Long?, manuallyPaused: Boolean, operation: String?): String? {
+        if (raw == null || (raw != "unknown" && (remainingMillis ?: 0L) < 0)) return null
+        return when {
+            manuallyPaused -> "Backup is manually paused"
+            raw == "unknown" -> "Waiting for Telegram"
+            remainingMillis == 0L -> "Resuming backup\u2026"
+            operation != null -> "Telegram temporarily limited this $operation"
+            else -> "Uploads temporarily paused"
+        }
+    }
+
+    fun automaticResumeText(raw: String?, remainingMillis: Long?, backupEnabled: Boolean, manuallyPaused: Boolean): String = when {
+        manuallyPaused -> "Automatic resume is off while backup is manually paused."
+        !backupEnabled -> "Automatic backup is off; no backup resume is scheduled."
+        raw == "unknown" -> "Android will retry under its existing schedule; Telegram did not provide a reliable wait time."
+        remainingMillis == 0L -> "The scheduler is checking eligible work. Android may defer uploads."
+        else -> "TeleVault will check eligible work after this wait. Android may defer uploads."
+    }
 }
+
+data class PersistedBackupCooldown(
+    val wallDeadlineMillis: Long,
+    val elapsedDeadlineMillis: Long?,
+    val bootCount: Int?,
+    val durationMillis: Long,
+)
 
 /** One permit preserves the existing serialized Telegram operation path until live benchmarks justify more. */
 class BoundedOperationGate(maxConcurrent: Int = 1) {

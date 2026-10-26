@@ -6,9 +6,9 @@ import kotlinx.coroutines.flow.Flow
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
-@Entity(tableName = "backup_candidates", indices = [Index(value = ["accountId", "chatId"])])
+@Entity(tableName = "backup_candidates", indices = [Index(value = ["accountId", "chatId"]), Index(value = ["accountId", "chatId", "sourceUri"])])
 data class BackupCandidateEntity(@PrimaryKey val id: String, val accountId: Long, val chatId: Long,
-    val sourceUri: String, val size: Long, val modifiedAt: Long)
+    val sourceUri: String, val size: Long, val modifiedAt: Long, val generationModified: Long = 0)
 
 data class BackupCounts(val eligible: Int = 0, val completed: Int = 0, val pending: Int = 0,
     val uploading: Int = 0, val failed: Int = 0, val lastSuccess: Long? = null)
@@ -51,8 +51,27 @@ data class AppMetadataEntity(@PrimaryKey val key: String, val value: String)
 interface VaultDao {
     @Insert(onConflict = OnConflictStrategy.IGNORE) suspend fun insertCandidate(candidate: BackupCandidateEntity): Long
     @Query("SELECT * FROM backup_candidates WHERE id = :id") suspend fun candidate(id: String): BackupCandidateEntity?
-    @Transaction suspend fun discover(candidate: BackupCandidateEntity, transfer: TransferEntity) {
-        if (insertCandidate(candidate) != -1L) upsertTransfer(transfer)
+    @Query("SELECT * FROM backup_candidates WHERE accountId = :account AND chatId = :chat AND sourceUri = :uri ORDER BY generationModified DESC LIMIT 1")
+    suspend fun latestCandidateForUri(account: Long, chat: Long, uri: String): BackupCandidateEntity?
+    @Query("UPDATE backup_candidates SET generationModified = :generation WHERE id = :id")
+    suspend fun updateCandidateGeneration(id: String, generation: Long)
+    @Transaction suspend fun discover(candidate: BackupCandidateEntity, transfer: TransferEntity): Boolean {
+        val previous = latestCandidateForUri(candidate.accountId, candidate.chatId, candidate.sourceUri)
+        if (previous != null) {
+            val previousTransfer = transfer(previous.id)
+            val sameMetadata = previous.size == candidate.size && previous.modifiedAt == candidate.modifiedAt &&
+                previous.sourceUri == transfer.sourceUri && previousTransfer != null && previousTransfer.name == transfer.name &&
+                previousTransfer.mimeType == transfer.mimeType && previousTransfer.originalCreatedAt == transfer.originalCreatedAt
+            if (sameMetadata && previous.generationModified == candidate.generationModified) return false
+            // Upgrade legacy candidates without creating a duplicate queue item on the first full scan.
+            if (sameMetadata && previous.generationModified == 0L && candidate.generationModified > 0L) {
+                updateCandidateGeneration(previous.id, candidate.generationModified)
+                return false
+            }
+        }
+        if (insertCandidate(candidate) == -1L) return false
+        upsertTransfer(transfer)
+        return true
     }
     @Query("SELECT t.* FROM transfers t INNER JOIN backup_candidates b ON b.id = t.id WHERE b.accountId = :account AND b.chatId = :chat AND t.state != 'COMPLETED' AND t.state != 'CANCELLED' ORDER BY CASE WHEN t.state = 'FAILED' THEN 1 ELSE 0 END, t.createdAt LIMIT 100")
     suspend fun backupPending(account: Long, chat: Long): List<TransferEntity>
@@ -79,6 +98,10 @@ interface VaultDao {
     @Query("SELECT * FROM transfers WHERE accountId = :accountId ORDER BY createdAt DESC LIMIT 300")
     fun observeTransfers(accountId: Long): Flow<List<TransferEntity>>
     @Query("SELECT * FROM transfers WHERE id = :id") suspend fun transfer(id: String): TransferEntity?
+    @Query("SELECT * FROM transfers WHERE accountId = :account AND chatId = :chat AND sourceUri = :uri AND state != 'CANCELLED' LIMIT 1")
+    suspend fun transferForSource(account: Long, chat: Long, uri: String): TransferEntity?
+    @Query("SELECT * FROM transfers WHERE accountId = :account AND chatId = :chat AND cloudKey = :cloudKey AND direction = 'DOWNLOAD' AND state != 'CANCELLED' ORDER BY createdAt DESC LIMIT 1")
+    suspend fun downloadForFile(account: Long, chat: Long, cloudKey: String): TransferEntity?
     @Query("SELECT * FROM transfers WHERE accountId = :accountId AND state NOT IN ('COMPLETED', 'FAILED', 'CANCELLED')")
     suspend fun activeTransfers(accountId: Long): List<TransferEntity>
     @Query("SELECT EXISTS(SELECT 1 FROM transfers t LEFT JOIN backup_candidates b ON b.id = t.id WHERE t.accountId = :accountId AND t.direction = 'UPLOAD' AND t.state = 'QUEUED' AND b.id IS NULL)")
@@ -100,6 +123,7 @@ interface VaultDao {
     @Upsert suspend fun backup(record: BackupRecordEntity)
     @Upsert suspend fun metadata(value: AppMetadataEntity)
     @Query("SELECT * FROM app_metadata WHERE `key` = :key") suspend fun metadata(key: String): AppMetadataEntity?
+    @Query("DELETE FROM app_metadata WHERE `key` = :key") suspend fun deleteMetadata(key: String)
     @Transaction suspend fun confirm(file: CloudFile, transferId: String, reconciliation: Boolean = false) {
         val operation = requireNotNull(transfer(transferId))
         check(operation.accountId == file.accountId && operation.chatId == file.chatId)
@@ -112,7 +136,7 @@ interface VaultDao {
     }
 }
 
-@Database(entities = [CloudFileEntity::class, FolderEntity::class, TransferEntity::class, BackupRecordEntity::class, AppMetadataEntity::class, BackupCandidateEntity::class], version = 3, exportSchema = true)
+@Database(entities = [CloudFileEntity::class, FolderEntity::class, TransferEntity::class, BackupRecordEntity::class, AppMetadataEntity::class, BackupCandidateEntity::class], version = 4, exportSchema = true)
 abstract class VaultDatabase : RoomDatabase() {
     abstract fun dao(): VaultDao
     companion object {
@@ -126,6 +150,12 @@ abstract class VaultDatabase : RoomDatabase() {
             override fun migrate(db: SupportSQLiteDatabase) {
                 // Supports the account/destination filter and date ordering used by the gallery.
                 db.execSQL("CREATE INDEX IF NOT EXISTS index_cloud_files_accountId_chatId_createdAt ON cloud_files (accountId, chatId, createdAt)")
+            }
+        }
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE backup_candidates ADD COLUMN generationModified INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_backup_candidates_accountId_chatId_sourceUri ON backup_candidates (accountId, chatId, sourceUri)")
             }
         }
     }

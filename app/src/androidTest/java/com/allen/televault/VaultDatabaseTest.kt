@@ -40,6 +40,17 @@ class VaultDatabaseTest {
         assertEquals("QUEUED", dao.activeTransfers(7).single().state)
         assertTrue(dao.activeTransfers(8).isEmpty())
     }
+    @Test fun pickedUriAndCloudDownloadLookupsAreScopedAndIgnoreCancelledRows() = runBlocking {
+        val uri = "content://provider/document/1"
+        dao.upsertTransfer(TransferEntity("upload", 7, -100, "UPLOAD", name = "report.pdf", sourceUri = uri))
+        dao.upsertTransfer(TransferEntity("cancelled", 7, -100, "UPLOAD", "CANCELLED", "report.pdf", uri))
+        dao.upsertTransfer(TransferEntity("download", 7, -100, "DOWNLOAD", name = "report.pdf", cloudKey = "7:-100:123"))
+        assertEquals("upload", dao.transferForSource(7, -100, uri)?.id)
+        assertNull(dao.transferForSource(8, -100, uri))
+        assertNull(dao.transferForSource(7, -200, uri))
+        assertEquals("download", dao.downloadForFile(7, -100, "7:-100:123")?.id)
+        assertNull(dao.downloadForFile(8, -100, "7:-100:123"))
+    }
     @Test fun cancellationWinsAgainstLateStateTransition() = runBlocking {
         dao.upsertTransfer(TransferEntity("cancel-race", 7, -100, "UPLOAD", "CANCELLED", "Photo.jpg"))
         assertEquals(0, dao.transition("cancel-race", "UPLOADING", "VERIFYING"))
@@ -58,6 +69,28 @@ class VaultDatabaseTest {
         val counts = dao.observeBackupCounts(7, -100).first()
         assertEquals(1, counts.eligible); assertEquals(1, counts.completed)
         assertEquals(0, dao.observeBackupCounts(8, -100).first().eligible)
+    }
+    @Test fun generationUpgradePreservesLegacyCompletionAndQueuesOnlyLaterChanges() = runBlocking {
+        val uri = "content://media/images/legacy"
+        val legacy = BackupCandidateEntity("legacy-id", 7, -100, uri, 42, 100)
+        val completed = TransferEntity("legacy-id", 7, -100, "UPLOAD", "VERIFYING", "Photo.jpg", uri,
+            "image/jpeg", 42, 42, originalCreatedAt = 90)
+        dao.discover(legacy, completed)
+        dao.confirm(file.copy(id = "legacy-id"), "legacy-id")
+
+        val firstGenerationId = "generation-101"
+        val firstGeneration = BackupCandidateEntity(firstGenerationId, 7, -100, uri, 42, 100, 101)
+        val firstTransfer = TransferEntity(firstGenerationId, 7, -100, "UPLOAD", name = "Photo.jpg", sourceUri = uri,
+            mimeType = "image/jpeg", totalBytes = 42, originalCreatedAt = 90)
+        assertFalse(dao.discover(firstGeneration, firstTransfer))
+        assertEquals("COMPLETED", dao.transfer("legacy-id")?.state)
+        assertEquals(101L, dao.candidate("legacy-id")?.generationModified)
+
+        val changedId = "generation-102"
+        assertTrue(dao.discover(firstGeneration.copy(id = changedId, generationModified = 102), firstTransfer.copy(id = changedId)))
+        assertEquals("COMPLETED", dao.transfer("legacy-id")?.state)
+        assertEquals("QUEUED", dao.transfer(changedId)?.state)
+        assertEquals(1, dao.observeBackupCounts(7, -100).first().completed)
     }
     @Test fun candidatesAndTransfersAreCommittedTogetherAndScoped() = runBlocking {
         dao.discover(BackupCandidateEntity("one", 7, -100, "content://media/1", 42, 100),
@@ -91,6 +124,32 @@ class VaultDatabaseTest {
             val record = migrated.dao().observeFiles(7, -100).first().single()
             assertEquals("legacy-id", record.id)
             val index = migrated.openHelper.readableDatabase.query("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'index_cloud_files_accountId_chatId_createdAt'")
+            index.use { assertTrue(it.moveToFirst()) }
+        } finally {
+            migrated.close()
+            InstrumentationRegistry.getInstrumentation().targetContext.deleteDatabase(name)
+        }
+    }
+
+    @Test fun generationCheckpointMigrationPreservesCandidatesTransfersAndCloudConfirmations() = runBlocking {
+        val name = "vault-generation-migration-${UUID.randomUUID()}"
+        val helper = MigrationTestHelper(InstrumentationRegistry.getInstrumentation(), VaultDatabase::class.java)
+        helper.createDatabase(name, 3).apply {
+            execSQL("INSERT INTO backup_candidates (id, accountId, chatId, sourceUri, size, modifiedAt) VALUES ('legacy-candidate', 7, -100, 'content://media/images/1', 42, 100)")
+            execSQL("INSERT INTO transfers (id, accountId, chatId, direction, state, name, sourceUri, mimeType, totalBytes, transferredBytes, cloudKey, createdAt, originalCreatedAt) VALUES ('legacy-candidate', 7, -100, 'UPLOAD', 'COMPLETED', 'Photo.jpg', 'content://media/images/1', 'image/jpeg', 42, 42, '7:-100:123', 101, 100)")
+            execSQL("INSERT INTO cloud_files (`key`, id, accountId, chatId, messageId, telegramFileId, name, mimeType, size, createdAt, uploadedAt, sha256, folder, indexGeneration) VALUES ('7:-100:123', 'legacy-id', 7, -100, 123, 9, 'Photo.jpg', 'image/jpeg', 42, 100, 200, '${"ab".repeat(32)}', '', 'old')")
+            execSQL("INSERT INTO backup_records (id, accountId, chatId, sha256, cloudKey, verifiedAt) VALUES ('7:-100:123', 7, -100, '${"ab".repeat(32)}', '7:-100:123', 200)")
+            close()
+        }
+        val migrated = Room.databaseBuilder(InstrumentationRegistry.getInstrumentation().targetContext, VaultDatabase::class.java, name)
+            .addMigrations(VaultDatabase.MIGRATION_1_2, VaultDatabase.MIGRATION_2_3, VaultDatabase.MIGRATION_3_4).build()
+        try {
+            assertEquals("COMPLETED", migrated.dao().transfer("legacy-candidate")?.state)
+            assertEquals(0L, migrated.dao().candidate("legacy-candidate")?.generationModified)
+            assertEquals("legacy-id", migrated.dao().observeFiles(7, -100).first().single().id)
+            val records = migrated.openHelper.readableDatabase.query("SELECT count(*) FROM backup_records")
+            records.use { assertTrue(it.moveToFirst()); assertEquals(1, it.getInt(0)) }
+            val index = migrated.openHelper.readableDatabase.query("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'index_backup_candidates_accountId_chatId_sourceUri'")
             index.use { assertTrue(it.moveToFirst()) }
         } finally {
             migrated.close()

@@ -25,7 +25,7 @@ class TelegramException(val code: Int, retryAfterSeconds: Long? = null) : CloudO
     code == 400 -> "Telegram could not accept this request. Check your input and try again."
     code == 403 -> "Telegram denied access. Check that you own the private storage channel."
     else -> "Telegram could not finish this request. Please try again."
-}, transient = code == 429 || code >= 500, retryAfterSeconds = retryAfterSeconds ?: if (code == 429) 60 else null)
+}, transient = code == 429 || code >= 500, retryAfterSeconds = retryAfterSeconds, rateLimited = code == 429)
 
 @Singleton
 class TdJsonClient @Inject constructor(@param:ApplicationContext private val context: Context, private val keys: DatabaseKeyStore) {
@@ -72,11 +72,19 @@ class TdJsonClient @Inject constructor(@param:ApplicationContext private val con
 
     suspend fun request(value: JSONObject, timeoutMillis: Long = 60_000): JSONObject {
         check(clientId != 0) { "Telegram is not initialized. Open Settings to connect." }
+        val targetClientId = clientId
         val id = sequence.incrementAndGet().toString()
         val result = CompletableDeferred<JSONObject>()
         requests[id] = result
         try {
-            JsonClient.send(clientId, value.put("@extra", id).toString())
+            val payload = value.put("@extra", id).toString()
+            // JsonClient.send enters native TDLib code. Keep even the synchronous enqueue off
+            // the caller (often Main), so a slow native call cannot freeze an auth action.
+            scope.launch {
+                try { JsonClient.send(targetClientId, payload) }
+                catch (error: Exception) { requests.remove(id)?.completeExceptionally(error) }
+                catch (error: LinkageError) { requests.remove(id)?.completeExceptionally(error) }
+            }
             val response = withTimeout(timeoutMillis) { result.await() }
             if (response.optString("@type") == "error") throw error(response)
             return response

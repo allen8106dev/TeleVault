@@ -1,6 +1,8 @@
 package com.allen.televault.data.repository
 
 import android.content.Context
+import android.os.SystemClock
+import android.provider.Settings
 import androidx.work.*
 import com.allen.televault.data.local.*
 import com.allen.televault.data.preferences.*
@@ -33,7 +35,14 @@ class BackupRepository @Inject constructor(
     fun candidates(account: Long, chat: Long) = dao.observeCandidates(account, chat)
     fun activity(account: Long, chat: Long) = dao.observeMetadata("backup_activity_$account:$chat").map { it?.value ?: "No automatic backup scan yet" }
     fun indexStatus(account: Long, chat: Long) = dao.observeMetadata("last_index_$account:$chat").map { it?.value?.toLongOrNull() }
+    fun cooldown(account: Long) = dao.observeMetadata("cooldown_$account").map { it?.value }.distinctUntilChanged()
+    fun cooldownRemainingMillis(raw: String?): Long? {
+        if (raw == null || raw == "unknown") return null
+        val deadline = BackupCooldown.deadline(raw) ?: return null
+        return BackupCooldown.remainingMillis(deadline, System.currentTimeMillis(), SystemClock.elapsedRealtime(), bootCount())
+    }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     fun start() {
         if (started) return
         started = true
@@ -52,11 +61,32 @@ class BackupRepository @Inject constructor(
                                 .setConstraints(constraints(prefs)).setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
                                 .addTag(TAG).build()
                             work.enqueueUniquePeriodicWork("backup-periodic", ExistingPeriodicWorkPolicy.UPDATE, periodic)
-                            enqueue(backup, prefs, if (previous != null && previous != (backup to prefs)) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP)
+                            val policy = if (previous != null && previous != (backup to prefs)) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP
+                            val wait = cooldownDelay(backup.account)
+                            enqueue(backup, prefs, if (wait != null) ExistingWorkPolicy.REPLACE else policy, wait ?: 0)
                         }
                         previous = backup to prefs
                     } catch (cancelled: CancellationException) { throw cancelled }
                     catch (error: Exception) { status(backup, VaultRepository.friendlyError(error)) }
+                }
+        }
+        scope.launch {
+            combine(settings, preferences.values, vault.provider.auth) { backup, prefs, auth -> Triple(backup, prefs, auth) }
+                .flatMapLatest { (backup, prefs, auth) -> cooldown(backup.account).map { Triple(backup, prefs, auth) to it } }
+                .collect { (state, raw) ->
+                    val (backup, prefs, auth) = state
+                    try {
+                        if (auth.step != AuthStep.READY || auth.accountId != backup.account || !backup.enabled || backup.paused) return@collect
+                        val deadline = BackupCooldown.deadline(raw) ?: return@collect
+                        val rebase = BackupCooldown.rebaseAfterReboot(deadline, System.currentTimeMillis(), SystemClock.elapsedRealtime(), bootCount())
+                        if (rebase != null) {
+                            dao.metadata(AppMetadataEntity("cooldown_${backup.account}", rebase))
+                            return@collect
+                        }
+                        val wait = BackupCooldown.remainingMillis(deadline, System.currentTimeMillis(), SystemClock.elapsedRealtime(), bootCount())
+                        BackupCooldown.resumeDelayMillis(wait)?.let { enqueue(backup, prefs, ExistingWorkPolicy.REPLACE, it) }
+                    } catch (cancelled: CancellationException) { throw cancelled }
+                    catch (_: Exception) { /* The regular WorkManager schedule remains the fallback. */ }
                 }
         }
     }
@@ -65,13 +95,29 @@ class BackupRepository @Inject constructor(
         .setRequiredNetworkType(if (prefs.wifiOnly) NetworkType.UNMETERED else NetworkType.CONNECTED)
         .setRequiresCharging(prefs.chargingOnly).setRequiresStorageNotLow(true).build()
 
-    private fun enqueue(backup: BackupPreferences, prefs: Preferences, policy: ExistingWorkPolicy) {
+    private fun enqueue(backup: BackupPreferences, prefs: Preferences, policy: ExistingWorkPolicy, delayMillis: Long = 0) {
         val request = OneTimeWorkRequestBuilder<BackupWorker>()
             .setInputData(workDataOf("account" to backup.account, "chat" to backup.chat))
             .setConstraints(constraints(prefs)).setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
+            .setInitialDelay(delayMillis.coerceAtLeast(0), TimeUnit.MILLISECONDS)
             .addTag(TAG).build()
         work.enqueueUniqueWork("backup-now", policy, request)
     }
+
+    private suspend fun cooldownDelay(account: Long): Long? {
+        val raw = dao.metadata("cooldown_$account")?.value ?: return null
+        val deadline = BackupCooldown.deadline(raw) ?: return null
+        val nowWall = System.currentTimeMillis()
+        val nowElapsed = SystemClock.elapsedRealtime()
+        val boot = bootCount()
+        val rebased = BackupCooldown.rebaseAfterReboot(deadline, nowWall, nowElapsed, boot)
+        if (rebased != null) dao.metadata(AppMetadataEntity("cooldown_$account", rebased))
+        return BackupCooldown.resumeDelayMillis(BackupCooldown.remainingMillis(deadline, nowWall, nowElapsed, boot))
+    }
+
+    suspend fun hasKnownCooldown(account: Long): Boolean = cooldownDelay(account) != null
+
+    private fun bootCount(): Int = runCatching { Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT, -1) }.getOrDefault(-1)
 
     suspend fun preview(videos: Boolean, albums: Set<String>): BackupPreview {
         val account = vault.provider.currentAccountId()
@@ -110,8 +156,17 @@ class BackupRepository @Inject constructor(
         check(current == expected && current.enabled && !current.paused) { "Automatic backup is disabled, paused, or its selection changed." }
         check(vault.provider.currentAccountId() == current.account && preferences.destination(current.account) == current.chat) { "Backup is suspended because the account or storage destination changed." }
         check(media.access().any) { "Photo library access was revoked. Grant access in Settings; individual picker uploads remain available." }
-        val cooldown = dao.metadata("cooldown_${current.account}")?.value?.toLongOrNull() ?: 0
-        check(BackupCooldown.canSend(System.currentTimeMillis(), cooldown)) { "Telegram requested a wait. Backup will resume in a later scheduled run." }
+        val cooldownRaw = dao.metadata("cooldown_${current.account}")?.value
+        val deadline = BackupCooldown.deadline(cooldownRaw)
+        if (deadline != null) {
+            val nowWall = System.currentTimeMillis(); val nowElapsed = SystemClock.elapsedRealtime(); val boot = bootCount()
+            BackupCooldown.rebaseAfterReboot(deadline, nowWall, nowElapsed, boot)?.let {
+                dao.metadata(AppMetadataEntity("cooldown_${current.account}", it))
+            }
+            check(BackupCooldown.remainingMillis(deadline, nowWall, nowElapsed, boot) == 0L) {
+                "Telegram requested a wait. Backup will resume when the cooldown expires."
+            }
+        }
     }
     private suspend fun status(backup: BackupPreferences, text: String) {
         dao.metadata(AppMetadataEntity("backup_activity_${backup.account}:${backup.chat}", text))
@@ -136,17 +191,33 @@ class BackupRepository @Inject constructor(
             status(backup, "Discovering accessible photos${if (backup.videos) " and videos" else ""}")
             val scanKey = "backup_scan_$account:$chat"
             val fullKey = "backup_full_$account:$chat"
+            val generationKey = "backup_media_generation_$account:$chat"
+            val mediaVersionKey = "backup_media_version_$account:$chat"
             val now = System.currentTimeMillis()
             val last = dao.metadata(scanKey)?.value?.toLongOrNull() ?: 0
             val full = dao.metadata(fullKey)?.value?.toLongOrNull() ?: 0
             val accessKey = "backup_access_$account:$chat"
             val access = media.access().toString()
-            val fullScan = now - full > 86_400_000 || !media.access().full(backup.videos) || dao.metadata(accessKey)?.value != access
-            DiscoverBackupMedia().run(account, chat, backup.videos, backup.albums, scan = { page ->
-                media.scan(backup.videos, if (fullScan) 0 else (last - 60_000).coerceAtLeast(0), page = page)
+            val generationSnapshot = media.generationCheckpoint()
+            val storedGeneration = dao.metadata(generationKey)?.value?.toLongOrNull()
+            val storedVersion = dao.metadata(mediaVersionKey)?.value
+            val generationInvalid = generationSnapshot != null &&
+                (storedGeneration == null || storedGeneration < 0 || storedVersion != generationSnapshot.version || storedGeneration > generationSnapshot.generation)
+            val generationUnavailable = media.generationSupported && generationSnapshot == null
+            val selectionKey = "backup_selection_$account:$chat"
+            val selection = "videos=${backup.videos};albums=${backup.albums.sorted().joinToString("|")}"
+            val fullScan = now - full > 86_400_000 || dao.metadata(accessKey)?.value != access ||
+                dao.metadata(selectionKey)?.value != selection || generationInvalid || generationUnavailable
+            val generationRange = if (!fullScan && generationSnapshot != null && storedGeneration != null &&
+                storedGeneration <= generationSnapshot.generation) {
+                if (storedGeneration < generationSnapshot.generation) (storedGeneration + 1)..generationSnapshot.generation else 1L..0L
+            } else null
+            val discoveryStarted = SystemClock.elapsedRealtime()
+            val discovery = DiscoverBackupMedia().run(account, chat, backup.videos, backup.albums, scan = { page ->
+                media.scan(backup.videos, if (fullScan) 0 else (last - 60_000).coerceAtLeast(0), generationRange, page = page)
             }, persist = { id, photo ->
                 requireActive(backup)
-                dao.discover(BackupCandidateEntity(id, account, chat, photo.uri, photo.size, photo.modifiedAt),
+                dao.discover(BackupCandidateEntity(id, account, chat, photo.uri, photo.size, photo.modifiedAt, photo.generationModified),
                         TransferEntity(id, account, chat, "UPLOAD", name = VaultRepository.safeName(photo.name), sourceUri = photo.uri,
                             mimeType = photo.mimeType, totalBytes = photo.size, originalCreatedAt = photo.createdAt))
             }, checkpoint = {
@@ -154,7 +225,16 @@ class BackupRepository @Inject constructor(
                 dao.metadata(AppMetadataEntity(scanKey, now.toString()))
                 if (fullScan) dao.metadata(AppMetadataEntity(fullKey, now.toString()))
                 dao.metadata(AppMetadataEntity(accessKey, access))
+                dao.metadata(AppMetadataEntity(selectionKey, selection))
+                if (generationSnapshot != null) {
+                    dao.metadata(AppMetadataEntity(generationKey, generationSnapshot.generation.toString()))
+                    dao.metadata(AppMetadataEntity(mediaVersionKey, generationSnapshot.version))
+                } else {
+                    dao.deleteMetadata(generationKey)
+                    dao.deleteMetadata(mediaVersionKey)
+                }
             })
+            status(backup, "Discovery: ${discovery.scanned} changed items, ${discovery.added} queued, ${discovery.eligible - discovery.added} already known; ${SystemClock.elapsedRealtime() - discoveryStarted} ms. Telegram requests during discovery: 0.")
             // One worker drains a bounded batch through the sole transfer engine.
             val queued = dao.backupPending(account, chat).filter { it.state == "QUEUED" }
                 .map { BackupQueueItem(it.id, it.totalBytes, it.createdAt, it.mimeType.startsWith("video/")) }
@@ -179,14 +259,21 @@ class BackupRepository @Inject constructor(
             val more = dao.backupPending(account, chat).any { it.state == "QUEUED" }
             status(backup, if (more) "Waiting for the next backup batch" else "Scan finished. Counts cover discovered accessible media; review any failures below.")
             if (more) enqueue(backup, preferences.values.first(), ExistingWorkPolicy.APPEND_OR_REPLACE)
+            if (dao.metadata("cooldown_$account")?.value == "unknown") dao.deleteMetadata("cooldown_$account")
             more
         } catch (cancelled: CancellationException) {
             withContext(NonCancellable) { status(backup, "Backup stopped or interrupted. Pending items will be checked before sending again.") }
             throw cancelled
         } catch (error: Exception) {
-            (error as? CloudOperationException)?.retryAfterSeconds?.let {
-                dao.metadata(AppMetadataEntity("cooldown_$account", (System.currentTimeMillis() + it.coerceIn(1, 604800) * 1000).toString()))
+            (error as? CloudOperationException)?.takeIf { it.rateLimited }?.let { limited ->
+                val value = limited.retryAfterSeconds?.let {
+                    BackupCooldown.extend(dao.metadata("cooldown_$account")?.value, it,
+                        System.currentTimeMillis(), SystemClock.elapsedRealtime(), bootCount())
+                } ?: "unknown"
+                dao.metadata(AppMetadataEntity("cooldown_$account", value))
             }
+            if ((error as? CloudOperationException)?.rateLimited != true && dao.metadata("cooldown_$account")?.value == "unknown")
+                dao.deleteMetadata("cooldown_$account")
             status(backup, VaultRepository.friendlyError(error))
             throw error
         }

@@ -21,7 +21,7 @@ object AuthorizationMapper {
 enum class TransferState { QUEUED, PREPARING, UPLOADING, DOWNLOADING, VERIFYING, COMPLETED, FAILED, CANCELLED }
 enum class TransferDirection { UPLOAD, DOWNLOAD }
 
-open class CloudOperationException(message: String, val transient: Boolean, val retryAfterSeconds: Long? = null) : Exception(message)
+open class CloudOperationException(message: String, val transient: Boolean, val retryAfterSeconds: Long? = null, val rateLimited: Boolean = false) : Exception(message)
 
 object TransferRules {
     val terminal = setOf(TransferState.COMPLETED, TransferState.FAILED, TransferState.CANCELLED)
@@ -44,7 +44,7 @@ data class CloudFile(
 ) { val isMedia: Boolean get() = mimeType.startsWith("image/") || mimeType.startsWith("video/") }
 
 data class Destination(val id: Long, val title: String)
-data class DevicePhoto(val uri: String, val name: String, val mimeType: String, val createdAt: Long, val size: Long = 0, val modifiedAt: Long = 0, val album: String = "")
+data class DevicePhoto(val uri: String, val name: String, val mimeType: String, val createdAt: Long, val size: Long = 0, val modifiedAt: Long = 0, val album: String = "", val generationModified: Long = 0)
 
 fun humanSize(bytes: Long): String = when {
     bytes < 1024 -> "$bytes B"
