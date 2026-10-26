@@ -4,14 +4,17 @@ import android.Manifest
 import android.net.Uri
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.BackHandler
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -30,6 +33,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -52,8 +56,12 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 import androidx.core.net.toUri
+import androidx.core.content.ContextCompat
+import android.content.pm.PackageManager
 import androidx.navigation.compose.*
 import coil3.compose.AsyncImage
 import com.allen.televault.BuildConfig
@@ -125,7 +133,7 @@ fun TeleVaultApp(vm: VaultViewModel, prefs: Preferences) {
             if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
             NavHost(nav, startDestination = "photos", modifier = Modifier.weight(1f)) {
                 composable("photos") { PhotosScreen(vm, files, galleryTransfers, auth, onConnect = { settings() }, onCloudFile = { detail = it }) }
-                composable("files") { DriveScreen(files, transfers, managedFolders, destination, auth, vm, onConnect = { settings() }, onFile = { detail = it }, onRetry = vm::retry) }
+                composable("files") { DriveScreen(files, managedFolders, destination, auth, vm, onConnect = { settings() }, onFile = { detail = it }) }
                 composable("backup") { BackupScreen(transfers, vm, auth, destination, busy) }
                 composable("settings") { SettingsScreen(vm, prefs, auth, destination, busy) }
             }
@@ -138,7 +146,7 @@ fun TeleVaultApp(vm: VaultViewModel, prefs: Preferences) {
             text = { Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text("${humanSize(current.size)} Â· ${current.mimeType}")
                 Text("Stored ${date(current.uploadedAt)}\nPrivate Telegram channel Â· message ${current.messageId}", style = MaterialTheme.typography.bodySmall)
-                Text("${if (current.folder.isBlank()) "Root" else current.folder} Â· Logical app folder", style = MaterialTheme.typography.bodySmall)
+                Text(if (current.folder.isBlank()) "My Drive" else current.folder, style = MaterialTheme.typography.bodySmall)
                 Text("SHA-256\n${current.sha256 ?: "Unavailable"}", style = MaterialTheme.typography.labelSmall)
                 Button(onClick = { vm.download(current) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
                     Icon(Icons.Default.Download, null); Spacer(Modifier.width(8.dp)); Text("Download & verify")
@@ -262,7 +270,8 @@ private fun PhotosScreen(vm: VaultViewModel, files: List<CloudFileEntity>, trans
                 if (auth.step != AuthStep.READY) OutlinedButton(onClick = onConnect) { Text("Connect Telegram") }
             })
         } else {
-            LazyVerticalGrid(state = gridState, columns = GridCells.Adaptive(110.dp), contentPadding = PaddingValues(start = 3.dp, end = 3.dp, bottom = 96.dp), horizontalArrangement = Arrangement.spacedBy(3.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Row(Modifier.weight(1f)) {
+            LazyVerticalGrid(state = gridState, modifier = Modifier.weight(1f), columns = GridCells.Adaptive(110.dp), contentPadding = PaddingValues(start = 3.dp, end = 3.dp, bottom = 96.dp), horizontalArrangement = Arrangement.spacedBy(3.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 gallerySections.forEach { (month, items) ->
                     item(span = { GridItemSpan(maxLineSpan) }, key = "month:$month") { Text(month, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(16.dp)) }
                     items(items, key = { it.key }) { item ->
@@ -280,11 +289,61 @@ private fun PhotosScreen(vm: VaultViewModel, files: List<CloudFileEntity>, trans
                     }
                 }
             }
+            GalleryScrollbar(gridState, Modifier.fillMaxHeight().width(16.dp).padding(vertical = 4.dp))
+            }
         }
     }
     viewer?.let { selected ->
         val initial = gallery.indexOfFirst { it.key == selected.key }.coerceAtLeast(0)
         PhotoViewer(gallery, initial, vm, onDismiss = { viewer = null }, onDownload = { file -> viewer = null; onCloudFile(file) }, onBackup = { uri -> viewer = null; vm.upload(listOf(uri.toUri())) })
+    }
+}
+
+@Composable
+private fun GalleryScrollbar(state: LazyGridState, modifier: Modifier = Modifier) {
+    val scope = rememberCoroutineScope()
+    var visible by remember { mutableStateOf(false) }
+    var dragging by remember { mutableStateOf(false) }
+    LaunchedEffect(state) {
+        snapshotFlow { state.firstVisibleItemIndex to state.isScrollInProgress }
+            .collectLatest { (_, scrolling) ->
+                if (scrolling) visible = true
+                else if (!dragging) {
+                    kotlinx.coroutines.delay(900)
+                    visible = false
+                }
+            }
+    }
+    val info = state.layoutInfo
+    val total = info.totalItemsCount
+    val shown = info.visibleItemsInfo.size.coerceAtLeast(1)
+    val fraction = if (total <= shown) 0f else state.firstVisibleItemIndex.toFloat() / (total - shown).coerceAtLeast(1)
+    val thumbFraction = if (total <= 0) 1f else (shown.toFloat() / total).coerceIn(.06f, 1f)
+    val currentThumbFraction by rememberUpdatedState(thumbFraction)
+    val thumbAlpha by animateFloatAsState(if (visible || dragging) 1f else .28f, label = "Gallery scrollbar fade")
+    BoxWithConstraints(modifier = modifier
+        .alpha(thumbAlpha)
+        .pointerInput(total) {
+            detectDragGestures(
+                onDragStart = { dragging = true; visible = true },
+                onDragEnd = { dragging = false },
+                onDragCancel = { dragging = false },
+                onDrag = { change, _ ->
+                    change.consume()
+                    val track = size.height.toFloat()
+                    val thumb = track * currentThumbFraction
+                    val next = ((change.position.y - thumb / 2) / (track - thumb).coerceAtLeast(1f)).coerceIn(0f, 1f)
+                    scope.launch { state.scrollToItem(((total - shown).coerceAtLeast(0) * next).toInt()) }
+                }
+            )
+        }, contentAlignment = Alignment.TopCenter) {
+        Box(Modifier.fillMaxHeight().width(3.dp).clip(RoundedCornerShape(2.dp)).background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = .7f)))
+        BoxWithConstraints(Modifier.fillMaxHeight().width(10.dp), contentAlignment = Alignment.TopCenter) {
+            val trackHeight = maxHeight
+            val thumbHeight = (trackHeight * thumbFraction).coerceAtLeast(28.dp).coerceAtMost(trackHeight)
+            Box(Modifier.fillMaxWidth().height(thumbHeight).offset(y = (trackHeight - thumbHeight) * fraction)
+                .clip(RoundedCornerShape(8.dp)).background(MaterialTheme.colorScheme.primary.copy(alpha = if (dragging) .95f else .72f)))
+        }
     }
 }
 
@@ -380,7 +439,7 @@ private fun VideoPlayer(source: String, key: String) {
 }
 
 @Composable
-private fun DriveScreen(files: List<CloudFileEntity>, transfers: List<TransferEntity>, folders: List<ManagedFolderEntity>, destination: Destination?, auth: AuthState, vm: VaultViewModel, onConnect: () -> Unit, onFile: (CloudFileEntity) -> Unit, onRetry: (String) -> Unit) {
+private fun DriveScreen(files: List<CloudFileEntity>, folders: List<ManagedFolderEntity>, destination: Destination?, auth: AuthState, vm: VaultViewModel, onConnect: () -> Unit, onFile: (CloudFileEntity) -> Unit) {
     var query by rememberSaveable { mutableStateOf("") }
     var grid by rememberSaveable { mutableStateOf(false) }
     var sort by rememberSaveable { mutableStateOf("Newest") }
@@ -398,71 +457,60 @@ private fun DriveScreen(files: List<CloudFileEntity>, transfers: List<TransferEn
             (if (it.folderId != null) it.folderId == folderId else it.folder == currentPath) }
             .let { list -> when (sort) { "Name" -> list.sortedBy { it.name.lowercase() }; "Size" -> list.sortedByDescending { it.size }; else -> list.sortedByDescending { it.uploadedAt } } }
     }
-    val pendingTransfers = remember(transfers, destination?.id) {
-        transfers.filter { it.chatId == destination?.id && it.state !in setOf("COMPLETED", "CANCELLED") }
-    }
-    Column(Modifier.fillMaxSize()) {
-        Text("${files.size} files · ${humanSize(files.sumOf { it.size })} stored", Modifier.padding(horizontal = 20.dp, vertical = 8.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
-            if (folderId != null) TextButton(onClick = { folderId = current?.parentId }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, null); Text("Back") }
-            Text(if (folderId == null) "Root" else currentPath, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
-            TextButton(onClick = { folderName = ""; createDialog = true }, enabled = destination != null && auth.step == AuthStep.READY) {
-                Icon(Icons.Default.CreateNewFolder, null); Text("New folder")
-            }
+    val totalBytes = remember(files) { files.sumOf { it.size } }
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 96.dp)) {
+        item {
+            OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp), singleLine = true,
+                placeholder = { Text("Search files...") }, leadingIcon = { Icon(Icons.Default.Search, null) }, shape = RoundedCornerShape(14.dp))
         }
-        Text("Folders are TeleVault labels. File locations are saved in private cloud captions; empty folders stay on this device.",
-            Modifier.padding(horizontal = 20.dp, vertical = 2.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth().padding(horizontal = 20.dp), singleLine = true,
-            placeholder = { Text("Search your files") }, leadingIcon = { Icon(Icons.Default.Search, null) }, shape = RoundedCornerShape(12.dp))
-        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            listOf("Newest", "Name", "Size").forEach { value -> FilterChip(sort == value, onClick = { sort = value }, label = { Text(value) }) }
-            IconButton(onClick = { grid = !grid }) { Icon(if (grid) Icons.AutoMirrored.Filled.ViewList else Icons.Default.GridView, "Toggle file layout") }
-        }
-        pendingTransfers.take(3).forEach { transfer ->
-            val state = TransferState.valueOf(transfer.state)
-            Surface(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 3.dp), shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.surfaceContainerLow) {
-                Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(if (transfer.direction == "UPLOAD") Icons.Default.Upload else Icons.Default.Download, null, tint = MaterialTheme.colorScheme.primary)
-                        Spacer(Modifier.width(8.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(transfer.name, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
-                            Text("${transfer.direction.lowercase().replaceFirstChar { it.uppercase() }} · ${state.name.lowercase().replaceFirstChar { it.uppercase() }}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                        if (state == TransferState.FAILED) TextButton(onClick = { onRetry(transfer.id) }) { Text("Retry") }
-                    }
-                    if (state !in TransferRules.terminal) {
-                        if (state in setOf(TransferState.PREPARING, TransferState.VERIFYING)) LinearProgressIndicator(Modifier.fillMaxWidth())
-                        else if (transfer.totalBytes > 0) LinearProgressIndicator(progress = { (transfer.transferredBytes.toFloat() / transfer.totalBytes).coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
-                        else LinearProgressIndicator(Modifier.fillMaxWidth())
-                    }
-                    transfer.error?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
+        item {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(if (folderId == null) "My Drive" else current?.name ?: "My Drive", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
+                    Text("${files.size} files across all folders · ${humanSize(totalBytes)}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                if (folderId != null) IconButton(onClick = { folderId = current?.parentId }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back to parent folder") }
+                TextButton(onClick = { folderName = ""; createDialog = true }, enabled = destination != null && auth.step == AuthStep.READY) {
+                    Icon(Icons.Default.CreateNewFolder, null); Text("New folder")
                 }
             }
         }
-        children.forEach { child ->
+        if (folderId != null) item { Text(currentPath, Modifier.padding(horizontal = 20.dp, vertical = 4.dp), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+        item {
+            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf("Newest", "Name", "Size").forEach { value -> FilterChip(sort == value, onClick = { sort = value }, label = { Text(value) }) }
+                IconButton(onClick = { grid = !grid }) { Icon(if (grid) Icons.AutoMirrored.Filled.ViewList else Icons.Default.GridView, "Toggle file layout") }
+            }
+        }
+        items(children, key = { "folder:${it.id}" }) { child ->
             ListItem(modifier = Modifier.clickable { folderId = child.id }, headlineContent = { Text(child.name) },
                 supportingContent = { Text("Folder") }, leadingContent = { Icon(Icons.Default.Folder, null, tint = MaterialTheme.colorScheme.primary) },
                 trailingContent = { IconButton(onClick = { renameTarget = child; folderName = child.name }) { Icon(Icons.Default.Edit, "Rename ${child.name}") } })
         }
-        if (visible.isEmpty() && children.isEmpty()) EmptyState(Icons.Default.FolderOpen,
-            if (query.isNotBlank()) "No matching files" else if (folderId == null) "A home for every file" else "This folder is empty",
-            if (query.isNotBlank()) "Try another filename." else if (folderId == null) "Upload files or create a folder in your private storage." else "Move files here, or create a folder inside this one.", Modifier.weight(1f), action = {
-                if (auth.step != AuthStep.READY || destination == null) OutlinedButton(onClick = onConnect) { Text("Set up storage") }
-            })
-        else if (grid) LazyVerticalGrid(GridCells.Adaptive(150.dp), contentPadding = PaddingValues(16.dp, 4.dp, 16.dp, 96.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            items(visible, key = { it.key }) { file ->
-                Surface(shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    modifier = Modifier.clickable(onClick = { onFile(file) })) {
-                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Icon(fileIcon(file.mimeType), null, Modifier.size(34.dp), tint = MaterialTheme.colorScheme.primary)
-                        Text(file.name, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleSmall)
-                        Text(humanSize(file.size), style = MaterialTheme.typography.bodySmall)
-                        TextButton(onClick = { moveTarget = file }) { Text("Move") }
+        if (visible.isEmpty() && children.isEmpty()) item {
+            EmptyState(Icons.Default.FolderOpen,
+                if (query.isNotBlank()) "No matching files" else if (folderId == null) "A home for every file" else "This folder is empty",
+                if (query.isNotBlank()) "Try another filename." else if (folderId == null) "Upload files or create a folder in your private storage." else "Move files here, or create a folder inside this one.", action = {
+                    if (auth.step != AuthStep.READY || destination == null) OutlinedButton(onClick = onConnect) { Text("Set up storage") }
+                })
+        } else if (grid) {
+            items(visible.chunked(2), key = { row -> row.joinToString { it.key } }) { row ->
+                Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    row.forEach { file ->
+                        Surface(shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.surfaceContainerLow,
+                            modifier = Modifier.weight(1f).clickable(onClick = { onFile(file) })) {
+                            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                Icon(fileIcon(file.mimeType), null, Modifier.size(34.dp), tint = MaterialTheme.colorScheme.primary)
+                                Text(file.name, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleSmall)
+                                Text(humanSize(file.size), style = MaterialTheme.typography.bodySmall)
+                                TextButton(onClick = { moveTarget = file }) { Text("Move") }
+                            }
+                        }
                     }
+                    if (row.size == 1) Spacer(Modifier.weight(1f))
                 }
             }
-        } else LazyColumn(contentPadding = PaddingValues(bottom = 96.dp)) {
+        } else {
             items(visible, key = { it.key }) { file ->
                 ListItem(modifier = Modifier.clickable(onClick = { onFile(file) }),
                     headlineContent = { Text(file.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
@@ -484,13 +532,12 @@ private fun DriveScreen(files: List<CloudFileEntity>, transfers: List<TransferEn
         dismissButton = { TextButton(onClick = { renameTarget = null }) { Text("Cancel") } }) }
     moveTarget?.let { file -> AlertDialog(onDismissRequest = { moveTarget = null }, title = { Text("Move ${file.name}") },
         text = { Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
-            TextButton(onClick = { moveTarget = null; vm.moveFile(file, null) }) { Text("Root") }
+            TextButton(onClick = { moveTarget = null; vm.moveFile(file, null) }) { Text("My Drive") }
             folders.sortedBy { managedPath(folders, it.id) }.forEach { target ->
                 TextButton(onClick = { moveTarget = null; vm.moveFile(file, target.id) }) { Text(managedPath(folders, target.id)) }
             }
         } }, confirmButton = { TextButton(onClick = { moveTarget = null }) { Text("Cancel") } }) }
 }
-
 private fun managedPath(folders: List<ManagedFolderEntity>, id: String): String {
     val byId = folders.associateBy { it.id }
     val parts = mutableListOf<String>()
@@ -502,9 +549,15 @@ private fun managedPath(folders: List<ManagedFolderEntity>, id: String): String 
 @Composable
 private fun BackupScreen(transfers: List<TransferEntity>, vm: VaultViewModel, auth: AuthState, destination: Destination?, busy: Boolean) {
     var failuresOnly by rememberSaveable { mutableStateOf(false) }
+    val backup by vm.backupPrefs.collectAsStateWithLifecycle()
+    val automaticBackupIsCurrent = backup.enabled && backup.account == auth.accountId && backup.chat == destination?.id
     LazyColumn(contentPadding = PaddingValues(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        item { BackupStatus(vm, transfers) }
-        item { BackupControls(vm, auth, destination, busy) }
+        item { BackupStatus(vm, transfers, auth, destination, busy) }
+        if (automaticBackupIsCurrent) item {
+            TextButton(onClick = vm::backupNow, enabled = !busy && !backup.paused, modifier = Modifier.padding(horizontal = 16.dp)) {
+                Icon(Icons.Default.Sync, null); Spacer(Modifier.width(8.dp)); Text("Check for new media")
+            }
+        }
         item { Text("Transfers", Modifier.padding(start = 20.dp, top = 16.dp), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold) }
         item { FilterChip(failuresOnly, { failuresOnly = !failuresOnly }, modifier = Modifier.padding(horizontal = 20.dp), label = { Text(if (failuresOnly) "Showing items needing attention" else "Show items needing attention") }) }
         if (transfers.isEmpty()) item { Text("No transfers yet", Modifier.padding(horizontal = 20.dp, vertical = 12.dp), color = MaterialTheme.colorScheme.onSurfaceVariant) }
@@ -539,59 +592,99 @@ private fun BackupScreen(transfers: List<TransferEntity>, vm: VaultViewModel, au
 private fun SettingsScreen(vm: VaultViewModel, prefs: Preferences, auth: AuthState, destination: Destination?, busy: Boolean) {
     val candidates by vm.candidates.collectAsStateWithLifecycle()
     val cache by vm.cacheBytes.collectAsStateWithLifecycle()
+    var section by rememberSaveable { mutableStateOf<String?>(null) }
     var create by remember { mutableStateOf(false) }
     var logout by remember { mutableStateOf(false) }
     var info by remember { mutableStateOf<String?>(null) }
     var channelId by rememberSaveable { mutableStateOf("") }
+    BackHandler(enabled = section != null) { section = null }
+    val sections = listOf(
+        Triple("Account", Icons.Default.AccountCircle, "Telegram connection and sign-in"),
+        Triple("Private Storage", Icons.Default.Cloud, "Your selected storage destination"),
+        Triple("Network", Icons.Default.Wifi, "Transfer network preferences"),
+        Triple("Appearance", Icons.Default.Palette, "Theme and display"),
+        Triple("Storage", Icons.Default.Storage, "Local cache and space"),
+        Triple("About", Icons.Default.Info, "Version, privacy, and licenses"),
+    )
     LazyColumn(contentPadding = PaddingValues(bottom = 28.dp)) {
-        item { SectionLabel("ACCOUNT") }
-        item {
-            Surface(Modifier.padding(horizontal = 20.dp), shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.surfaceContainerLow) {
-                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Icon(Icons.Default.AccountCircle, null, tint = MaterialTheme.colorScheme.primary)
-                        Text(if (auth.step == AuthStep.READY) "Telegram connected" else "Connect your Telegram", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+        if (section == null) {
+            item { Text("Settings", Modifier.padding(start = 20.dp, top = 20.dp, bottom = 8.dp), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold) }
+            items(sections, key = { it.first }) { (title, icon, subtitle) ->
+                ListItem(modifier = Modifier.clickable { section = title }, headlineContent = { Text(title) },
+                    supportingContent = { Text(subtitle) }, leadingContent = { Icon(icon, null, tint = MaterialTheme.colorScheme.primary) },
+                    trailingContent = { Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null) })
+            }
+        } else {
+            item {
+                Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = { section = null }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back to Settings") }
+                    Text(section.orEmpty(), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+                }
+            }
+            when (section) {
+                "Account" -> {
+                    item {
+                        Surface(Modifier.padding(horizontal = 20.dp), shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceContainerLow) {
+                            Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    Icon(Icons.Default.AccountCircle, null, tint = MaterialTheme.colorScheme.primary)
+                                    Text(if (auth.step == AuthStep.READY) "Telegram connected" else "Connect your Telegram", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                                }
+                                Text(auth.detail, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                if (auth.accountId != 0L) Text("Account ID ${auth.accountId}", style = MaterialTheme.typography.bodySmall)
+                                if (auth.step in setOf(AuthStep.PHONE, AuthStep.CODE, AuthStep.PASSWORD, AuthStep.EMAIL, AuthStep.EMAIL_CODE)) AuthenticationInput(auth, busy, vm::authenticate)
+                                if (auth.step == AuthStep.CLOSED) Button(onClick = vm::connect, enabled = !busy) { Text("Connect Telegram") }
+                                if (auth.step == AuthStep.READY) TextButton(onClick = { logout = true }, enabled = !busy) { Text("Sign out") }
+                                else if (auth.step !in setOf(AuthStep.SETUP_REQUIRED, AuthStep.CLOSED, AuthStep.STARTING, AuthStep.CLOSING)) TextButton(onClick = vm::cancelLogin, enabled = !busy) { Text("Cancel connection") }
+                            }
+                        }
                     }
-                    Text(auth.detail, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    if (auth.accountId != 0L) Text("Account ID ${auth.accountId}", style = MaterialTheme.typography.bodySmall)
-                    if (auth.step in setOf(AuthStep.PHONE, AuthStep.CODE, AuthStep.PASSWORD, AuthStep.EMAIL, AuthStep.EMAIL_CODE)) AuthenticationInput(auth, busy, vm::authenticate)
-                    if (auth.step == AuthStep.CLOSED) Button(onClick = vm::connect, enabled = !busy) { Text("Connect Telegram") }
-                    if (auth.step == AuthStep.READY) TextButton(onClick = { logout = true }, enabled = !busy) { Text("Sign out") }
-                    else if (auth.step !in setOf(AuthStep.SETUP_REQUIRED, AuthStep.CLOSED, AuthStep.STARTING, AuthStep.CLOSING)) TextButton(onClick = vm::cancelLogin, enabled = !busy) { Text("Cancel connection") }
+                }
+                "Private Storage" -> {
+                    item {
+                        Column(Modifier.padding(horizontal = 20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text(destination?.let { "${it.title} · ${it.id}" } ?: "No storage channel selected", fontWeight = FontWeight.SemiBold)
+                            Text("Private channel used for your cloud files.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            if (auth.step == AuthStep.READY && auth.accountId != 0L) {
+                                OutlinedButton(onClick = vm::discover, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Find existing TeleVault storage") }
+                                candidates.forEach { candidate -> OutlinedButton(onClick = { vm.select(candidate.id) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Use ${candidate.title} · ${candidate.id}") } }
+                                OutlinedTextField(channelId, { channelId = it }, label = { Text("Existing private channel ID (optional)") }, singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.fillMaxWidth())
+                                if (channelId.toLongOrNull() != null) TextButton(onClick = { channelId.toLongOrNull()?.let(vm::select) }, enabled = !busy) { Text("Verify and use this destination") }
+                                if (destination == null) Button(onClick = { create = true }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Create private storage…") }
+                                else OutlinedButton(onClick = vm::rebuild, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Icon(Icons.Default.Sync, null); Spacer(Modifier.width(8.dp)); Text("Rebuild cloud index") }
+                            }
+                        }
+                    }
+                }
+                "Network" -> {
+                    item { SettingToggle("Wi-Fi only", "Use Wi-Fi for uploads and downloads.", prefs.wifiOnly, vm::wifi, busy) }
+                    item { SettingToggle("Only while charging", "Wait to transfer until the phone is charging.", prefs.chargingOnly, vm::charging, busy) }
+                }
+                "Appearance" -> item {
+                    Column(Modifier.padding(horizontal = 20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Theme", style = MaterialTheme.typography.titleSmall)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            listOf("system" to "System", "light" to "Light", "dark" to "Dark").forEach { (value, label) ->
+                                FilterChip(prefs.theme == value, { vm.theme(value) }, label = { Text(label) }, enabled = !busy)
+                            }
+                        }
+                    }
+                }
+                "Storage" -> {
+                    item { ListItem(headlineContent = { Text("Temporary media cache") }, supportingContent = { Text("${humanSize(cache)} used · Cached previews and verified media") }, trailingContent = { TextButton(onClick = vm::clearCache, enabled = !busy) { Text("Clear cache") } }) }
+                    item { Text("Cache limit", Modifier.padding(start = 20.dp, top = 8.dp), style = MaterialTheme.typography.titleSmall) }
+                    item { Row(Modifier.padding(horizontal = 20.dp).horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(256, 512, 1024, 2048).forEach { mb -> FilterChip(prefs.cacheMb == mb, onClick = { vm.cacheLimit(mb) }, label = { Text(if (mb < 1024) "$mb MB" else "${mb / 1024} GB") }, enabled = !busy) }
+                    } }
+                    item { Text("This is local device cache usage. It does not measure your Telegram cloud library.", Modifier.padding(horizontal = 20.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                }
+                "About" -> {
+                    item { ListItem(headlineContent = { Text("TeleVault ${BuildConfig.VERSION_NAME}") }, supportingContent = { Text("Private file storage using your Telegram account") }, leadingContent = { Icon(Icons.Default.CloudQueue, null) }) }
+                    item { SettingsLink("Privacy & storage limits", Icons.Default.PrivacyTip) { info = "TeleVault is an independent third-party app, not affiliated with Telegram. Selected files are uploaded directly through your own Telegram account to your approved private channel. Authentication stays in app-private TDLib storage; TeleVault has no separate server, ads, or analytics. Telegram cloud storage is not end-to-end encrypted. Telegram's terms, quotas, API restrictions, and account limits apply. This version uses a conservative 2 GB file limit. Keep an independent backup of important files. Permissions are requested only for browsing your device library; the photo picker needs no broad library access. Uninstalling removes local preferences and session data; recover files by choosing your original channel and rebuilding its index." } }
+                    item { SettingsLink("Open-source acknowledgements", Icons.Default.Code) { info = "TDLib — Boost Software License 1.0 (Telegram). Kotlin, AndroidX, Jetpack Compose, Material 3, Room, DataStore, WorkManager, Hilt — Apache License 2.0. Coil — Apache License 2.0. Official TDLib source and license are recorded in docs/tdlib." } }
                 }
             }
         }
-        item { SectionLabel("PRIVATE STORAGE") }
-        item {
-            Column(Modifier.padding(horizontal = 20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(destination?.let { "${it.title} Â· ${it.id}" } ?: "No storage channel selected", fontWeight = FontWeight.SemiBold)
-                Text("A private Telegram channel stores your files. Folders are labels inside TeleVault.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                if (auth.step == AuthStep.READY && auth.accountId != 0L) {
-                    OutlinedButton(onClick = vm::discover, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Find existing TeleVault storage") }
-                    candidates.forEach { candidate -> OutlinedButton(onClick = { vm.select(candidate.id) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Use ${candidate.title} Â· ${candidate.id}") } }
-                    OutlinedTextField(channelId, { channelId = it }, label = { Text("Existing private channel ID (optional)") }, singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.fillMaxWidth())
-                    if (channelId.toLongOrNull() != null) TextButton(onClick = { channelId.toLongOrNull()?.let(vm::select) }, enabled = !busy) { Text("Verify and use this destination") }
-                    if (destination == null) Button(onClick = { create = true }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Create private storageâ€¦") }
-                    else OutlinedButton(onClick = vm::rebuild, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Icon(Icons.Default.Sync, null); Spacer(Modifier.width(8.dp)); Text("Rebuild cloud index") }
-                }
-            }
-        }
-        item { SectionLabel("NETWORK") }
-        item { SettingToggle("Wi-Fi only", "Use Wi-Fi for uploads and downloads.", prefs.wifiOnly, vm::wifi, busy) }
-        item { SettingToggle("Only while charging", "Wait to transfer until the phone is charging.", prefs.chargingOnly, vm::charging, busy) }
-        item { SectionLabel("APPEARANCE") }
-        item { Row(Modifier.padding(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            listOf("system" to "System", "light" to "Light", "dark" to "Dark").forEach { (value, label) -> FilterChip(prefs.theme == value, { vm.theme(value) }, label = { Text(label) }, enabled = !busy) }
-        } }
-        item { SectionLabel("STORAGE") }
-        item { ListItem(headlineContent = { Text("Temporary media cache") }, supportingContent = { Text("${humanSize(cache)} used Â· Cached previews and verified media") }, trailingContent = { TextButton(onClick = vm::clearCache, enabled = !busy) { Text("Clear cache") } }) }
-        item { Row(Modifier.padding(horizontal = 20.dp).horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            listOf(256, 512, 1024, 2048).forEach { mb -> FilterChip(prefs.cacheMb == mb, onClick = { vm.cacheLimit(mb) }, label = { Text(if (mb < 1024) "$mb MB" else "${mb / 1024} GB") }, enabled = !busy) }
-        } }
-        item { SectionLabel("ABOUT") }
-        item { ListItem(headlineContent = { Text("TeleVault ${BuildConfig.VERSION_NAME}") }, supportingContent = { Text("Private file storage using your Telegram account") }, leadingContent = { Icon(Icons.Default.CloudQueue, null) }) }
-        item { SettingsLink("Privacy & storage limits", Icons.Default.PrivacyTip) { info = "TeleVault is an independent third-party app, not affiliated with Telegram. Selected files are uploaded directly through your own Telegram account to your approved private channel. Authentication stays in app-private TDLib storage; TeleVault has no separate server, ads, or analytics. Telegram cloud storage is not end-to-end encrypted. Telegram's terms, quotas, API restrictions, and account limits apply. This version uses a conservative 2 GB file limit. Keep an independent backup of important files. Permissions are requested only for browsing your device library; the photo picker needs no broad library access. Uninstalling removes local preferences and session data; recover files by choosing your original channel and rebuilding its index." } }
-        item { SettingsLink("Open-source acknowledgements", Icons.Default.Code) { info = "TDLib â€” Boost Software License 1.0 (Telegram). Kotlin, AndroidX, Jetpack Compose, Material 3, Room, DataStore, WorkManager, Hilt â€” Apache License 2.0. Coil â€” Apache License 2.0. Official TDLib source and license are recorded in docs/tdlib. No native TDLib binary is bundled until its provenance and version are verified." } }
     }
     if (create) AlertDialog(onDismissRequest = { create = false }, title = { Text("Create your private storage?") },
         text = { Text("TeleVault will create one private Telegram channel named TeleVault in your account. Only you will be a member. It will check for existing storage first. Do not make this channel public or add other members.") },
@@ -600,37 +693,35 @@ private fun SettingsScreen(vm: VaultViewModel, prefs: Preferences, auth: AuthSta
         confirmButton = { TextButton(onClick = { logout = false; vm.logout() }) { Text("Sign out") } }, dismissButton = { TextButton(onClick = { logout = false }) { Text("Stay connected") } })
     info?.let { text -> AlertDialog(onDismissRequest = { info = null }, title = { Text("About TeleVault") }, text = { Text(text, Modifier.verticalScroll(rememberScrollState())) }, confirmButton = { TextButton(onClick = { info = null }) { Text("Done") } }) }
 }
-
 @Composable
 private fun BackupControls(vm: VaultViewModel, auth: AuthState, destination: Destination?, busy: Boolean) {
     val backup by vm.backupPrefs.collectAsStateWithLifecycle()
-    val preview by vm.backupPreview.collectAsStateWithLifecycle()
     val index by vm.lastIndex.collectAsStateWithLifecycle()
     var setup by rememberSaveable { mutableStateOf(false) }
     var videos by rememberSaveable { mutableStateOf(false) }
+    val context = LocalContext.current
     val scoped = backup.account == auth.accountId && backup.chat == destination?.id
     val enabled = backup.enabled && scoped
+    val notifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    val notificationsAllowed = Build.VERSION.SDK_INT < 33 || ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
     val permissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         vm.loadDevicePhotos(); vm.previewBackup(videos, emptySet())
     }
-    val notifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
-    Column(Modifier.padding(horizontal = 20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text("Back up selected photos to your private storage. Device originals stay on your phone.", style = MaterialTheme.typography.bodySmall)
-        if (enabled) {
-            Text(if (backup.videos) "Photos and videos" else "Photos only")
-            Text(if (backup.albums.isEmpty()) "All accessible folders" else "${backup.albums.size} folders selected", style = MaterialTheme.typography.bodySmall)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = { vm.pauseBackup(!backup.paused) }, enabled = !busy) { Text(if (backup.paused) "Resume" else "Pause") }
-                TextButton(onClick = vm::disableBackup, enabled = !busy) { Text("Disable") }
-            }
-            Button(onClick = vm::backupNow, enabled = !busy && !backup.paused) { Text("Back up now") }
-            Text("To change folders or include videos, turn off backup and set it up again.", style = MaterialTheme.typography.bodySmall)
-        } else {
-            Button(onClick = { setup = true }, enabled = !busy && auth.step == AuthStep.READY && destination != null && index != null) { Text("Set up automatic backup") }
-            if (index == null) Text("Choose storage and finish Rebuild cloud index before setup.", style = MaterialTheme.typography.bodySmall)
+    if (enabled) {
+        ListItem(headlineContent = { Text("Automatic backup") }, supportingContent = { Text(if (backup.paused) "Paused" else "On") },
+            trailingContent = { Switch(checked = true, onCheckedChange = { vm.disableBackup() }, enabled = !busy) })
+        OutlinedButton(onClick = { vm.pauseBackup(!backup.paused) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
+            Icon(if (backup.paused) Icons.Default.PlayArrow else Icons.Default.Pause, null)
+            Spacer(Modifier.width(8.dp)); Text(if (backup.paused) "Resume backup" else "Pause backup")
         }
-        if (Build.VERSION.SDK_INT >= 33) TextButton(onClick = { notifications.launch(Manifest.permission.POST_NOTIFICATIONS) }) { Text("Allow transfer notifications") }
-        Text("Automatic backup can only find media Android allows TeleVault to access.", style = MaterialTheme.typography.bodySmall)
+    } else {
+        ListItem(headlineContent = { Text("Automatic backup") }, supportingContent = { Text("Off") },
+            trailingContent = { Switch(checked = false, onCheckedChange = { setup = true }, enabled = !busy && auth.step == AuthStep.READY && destination != null && index != null) })
+        if (index == null) Text("Choose storage and finish cloud recovery before setup.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+    if (Build.VERSION.SDK_INT >= 33 && !notificationsAllowed) {
+        Text("Transfer notifications are off.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        TextButton(onClick = { notifications.launch(Manifest.permission.POST_NOTIFICATIONS) }) { Text("Enable notifications") }
     }
     if (setup) AlertDialog(onDismissRequest = { setup = false }, title = { Text("Choose what to back up") }, text = {
         Column {
@@ -647,6 +738,7 @@ private fun BackupControls(vm: VaultViewModel, auth: AuthState, destination: Des
             } else add(Manifest.permission.READ_EXTERNAL_STORAGE)
         }.toTypedArray())
     }) { Text("Review library") } }, dismissButton = { TextButton(onClick = { setup = false }) { Text("Cancel") } })
+    val preview by vm.backupPreview.collectAsStateWithLifecycle()
     preview?.let { p -> AlertDialog(onDismissRequest = { vm.backupPreview.value = null }, title = { Text("Confirm initial backup") }, text = {
         Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("${p.count} accessible ${if (p.videos) "photos and videos" else "photos"} will be checked. Verified cloud copies are kept; new eligible media can be backed up automatically.")
@@ -654,16 +746,15 @@ private fun BackupControls(vm: VaultViewModel, auth: AuthState, destination: Des
             Text("Folders (no selection means all):", fontWeight = FontWeight.SemiBold)
             p.albums.forEach { (album, count) -> Row(verticalAlignment = Alignment.CenterVertically) {
                 Checkbox(album in p.selectedAlbums, onCheckedChange = { vm.previewBackup(p.videos, toggle(p.selectedAlbums, album)) }, enabled = !busy)
-                Text("$album Â· $count")
+                Text("$album · $count")
             } }
-            Text("Uploads follow Wi-Fi and charging preferences. Large libraries may take several Android-scheduled batches.")
+            Text("Uploads follow Wi-Fi and charging preferences. Android may schedule large libraries across several batches.")
         }
-    }, confirmButton = { TextButton(onClick = vm::enableBackup, enabled = !busy) { Text("Enable and back up") } },
+    }, confirmButton = { TextButton(onClick = vm::enableBackup, enabled = !busy) { Text("Enable automatic backup") } },
         dismissButton = { TextButton(onClick = { vm.backupPreview.value = null }) { Text("Cancel") } }) }
 }
-
 @Composable
-private fun BackupStatus(vm: VaultViewModel, transfers: List<TransferEntity>) {
+private fun BackupStatus(vm: VaultViewModel, transfers: List<TransferEntity>, auth: AuthState, destination: Destination?, busy: Boolean) {
     val counts by vm.backupCounts.collectAsStateWithLifecycle()
     val speed by vm.backupThroughput.collectAsStateWithLifecycle()
     val activity by vm.backupActivity.collectAsStateWithLifecycle()
@@ -721,6 +812,7 @@ private fun BackupStatus(vm: VaultViewModel, transfers: List<TransferEntity>) {
         activity.contains("No automatic backup scan yet", ignoreCase = true) -> "Ready when you are"
         else -> activity
     }
+    val activeTransfer = transfers.firstOrNull { it.direction == "UPLOAD" && it.state == TransferState.UPLOADING.name }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
       if (cooldownVisible) {
         Surface(Modifier.fillMaxWidth().padding(horizontal = 16.dp), shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.secondaryContainer) {
@@ -752,22 +844,33 @@ private fun BackupStatus(vm: VaultViewModel, transfers: List<TransferEntity>) {
         Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text(status, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Medium)
             if (rateLimitedTransfer != null && !cooldownVisible) Text("${rateLimitedTransfer.error} Review the affected transfer before retrying.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (enabled) Text("Backed up", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (enabled) Text("$completed / $discovered items", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
             if (!cooldownVisible && enabled && discovered > 0 && !activity.contains("Discovering", ignoreCase = true)) {
-                LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
-                Text("${(progress * 100).toInt()}% complete", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Medium)
-                Text("$completed of $discovered discovered items backed up", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    LinearProgressIndicator(progress = { progress }, modifier = Modifier.weight(1f))
+                    Text("${(progress * 100).toInt()}%", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                }
+                Text("$completed of $discovered eligible items backed up", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             } else if (!cooldownVisible && enabled && counts.uploading > 0) {
-                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    LinearProgressIndicator(modifier = Modifier.weight(1f))
+                    Text("—", style = MaterialTheme.typography.titleSmall)
+                }
             }
             if (speed.uploadedBytes > 0 || speed.currentBytesPerSecond > 0) {
                 val activeSpeed = if (counts.uploading > 0) "${humanSize(speed.currentBytesPerSecond)}/s current Â· " else ""
                 Text("$activeSpeed${humanSize(speed.averageBytesPerSecond)}/s batch average Â· ${speed.filesPerMinute} files/min Â· ${humanSize(speed.uploadedBytes)} confirmed", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
+            Text(if (activeTransfer != null && speed.currentBytesPerSecond > 0) "↑ ${humanSize(speed.currentBytesPerSecond)}/s" else "Transfer speed · Waiting", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(activeTransfer?.let { "Uploading: ${it.name}" } ?: if (counts.pending > 0) "Waiting for the next file" else "No file is uploading", maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
             if (enabled) Text(destination?.title.orEmpty(), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             if (enabled && !access.full(backup.videos)) Text("Counts cover only media Android lets TeleVault access.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             if (index == null) Text("Choose storage and finish recovery before enabling backup.", style = MaterialTheme.typography.bodySmall)
-            counts.lastSuccess?.let { Text("Last backed up ${date(it)}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+            Text(counts.lastSuccess?.let { "Last backed up ${date(it)}" } ?: "No successful backup yet", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             if (counts.failed > 0 && enabled && !backup.paused) TextButton(onClick = vm::retryBackups) { Text("Review and retry failed items") }
+            HorizontalDivider()
+            BackupControls(vm, auth, destination, busy)
         }
       }
     }
