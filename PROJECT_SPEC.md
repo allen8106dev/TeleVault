@@ -2,7 +2,9 @@
 
 ## Vision
 
-A calm Photos + Drive experience backed by the user's own Telegram account. Intended for personal/family usability, with future provider extensibility. Free private-use Phase 1: no advertisements, analytics, payments, hosted service, bot backend, or automatic sharing. Independent from Telegram; its limits and terms apply.
+A calm Photos and Files experience backed by the user's own Telegram account, with separate Backup and Settings destinations. Intended for personal/family usability, with future provider extensibility. Free private-use Phase 1: no advertisements, analytics, payments, hosted service, bot backend, or automatic sharing. Independent from Telegram; its limits and terms apply.
+
+Primary navigation is Photos, Files, Backup, and Settings. Files is the existing cloud document browser with search, sort, logical folders, picker upload, verified download, and confirmed deletion; it does not support rename, move, or folder creation. Backup surfaces verified item progress and existing automatic-backup controls. Progress counts only completed Room transfer states backed by the existing verification flow.
 
 ## Current architecture
 
@@ -20,6 +22,8 @@ Single Android app module; Kotlin, Compose Material 3, MVVM/StateFlow, Hilt, Roo
 - `telegram/client`: official JNI JSON binding adapter, one update receiver, request correlation, auth state mapping, version/commit guard, and sanitized errors.
 - `telegram/storage`: private-channel validation, actual document sends, server acknowledgement, durable reference resolution, downloads, scan, and deletion.
 
+Photos keeps the Room cloud list in memory for its lazy grid, but memoizes date sections and key positions. Local/cloud matching uses maps instead of repeated cross-list scans; thumbnail demand is calculated from the bounded visible-neighbor slice. Gallery badge state ignores byte-progress-only transfer updates. Room v3 adds an account/destination/date index through a non-destructive v2→v3 migration. Incremental Room paging remains a future option if physical-device profiles show the current 10,000+ item list exceeds memory or frame-time budgets.
+
 ## Storage and durability
 
 An explicitly selected private channel owned by the user, with exactly one member, no public username, no linked discussion/direct-message chat, and auto-delete off. TeleVault never creates a destination without consent. A persisted creation intent prevents repeated automatic channel creation after a lost response. Existing destination references are per-account; after local data loss, discovery loads TDLib's main and archived lists before searching loaded chat titles for TeleVault candidates, then verifies each candidate. Users may explicitly supply a channel ID if the channel was renamed or cannot be discovered. Transient load/search failures stay errors and are never presented as an empty result.
@@ -34,7 +38,11 @@ Logical folders are caption metadata, not a native Telegram filesystem. Recovere
 
 Durable states: QUEUED → PREPARING → UPLOADING/DOWNLOADING → VERIFYING → COMPLETED, with FAILED/CANCELLED exits and explicit requeue. PREPARING may complete a verified duplicate. Upload intent is persisted before sending to cover response-loss windows. A failed/interrupted transfer does not imply successful upload. An uncertain send is reconciled by scan before any user decision to select that file again. Download completion requires full size and SHA-256 agreement.
 
-Manual photo/document backup uses a WorkManager queue, private file staging, hashes, and confirmed backup records. Newly queued operations capture Wi-Fi/charging preferences. Android can interrupt work; operations have bounded timeouts, no automatic ambiguous resend, and no promise of continuous execution. Periodic automatic backup, foreground support for long transfers, a proper resumable transfer reconciler, and richer retry scheduling remain future work.
+Manual and opt-in automatic photo/video backup use one account- and destination-scoped WorkManager/Room transfer path. Automatic backup starts off, requires a successful cloud index recovery, previews the initial count and folders, and uses MediaStore incremental scans plus periodic full reconciliation. Each candidate is idempotently inserted into Room and its upload uses the existing private staging, SHA-256 duplicate check, durable-send marker, Telegram server acknowledgement, and resolvable-message verification. Runs are batched (10 uploads per worker), serialized by the transfer mutex, constrained by network/charging/storage, and use WorkManager foreground notifications. Android can defer or interrupt work; uncertain sends are reconciled before a resend, permissions may limit coverage, and no instant or continuous execution is promised. Database migration 1→2 adds candidate records without replacing existing transfer or cloud data.
+
+Cloud media opens in the viewer and downloads to a private LRU cache before display/playback. Cache copies require exact size and a trusted caption SHA-256, are protected while viewed, and have selectable 256 MB–2 GB budgets. The cache budget covers only TeleVault's verified-media cache; it excludes TDLib's managed downloads and Coil previews. Video playback uses Android's player after full download; streaming is not implemented. A cloud record without a valid original hash is not automatically displayed as verified.
+
+The Photos grid resolves Telegram document thumbnail metadata from each selected cloud message on demand, so thumbnail references remain recoverable after reinstall without Room schema changes. New image and video uploads attach a locally generated thumbnail using TDLib `inputThumbnail` (maximum 256 KiB); the gallery downloads Telegram thumbnail files up to 2 MiB. Visible items and six nearby entries are requested, with at most two in flight. The account-scoped thumbnail LRU is capped at 96 MiB and is cleared independently of original local media and Telegram cloud files. A missing/invalid image thumbnail can use an already cached, size/SHA-256 verified local original. For legacy visible images only, a verified full-file fallback is capped at 8 MiB per item and 16 MiB per process. Absent video thumbnails show a placeholder without downloading the original video.
 
 ## Security and privacy requirements
 
@@ -44,10 +52,14 @@ Photo access is opt-in and selected-photo aware. Uploads require an explicit pic
 
 ## Planned priorities
 
+### Backup throughput constraints
+
+Automatic queue ordering favors smaller items, with six-hour aging to prevent starvation. Before each automatic upload, the queue checks for explicitly user-selected uploads. Progress writes are rate-limited to 750 ms or 256 KiB, while completion persists the final count. The settings panel reports sampled current and batch-average throughput, confirmed files per minute, and confirmed bytes. ETA is omitted until a stable estimator is available. Upload concurrency remains one until a live one-versus-two upload benchmark demonstrates a sustained benefit without additional rate-limit failures. Telegram cooldowns are honored.
+
 1. Verify fresh-install destination discovery and automatic index rebuild against a disposable live Telegram file; the user reports live authentication and file transfers already succeeded.
 2. Temporary disconnection, expired sessions, cancellation races, and process-death verification on an actual Android device.
 3. Foreground long transfers, durable partial-send reconciliation, pagination for the cloud index/UI, and Telegram thumbnail caching.
-4. Recoverable folder/rename/move metadata, in-app video playback, backup status/last success, and opt-in periodic backup with Android-compliant constraints.
+4. Telegram thumbnail gallery loading is implemented with a bounded account-scoped local cache and message-based recovery. Cloud index/gallery paging, candidate retention policy, Android job-quota behavior, and real-device performance/rate-limit verification remain future work.
 5. Future client-side encryption with an independent key-recovery design, albums, additional providers, and carefully consented family access. No sharing or encryption claims before those features exist.
 
 ## TDLib verification status (2026-10-26)

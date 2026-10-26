@@ -6,7 +6,10 @@ import androidx.lifecycle.viewModelScope
 import com.allen.televault.data.local.*
 import com.allen.televault.data.preferences.*
 import com.allen.televault.data.repository.VaultRepository
+import com.allen.televault.data.repository.BackupRepository
+import com.allen.televault.data.repository.BackupPreview
 import com.allen.televault.domain.model.*
+import com.allen.televault.domain.usecase.GalleryTransferSnapshot
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
@@ -14,7 +17,8 @@ import javax.inject.Inject
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @HiltViewModel
-class VaultViewModel @Inject constructor(val repository: VaultRepository, private val preferences: VaultPreferences, private val media: DeviceMediaRepository) : ViewModel() {
+class VaultViewModel @Inject constructor(val repository: VaultRepository, private val preferences: VaultPreferences, private val media: DeviceMediaRepository,
+    private val backup: BackupRepository) : ViewModel() {
     val auth = repository.provider.auth
     val prefs = preferences.values.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
     val destination = repository.destination.asStateFlow()
@@ -23,15 +27,37 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
     val transfers = auth.map { it.accountId }.distinctUntilChanged().flatMapLatest { repository.transfers(it) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+    // Gallery badges depend on transfer state, not byte-by-byte progress. Suppress progress-only
+    // Room emissions here so a long cloud gallery is not rebuilt during every upload update.
+    val galleryTransfers = transfers.map(GalleryTransferSnapshot::forBadges)
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
     val busy = MutableStateFlow(false)
     val message = MutableStateFlow<String?>(null)
     val candidates = MutableStateFlow<List<Destination>>(emptyList())
     val devicePhotos = MutableStateFlow<List<DevicePhoto>>(emptyList())
     val cacheBytes = MutableStateFlow(0L)
+    val backupPrefs = backup.settings.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), BackupPreferences())
+    private val storageScope = combine(auth, destination) { a, d -> a.accountId to (d?.id ?: 0) }
+    val backupCounts = storageScope.flatMapLatest { (a, d) -> backup.counts(a, d) }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), BackupCounts())
+    val backupCandidates = storageScope.flatMapLatest { (a, d) -> backup.candidates(a, d) }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+    val backupActivity = storageScope.flatMapLatest { (a, d) -> backup.activity(a, d) }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), "No backup scan yet")
+    val backupThroughput = backup.throughput.asStateFlow()
+    val lastIndex = storageScope.flatMapLatest { (a, d) -> backup.indexStatus(a, d) }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+    val backupPreview = MutableStateFlow<BackupPreview?>(null)
+    val mediaAccess = MutableStateFlow(media.access())
+    val viewing = MutableStateFlow(MediaViewState())
+    val thumbnailPaths = MutableStateFlow<Map<String, String>>(emptyMap())
+    private var viewerJob: Job? = null
+    private var devicePhotosJob: Job? = null
+    private val thumbnailJobs = mutableMapOf<String, Job>()
+    private val thumbnailFallbackJobs = mutableSetOf<String>()
 
     init {
         viewModelScope.launch {
             auth.map { it.accountId }.distinctUntilChanged().collectLatest { account ->
+                closeMedia()
+                backupPreview.value = null
                 if (account != 0L) {
                     try {
                         val restored = repository.restoreDestination()
@@ -98,6 +124,63 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
     fun wifi(value: Boolean) = action { preferences.wifi(value) }
     fun charging(value: Boolean) = action { preferences.charging(value) }
     fun refreshCache() { viewModelScope.launch { cacheBytes.value = repository.cacheBytes() } }
-    fun clearCache() = action("Preview cache cleared.") { repository.clearCache(); cacheBytes.value = repository.cacheBytes() }
-    fun loadDevicePhotos() { viewModelScope.launch { runCatching { media.photos() }.onSuccess { devicePhotos.value = it }.onFailure { message.value = "Device media could not be read. Check photo access in Android Settings." } } }
+    fun thumbnailWindow(files: List<CloudFileEntity>, visibleKeys: Set<String> = emptySet()) {
+        val wanted = files.associateBy { it.key }
+        thumbnailJobs.keys.filter { it !in wanted }.forEach { key -> thumbnailJobs.remove(key)?.cancel(); thumbnailFallbackJobs.remove(key) }
+        thumbnailPaths.value = thumbnailPaths.value.filterKeys { it in wanted }
+        wanted.forEach { (key, file) ->
+            val wantsFallback = key in visibleKeys
+            if (key in thumbnailJobs && wantsFallback != (key in thumbnailFallbackJobs)) {
+                thumbnailJobs.remove(key)?.cancel()
+                thumbnailFallbackJobs.remove(key)
+            }
+            if (key in thumbnailPaths.value || key in thumbnailJobs) return@forEach
+            if (wantsFallback) thumbnailFallbackJobs.add(key) else thumbnailFallbackJobs.remove(key)
+            val job = viewModelScope.launch {
+                try { repository.thumbnail(file, allowFullFallback = wantsFallback)?.let { thumbnailPaths.value = thumbnailPaths.value + (key to it.path) } }
+                catch (cancelled: CancellationException) { throw cancelled }
+                catch (_: Exception) { /* A later visible-window pass can retry after a transient failure. */ }
+                finally { if (thumbnailJobs[key] == coroutineContext[Job]) { thumbnailJobs.remove(key); thumbnailFallbackJobs.remove(key) } }
+            }
+            thumbnailJobs[key] = job
+        }
+    }
+    fun clearCache() = action("Preview cache cleared.") { thumbnailJobs.values.forEach(Job::cancel); thumbnailJobs.clear(); thumbnailFallbackJobs.clear(); thumbnailPaths.value = emptyMap(); repository.clearCache(); cacheBytes.value = repository.cacheBytes() }
+    fun loadDevicePhotos() {
+        // Activity resume and the permission callback can arrive together. Keep one MediaStore
+        // cursor traversal alive instead of launching duplicate scans of the same library.
+        if (devicePhotosJob?.isActive == true) return
+        devicePhotosJob = viewModelScope.launch {
+            mediaAccess.value = media.access()
+            try { devicePhotos.value = media.photos() }
+            catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { devicePhotos.value = emptyList(); message.value = "Device media could not be read. Check photo access in Android Settings." }
+        }
+    }
+    fun previewBackup(videos: Boolean, albums: Set<String>) = action { backupPreview.value = backup.preview(videos, albums) }
+    fun enableBackup() = action("Automatic backup enabled. Android will schedule eligible files under your chosen constraints.") {
+        backup.enable(requireNotNull(backupPreview.value)); backupPreview.value = null
+    }
+    fun disableBackup() = action { backup.disable() }
+    fun pauseBackup(paused: Boolean) = action { backup.pause(paused) }
+    fun backupNow() = action("Backup scheduled. Network, charging and Android background limits still apply.") { backup.now() }
+    fun retryBackups() = action { backup.retryFailed() }
+    fun cacheLimit(mb: Int) = action { preferences.cacheLimit(mb); repository.trimCache(); cacheBytes.value = repository.cacheBytes() }
+    fun openMedia(file: CloudFileEntity) {
+        viewerJob?.cancel()
+        viewing.value = MediaViewState(key = file.key, total = file.size)
+        viewerJob = viewModelScope.launch {
+            try {
+                repository.viewMedia(file, progress = { viewing.value = viewing.value.copy(bytes = it) }) {
+                    viewing.value = MediaViewState(file.key, it.path, bytes = file.size, total = file.size)
+                    awaitCancellation()
+                }
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (error: Exception) { viewing.value = MediaViewState(file.key, error = VaultRepository.friendlyError(error), total = file.size) }
+        }
+    }
+    fun cancelMedia() { viewerJob?.cancel(); viewing.value = viewing.value.copy(error = "Download cancelled. Retry when ready.") }
+    fun closeMedia() { viewerJob?.cancel(); viewerJob = null; viewing.value = MediaViewState() }
 }
+
+data class MediaViewState(val key: String = "", val path: String? = null, val error: String? = null, val bytes: Long = 0, val total: Long = 0)

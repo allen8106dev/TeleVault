@@ -25,6 +25,7 @@ import androidx.compose.material.icons.automirrored.filled.*
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -40,9 +41,17 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.LifecycleEventObserver
+import android.widget.VideoView
+import android.widget.MediaController
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import androidx.core.net.toUri
 import androidx.navigation.compose.*
 import coil3.compose.AsyncImage
@@ -57,8 +66,8 @@ import java.util.Date
 import java.util.Locale
 
 private data class Tab(val route: String, val label: String, val icon: ImageVector)
-private val tabs = listOf(Tab("photos", "Photos", Icons.Default.PhotoLibrary), Tab("drive", "Drive", Icons.Default.Folder),
-    Tab("transfers", "Transfers", Icons.Default.SwapVert), Tab("settings", "Settings", Icons.Default.Settings))
+private val tabs = listOf(Tab("photos", "Photos", Icons.Default.PhotoLibrary), Tab("files", "Files", Icons.Default.Folder),
+    Tab("backup", "Backup", Icons.Default.Backup), Tab("settings", "Settings", Icons.Default.Settings))
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -71,8 +80,10 @@ fun TeleVaultApp(vm: VaultViewModel, prefs: Preferences) {
     val destination by vm.destination.collectAsStateWithLifecycle()
     val indexedFiles by vm.files.collectAsStateWithLifecycle()
     val indexedTransfers by vm.transfers.collectAsStateWithLifecycle()
-    val files = indexedFiles.filter { it.accountId == auth.accountId && it.chatId == destination?.id }
-    val transfers = indexedTransfers.filter { it.accountId == auth.accountId }
+    val indexedGalleryTransfers by vm.galleryTransfers.collectAsStateWithLifecycle()
+    val files = remember(indexedFiles, auth.accountId, destination?.id) { indexedFiles.filter { it.accountId == auth.accountId && it.chatId == destination?.id } }
+    val transfers = remember(indexedTransfers, auth.accountId) { indexedTransfers.filter { it.accountId == auth.accountId } }
+    val galleryTransfers = remember(indexedGalleryTransfers, auth.accountId) { indexedGalleryTransfers.filter { it.accountId == auth.accountId } }
     val busy by vm.busy.collectAsStateWithLifecycle()
     val message by vm.message.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
@@ -96,31 +107,24 @@ fun TeleVaultApp(vm: VaultViewModel, prefs: Preferences) {
     LaunchedEffect(message) { message?.let { snackbar.showSnackbar(it, duration = SnackbarDuration.Long); vm.message.value = null } }
     Scaffold(
         snackbarHost = { SnackbarHost(snackbar) },
-        topBar = { TopAppBar(title = {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Icon(Icons.Default.Cloud, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(28.dp))
-                Text("TeleVault", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-            }
-        }, actions = { IconButton(onClick = { settings() }) {
-            Icon(if (auth.step == AuthStep.READY) Icons.Default.AccountCircle else Icons.Default.PersonOutline, "Account and settings")
-        } }) },
+        topBar = { TopAppBar(title = { Text("TeleVault", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold) }) },
         bottomBar = { NavigationBar {
             tabs.forEach { tab -> NavigationBarItem(selected = route == tab.route, onClick = {
                 nav.navigate(tab.route) { popUpTo(nav.graph.startDestinationId) { saveState = true }; restoreState = true; launchSingleTop = true }
             }, icon = { Icon(tab.icon, tab.label) }, label = { Text(tab.label) }) }
         } },
         floatingActionButton = {
-            if (route in listOf("photos", "drive")) ExtendedFloatingActionButton(onClick = {
+            if (route in listOf("photos", "files")) ExtendedFloatingActionButton(onClick = {
                 if (uploadAllowed()) { if (route == "photos") picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)) else documents.launch(arrayOf("*/*")) }
-            }, icon = { Icon(Icons.Default.Add, null) }, text = { Text(if (route == "photos") "Back up photos" else "Upload file") })
+            }, icon = { Icon(Icons.Default.Add, null) }, text = { Text(if (route == "photos") "Back up selected" else "Upload files") })
         },
     ) { insets ->
         Column(Modifier.fillMaxSize().padding(insets).imePadding()) {
             if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
             NavHost(nav, startDestination = "photos", modifier = Modifier.weight(1f)) {
-                composable("photos") { PhotosScreen(vm, files, transfers, auth, onConnect = { settings() }, onCloudFile = { detail = it }) }
-                composable("drive") { DriveScreen(files, destination, auth, onConnect = { settings() }, onFile = { detail = it }, onDelete = { deleting = it }) }
-                composable("transfers") { TransfersScreen(transfers, vm) }
+                composable("photos") { PhotosScreen(vm, files, galleryTransfers, auth, onConnect = { settings() }, onCloudFile = { detail = it }) }
+                composable("files") { DriveScreen(files, destination, auth, onConnect = { settings() }, onFile = { detail = it }, onDelete = { deleting = it }) }
+                composable("backup") { BackupScreen(transfers, vm, auth, destination, busy) }
                 composable("settings") { SettingsScreen(vm, prefs, auth, destination, busy) }
             }
         }
@@ -157,7 +161,7 @@ private fun Onboarding(onFinish: () -> Unit) {
     val titles = listOf("Your files.\nYour cloud.", "Powered by your\nTelegram account.", "Back up\nwhat matters.", "Stay in control.")
     val descriptions = listOf("A considered home for your photos, videos, and documents. Familiar to browse. Simple to keep.",
         "Connect your own account and choose a dedicated private channel for your original files.",
-        "Choose photos and documents to back up, track every transfer, and recover your library on another device. Automatic backup is planned for a future release.",
+        "Choose photos and documents to back up, track each transfer, and recover your library on another device. Automatic backup is optional and can be enabled in Backup.",
         "TeleVault is independent and not affiliated with Telegram. Cloud storage follows Telegram's terms and limits. It is not end-to-end encrypted. Keep another backup of important memories.")
     val icons = listOf(Icons.Default.CloudQueue, Icons.Default.AccountCircle, Icons.Default.Backup, Icons.Default.VerifiedUser)
     Surface(Modifier.fillMaxSize()) {
@@ -182,14 +186,6 @@ private fun Onboarding(onFinish: () -> Unit) {
 }
 
 @Composable
-private fun ScreenTitle(title: String, subtitle: String) {
-    Column(Modifier.padding(horizontal = 20.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text(title, style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.Bold)
-        Text(subtitle, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
-    }
-}
-
-@Composable
 private fun EmptyState(icon: ImageVector, title: String, description: String, modifier: Modifier = Modifier, action: (@Composable () -> Unit)? = null) {
     Column(modifier.fillMaxWidth().padding(28.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(14.dp)) {
         Icon(icon, null, Modifier.size(52.dp), tint = MaterialTheme.colorScheme.primary)
@@ -204,26 +200,57 @@ private data class GalleryItem(val key: String, val name: String, val uri: Any?,
 @Composable
 private fun PhotosScreen(vm: VaultViewModel, files: List<CloudFileEntity>, transfers: List<TransferEntity>, auth: AuthState, onConnect: () -> Unit, onCloudFile: (CloudFileEntity) -> Unit) {
     val device by vm.devicePhotos.collectAsStateWithLifecycle()
+    val thumbnailPaths by vm.thumbnailPaths.collectAsStateWithLifecycle()
+    val gridState = rememberLazyGridState()
     var source by rememberSaveable { mutableStateOf("All") }
     var viewer by remember { mutableStateOf<GalleryItem?>(null) }
+    LaunchedEffect(auth.accountId) { viewer = null; vm.closeMedia() }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { vm.loadDevicePhotos() }
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { vm.loadDevicePhotos() }
-    val gallery = remember(files, device, source, transfers) {
+    val destinationId = vm.destination.value?.id ?: 0L
+    val gallery = remember(files, device, source, transfers, auth.accountId, destinationId) {
         val cloud = if (source == "Device") emptyList() else files.filter { it.mimeType.startsWith("image/") || it.mimeType.startsWith("video/") }.map {
             GalleryItem(it.key, it.name, it.localPath?.let(::File), it.createdAt, it.mimeType.startsWith("video/"), "Stored in cloud", cloud = it)
         }
+        // Build lookup tables once per gallery input. A linear Room query for every local
+        // photo made a 500 item device window perform millions of comparisons on the UI thread.
+        val transferByUri = transfers.asSequence().filter { it.sourceUri.isNotBlank() }
+            .groupBy { it.sourceUri }.mapValues { (_, rows) -> rows.maxBy { it.createdAt } }
+        val cloudByKey = files.associateBy { it.key }
+        val cloudByIdentity = files.associateBy { it.id to it.size }
         val local = if (source == "Cloud") emptyList() else device.map { photo ->
-            val transfer = transfers.firstOrNull { it.sourceUri == photo.uri }
+            val transfer = transferByUri[photo.uri]
             val confirmed = transfer?.takeIf { it.state == "COMPLETED" && photo.modifiedAt <= it.createdAt + 1000 }?.let { operation ->
-                files.firstOrNull { (it.key == operation.cloudKey || it.id == operation.id) && it.size == photo.size }
-            }
+                (operation.cloudKey?.let(cloudByKey::get) ?: cloudByIdentity[operation.id to photo.size])
+                    ?.takeIf { it.size == photo.size }
+            } ?: cloudByIdentity[BackupPolicy.identity(auth.accountId, destinationId, photo) to photo.size]
             GalleryItem(photo.uri, photo.name, photo.uri, photo.createdAt, photo.mimeType.startsWith("video/"),
-                when { confirmed != null -> "Device & cloud"; transfer?.state == "FAILED" -> "Backup failed"; transfer != null && transfer.state !in setOf("COMPLETED", "CANCELLED") -> "Backing up"; else -> "On device" }, deviceUri = photo.uri)
+                when { confirmed != null -> "Device & cloud"; transfer?.state == "FAILED" -> "Backup failed"; transfer != null && transfer.state !in setOf("COMPLETED", "CANCELLED") -> "Backing up"; else -> "On device" }, cloud = confirmed, deviceUri = photo.uri)
         }
-        (cloud + local).sortedByDescending { it.createdAt }
+        val matched = local.mapNotNull { it.cloud?.key }.toSet()
+        (cloud.filter { it.key !in matched } + local).sortedByDescending { it.createdAt }
     }
+    val galleryKeys = remember(gallery) { gallery.map { it.key } }
+    val galleryPositions = remember(gallery) { galleryKeys.withIndex().associate { it.value to it.index } }
+    val gallerySections = remember(gallery) { gallery.groupBy { month(it.createdAt) }.toList() }
+    LaunchedEffect(gridState, gallery) {
+        snapshotFlow {
+            val positions = gridState.layoutInfo.visibleItemsInfo.mapNotNull { info ->
+                val key = info.key as? String ?: return@mapNotNull null
+                galleryPositions[key]
+            }
+            if (positions.isEmpty()) emptyList<CloudFileEntity>() to emptySet() else {
+                val first = (positions.min() - 6).coerceAtLeast(0)
+                val last = (positions.max() + 6).coerceAtMost(gallery.size - 1)
+                val files = gallery.subList(first, last + 1).asSequence()
+                    .filter { it.deviceUri == null }.mapNotNull { it.cloud }.distinctBy { it.key }.toList()
+                val visible = gridState.layoutInfo.visibleItemsInfo.mapNotNull { it.key as? String }.toSet()
+                files to visible
+            }
+        }.distinctUntilChanged().collect { (files, visible) -> vm.thumbnailWindow(files, visible) }
+    }
+    DisposableEffect(Unit) { onDispose { vm.thumbnailWindow(emptyList(), emptySet()) } }
     Column(Modifier.fillMaxSize()) {
-        ScreenTitle("Your moments", "Original memories, thoughtfully kept.")
         Row(Modifier.padding(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             listOf("All", "Cloud", "Device").forEach { value -> FilterChip(selected = source == value, onClick = { source = value }, label = { Text(value) }) }
         }
@@ -235,16 +262,17 @@ private fun PhotosScreen(vm: VaultViewModel, files: List<CloudFileEntity>, trans
             })
         }, modifier = Modifier.padding(horizontal = 12.dp)) { Icon(Icons.Default.PhotoLibrary, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text("Choose device library access") }
         if (gallery.isEmpty()) {
-            EmptyState(Icons.Default.PhotoLibrary, "Room for your memories", "Use Back up photos to pick specific photos without library access. To browse device photos here, choose library access above. Cloud photos appear after a verified upload or index rebuild.", Modifier.weight(1f), action = {
+            EmptyState(Icons.Default.PhotoLibrary, "No photos to show", "Choose device library access or select photos to back up.", Modifier.weight(1f), action = {
                 if (auth.step != AuthStep.READY) OutlinedButton(onClick = onConnect) { Text("Connect Telegram") }
             })
         } else {
-            LazyVerticalGrid(columns = GridCells.Adaptive(110.dp), contentPadding = PaddingValues(start = 3.dp, end = 3.dp, bottom = 96.dp), horizontalArrangement = Arrangement.spacedBy(3.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                gallery.groupBy { month(it.createdAt) }.forEach { (month, items) ->
+            LazyVerticalGrid(state = gridState, columns = GridCells.Adaptive(110.dp), contentPadding = PaddingValues(start = 3.dp, end = 3.dp, bottom = 96.dp), horizontalArrangement = Arrangement.spacedBy(3.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                gallerySections.forEach { (month, items) ->
                     item(span = { GridItemSpan(maxLineSpan) }, key = "month:$month") { Text(month, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(16.dp)) }
                     items(items, key = { it.key }) { item ->
                         Box(Modifier.aspectRatio(1f).background(MaterialTheme.colorScheme.surfaceContainer).clickable { viewer = item }) {
-                            if (item.uri != null) AsyncImage(item.uri, item.name, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                            val image = item.cloud?.let { thumbnailPaths[it.key] ?: item.uri } ?: item.uri
+                            if (image != null) AsyncImage(image, item.name, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
                             else Icon(if (item.isVideo) Icons.Default.Videocam else Icons.Default.Image, null, Modifier.align(Alignment.Center).size(32.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                             Surface(Modifier.align(Alignment.BottomStart).padding(4.dp), color = MaterialTheme.colorScheme.surface.copy(alpha = .94f), shape = RoundedCornerShape(4.dp)) {
                                 Row(Modifier.padding(4.dp), horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -260,14 +288,20 @@ private fun PhotosScreen(vm: VaultViewModel, files: List<CloudFileEntity>, trans
     }
     viewer?.let { selected ->
         val initial = gallery.indexOfFirst { it.key == selected.key }.coerceAtLeast(0)
-        PhotoViewer(gallery, initial, onDismiss = { viewer = null }, onDownload = { file -> viewer = null; onCloudFile(file) }, onBackup = { uri -> viewer = null; vm.upload(listOf(uri.toUri())) })
+        PhotoViewer(gallery, initial, vm, onDismiss = { viewer = null }, onDownload = { file -> viewer = null; onCloudFile(file) }, onBackup = { uri -> viewer = null; vm.upload(listOf(uri.toUri())) })
     }
 }
 
 @Composable
-private fun PhotoViewer(items: List<GalleryItem>, initial: Int, onDismiss: () -> Unit, onDownload: (CloudFileEntity) -> Unit, onBackup: (String) -> Unit) {
+private fun PhotoViewer(items: List<GalleryItem>, initial: Int, vm: VaultViewModel, onDismiss: () -> Unit, onDownload: (CloudFileEntity) -> Unit, onBackup: (String) -> Unit) {
     if (items.isEmpty()) return
     val pager = rememberPagerState(initialPage = initial) { items.size }
+    val viewing by vm.viewing.collectAsStateWithLifecycle()
+    val selected = items[pager.currentPage.coerceAtMost(items.lastIndex)]
+    LaunchedEffect(selected.key) {
+        if (selected.deviceUri == null && selected.cloud != null) vm.openMedia(selected.cloud) else vm.closeMedia()
+    }
+    DisposableEffect(Unit) { onDispose { vm.closeMedia() } }
     var zoom by remember(pager.currentPage) { mutableFloatStateOf(1f) }
     var offsetX by remember(pager.currentPage) { mutableFloatStateOf(0f) }
     var offsetY by remember(pager.currentPage) { mutableFloatStateOf(0f) }
@@ -281,8 +315,10 @@ private fun PhotoViewer(items: List<GalleryItem>, initial: Int, onDismiss: () ->
                 }
                 HorizontalPager(pager, userScrollEnabled = zoom <= 1f, modifier = Modifier.weight(1f)) { index ->
                     val item = items[index]
+                    val source = if (item.deviceUri != null) item.deviceUri else viewing.takeIf { it.key == item.cloud?.key }?.path?.let(::File)
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        if (item.uri != null && !item.isVideo) AsyncImage(item.uri, item.name,
+                        if (source != null && item.isVideo && index == pager.currentPage) VideoPlayer(source.toString(), item.key)
+                        else if (source != null && !item.isVideo) AsyncImage(source, item.name,
                             Modifier.fillMaxSize().pointerInput(index, pager.currentPage) {
                                 awaitEachGesture {
                                     awaitFirstDown(requireUnconsumed = false)
@@ -302,8 +338,15 @@ private fun PhotoViewer(items: List<GalleryItem>, initial: Int, onDismiss: () ->
                             }.graphicsLayer { scaleX = zoom; scaleY = zoom; translationX = offsetX; translationY = offsetY }, contentScale = ContentScale.Fit)
                         else Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(16.dp)) {
                             Icon(if (item.isVideo) Icons.Default.Videocam else Icons.Default.CloudDownload, null, Modifier.size(60.dp))
-                            Text(if (item.isVideo) "Original video" else "Download the original to preview")
-                            item.cloud?.let { file -> Button(onClick = { onDownload(file) }) { Text("Download & file details") } }
+                            val error = viewing.takeIf { it.key == item.cloud?.key }?.error
+                            if (error != null) {
+                                Text(error, Modifier.padding(horizontal = 24.dp))
+                                item.cloud?.let { file -> Button(onClick = { vm.openMedia(file) }) { Text("Retry") } }
+                            } else {
+                                CircularProgressIndicator()
+                                Text(if (viewing.bytes >= viewing.total && viewing.total > 0) "Verifying original…" else "Loading original · ${humanSize(viewing.bytes)} / ${humanSize(item.cloud?.size ?: 0)}")
+                                TextButton(onClick = vm::cancelMedia) { Text("Cancel download") }
+                            }
                         }
                     }
                 }
@@ -316,6 +359,28 @@ private fun PhotoViewer(items: List<GalleryItem>, initial: Int, onDismiss: () ->
             }
         }
     }
+}
+
+/** Full verified download before playback; Android's player supplies play/pause, seek and duration. */
+@Composable
+private fun VideoPlayer(source: String, key: String) {
+    val context = LocalContext.current
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    var position by rememberSaveable(key) { mutableIntStateOf(0) }
+    var error by remember(source) { mutableStateOf<String?>(null) }
+    val player = remember(source) { VideoView(context).apply {
+        setMediaController(MediaController(context).also { it.setAnchorView(this) })
+        setVideoURI(if (source.startsWith("content:")) source.toUri() else Uri.fromFile(File(source)))
+        setOnPreparedListener { seekTo(position); start() }
+        setOnErrorListener { _, _, _ -> error = "This video could not be played on this device. Save a copy to open it with another player."; true }
+    } }
+    DisposableEffect(player, lifecycle) {
+        val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_PAUSE) { position = player.currentPosition; player.pause() } }
+        lifecycle.addObserver(observer)
+        onDispose { position = player.currentPosition; player.stopPlayback(); lifecycle.removeObserver(observer) }
+    }
+    if (error != null) Text(requireNotNull(error), Modifier.padding(24.dp))
+    else AndroidView(factory = { player }, modifier = Modifier.fillMaxSize())
 }
 
 @Composable
@@ -331,7 +396,7 @@ private fun DriveScreen(files: List<CloudFileEntity>, destination: Destination?,
             .let { list -> when (sort) { "Name" -> list.sortedBy { it.name.lowercase() }; "Size" -> list.sortedByDescending { it.size }; else -> list.sortedByDescending { it.uploadedAt } } }
     }
     Column(Modifier.fillMaxSize()) {
-        ScreenTitle("Everything, in place", "${files.size} files · ${humanSize(files.sumOf { it.size })} stored")
+        Text("${files.size} files · ${humanSize(files.sumOf { it.size })} stored", Modifier.padding(horizontal = 20.dp, vertical = 8.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth().padding(horizontal = 20.dp), singleLine = true,
             placeholder = { Text("Search your files") }, leadingIcon = { Icon(Icons.Default.Search, null) }, shape = RoundedCornerShape(12.dp))
         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -378,13 +443,15 @@ private fun DriveScreen(files: List<CloudFileEntity>, destination: Destination?,
 }
 
 @Composable
-private fun TransfersScreen(transfers: List<TransferEntity>, vm: VaultViewModel) {
-    val active = transfers.count { it.state !in TransferRules.terminal.map { state -> state.name } }
-    Column {
-        ScreenTitle("On the move", "$active active · ${transfers.count { it.state == "COMPLETED" }} completed")
-        if (transfers.isEmpty()) EmptyState(Icons.Default.SwapVert, "All quiet here", "Your uploads and downloads appear here with their actual progress. Manual transfers use your Wi-Fi and charging preferences.", Modifier.weight(1f))
-        else LazyColumn(contentPadding = PaddingValues(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            items(transfers, key = { it.id }) { transfer ->
+private fun BackupScreen(transfers: List<TransferEntity>, vm: VaultViewModel, auth: AuthState, destination: Destination?, busy: Boolean) {
+    var failuresOnly by rememberSaveable { mutableStateOf(false) }
+    LazyColumn(contentPadding = PaddingValues(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        item { BackupStatus(vm, transfers) }
+        item { BackupControls(vm, auth, destination, busy) }
+        item { Text("Transfers", Modifier.padding(start = 20.dp, top = 16.dp), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold) }
+        item { FilterChip(failuresOnly, { failuresOnly = !failuresOnly }, modifier = Modifier.padding(horizontal = 20.dp), label = { Text(if (failuresOnly) "Showing items needing attention" else "Show items needing attention") }) }
+        if (transfers.isEmpty()) item { Text("No transfers yet", Modifier.padding(horizontal = 20.dp, vertical = 12.dp), color = MaterialTheme.colorScheme.onSurfaceVariant) }
+        items(transfers.filter { !failuresOnly || it.state == "FAILED" }, key = { it.id }) { transfer ->
                 val state = TransferState.valueOf(transfer.state)
                 Surface(color = MaterialTheme.colorScheme.surfaceContainerLow, shape = RoundedCornerShape(12.dp)) {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -407,7 +474,6 @@ private fun TransfersScreen(transfers: List<TransferEntity>, vm: VaultViewModel)
                         }
                     }
                 }
-            }
         }
     }
 }
@@ -421,7 +487,6 @@ private fun SettingsScreen(vm: VaultViewModel, prefs: Preferences, auth: AuthSta
     var info by remember { mutableStateOf<String?>(null) }
     var channelId by rememberSaveable { mutableStateOf("") }
     LazyColumn(contentPadding = PaddingValues(bottom = 28.dp)) {
-        item { ScreenTitle("Make it yours", "Your account. Your preferences. Your control.") }
         item { SectionLabel("ACCOUNT") }
         item {
             Surface(Modifier.padding(horizontal = 20.dp), shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.surfaceContainerLow) {
@@ -443,7 +508,7 @@ private fun SettingsScreen(vm: VaultViewModel, prefs: Preferences, auth: AuthSta
         item {
             Column(Modifier.padding(horizontal = 20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(destination?.let { "${it.title} · ${it.id}" } ?: "No storage channel selected", fontWeight = FontWeight.SemiBold)
-                Text("TeleVault uses a private channel owned by you, with only you as a member. Telegram messages hold your files; folders are logical app metadata.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("A private Telegram channel stores your files. Folders are labels inside TeleVault.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 if (auth.step == AuthStep.READY && auth.accountId != 0L) {
                     OutlinedButton(onClick = vm::discover, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Find existing TeleVault storage") }
                     candidates.forEach { candidate -> OutlinedButton(onClick = { vm.select(candidate.id) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Use ${candidate.title} · ${candidate.id}") } }
@@ -454,18 +519,20 @@ private fun SettingsScreen(vm: VaultViewModel, prefs: Preferences, auth: AuthSta
                 }
             }
         }
-        item { SectionLabel("BACKUP & TRANSFERS") }
-        item { SettingToggle("Wi-Fi only", "Queue manual transfers until an unmetered connection is available.", prefs.wifiOnly, vm::wifi, busy) }
-        item { SettingToggle("Only while charging", "Apply to newly queued transfers.", prefs.chargingOnly, vm::charging, busy) }
-        item { Text("Manual backup is available through the photo picker. Automatic background backup is not available in Phase 1. Device originals are never deleted.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp)) }
+        item { SectionLabel("NETWORK") }
+        item { SettingToggle("Wi-Fi only", "Use Wi-Fi for uploads and downloads.", prefs.wifiOnly, vm::wifi, busy) }
+        item { SettingToggle("Only while charging", "Wait to transfer until the phone is charging.", prefs.chargingOnly, vm::charging, busy) }
         item { SectionLabel("APPEARANCE") }
         item { Row(Modifier.padding(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             listOf("system" to "System", "light" to "Light", "dark" to "Dark").forEach { (value, label) -> FilterChip(prefs.theme == value, { vm.theme(value) }, label = { Text(label) }, enabled = !busy) }
         } }
-        item { SectionLabel("LOCAL STORAGE") }
-        item { ListItem(headlineContent = { Text("Preview cache") }, supportingContent = { Text("${humanSize(cache)} · Session files and verified downloads are kept separately.") }, trailingContent = { TextButton(onClick = vm::clearCache, enabled = !busy) { Text("Clear") } }) }
+        item { SectionLabel("STORAGE") }
+        item { ListItem(headlineContent = { Text("Temporary media cache") }, supportingContent = { Text("${humanSize(cache)} used · Cached previews and verified media") }, trailingContent = { TextButton(onClick = vm::clearCache, enabled = !busy) { Text("Clear cache") } }) }
+        item { Row(Modifier.padding(horizontal = 20.dp).horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf(256, 512, 1024, 2048).forEach { mb -> FilterChip(prefs.cacheMb == mb, onClick = { vm.cacheLimit(mb) }, label = { Text(if (mb < 1024) "$mb MB" else "${mb / 1024} GB") }, enabled = !busy) }
+        } }
         item { SectionLabel("ABOUT") }
-        item { ListItem(headlineContent = { Text("TeleVault ${BuildConfig.VERSION_NAME}") }, supportingContent = { Text("Independent. Personal. Built around your files.") }, leadingContent = { Icon(Icons.Default.CloudQueue, null) }) }
+        item { ListItem(headlineContent = { Text("TeleVault ${BuildConfig.VERSION_NAME}") }, supportingContent = { Text("Private file storage using your Telegram account") }, leadingContent = { Icon(Icons.Default.CloudQueue, null) }) }
         item { SettingsLink("Privacy & storage limits", Icons.Default.PrivacyTip) { info = "TeleVault is an independent third-party app, not affiliated with Telegram. Selected files are uploaded directly through your own Telegram account to your approved private channel. Authentication stays in app-private TDLib storage; TeleVault has no separate server, ads, or analytics. Telegram cloud storage is not end-to-end encrypted. Telegram's terms, quotas, API restrictions, and account limits apply. This version uses a conservative 2 GB file limit. Keep an independent backup of important files. Permissions are requested only for browsing your device library; the photo picker needs no broad library access. Uninstalling removes local preferences and session data; recover files by choosing your original channel and rebuilding its index." } }
         item { SettingsLink("Open-source acknowledgements", Icons.Default.Code) { info = "TDLib — Boost Software License 1.0 (Telegram). Kotlin, AndroidX, Jetpack Compose, Material 3, Room, DataStore, WorkManager, Hilt — Apache License 2.0. Coil — Apache License 2.0. Official TDLib source and license are recorded in docs/tdlib. No native TDLib binary is bundled until its provenance and version are verified." } }
     }
@@ -475,6 +542,126 @@ private fun SettingsScreen(vm: VaultViewModel, prefs: Preferences, auth: AuthSta
     if (logout) AlertDialog(onDismissRequest = { logout = false }, title = { Text("Sign out of Telegram?") }, text = { Text("Active transfers will stop. Cloud files stay in your private channel. Reconnect the same account to access them again.") },
         confirmButton = { TextButton(onClick = { logout = false; vm.logout() }) { Text("Sign out") } }, dismissButton = { TextButton(onClick = { logout = false }) { Text("Stay connected") } })
     info?.let { text -> AlertDialog(onDismissRequest = { info = null }, title = { Text("About TeleVault") }, text = { Text(text, Modifier.verticalScroll(rememberScrollState())) }, confirmButton = { TextButton(onClick = { info = null }) { Text("Done") } }) }
+}
+
+@Composable
+private fun BackupControls(vm: VaultViewModel, auth: AuthState, destination: Destination?, busy: Boolean) {
+    val backup by vm.backupPrefs.collectAsStateWithLifecycle()
+    val preview by vm.backupPreview.collectAsStateWithLifecycle()
+    val index by vm.lastIndex.collectAsStateWithLifecycle()
+    var setup by rememberSaveable { mutableStateOf(false) }
+    var videos by rememberSaveable { mutableStateOf(false) }
+    val scoped = backup.account == auth.accountId && backup.chat == destination?.id
+    val enabled = backup.enabled && scoped
+    val permissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        vm.loadDevicePhotos(); vm.previewBackup(videos, emptySet())
+    }
+    val notifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    Column(Modifier.padding(horizontal = 20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("Back up selected photos to your private storage. Device originals stay on your phone.", style = MaterialTheme.typography.bodySmall)
+        if (enabled) {
+            Text(if (backup.videos) "Photos and videos" else "Photos only")
+            Text(if (backup.albums.isEmpty()) "All accessible folders" else "${backup.albums.size} folders selected", style = MaterialTheme.typography.bodySmall)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = { vm.pauseBackup(!backup.paused) }, enabled = !busy) { Text(if (backup.paused) "Resume" else "Pause") }
+                TextButton(onClick = vm::disableBackup, enabled = !busy) { Text("Disable") }
+            }
+            Button(onClick = vm::backupNow, enabled = !busy && !backup.paused) { Text("Back up now") }
+            Text("To change folders or include videos, turn off backup and set it up again.", style = MaterialTheme.typography.bodySmall)
+        } else {
+            Button(onClick = { setup = true }, enabled = !busy && auth.step == AuthStep.READY && destination != null && index != null) { Text("Set up automatic backup") }
+            if (index == null) Text("Choose storage and finish Rebuild cloud index before setup.", style = MaterialTheme.typography.bodySmall)
+        }
+        if (Build.VERSION.SDK_INT >= 33) TextButton(onClick = { notifications.launch(Manifest.permission.POST_NOTIFICATIONS) }) { Text("Allow transfer notifications") }
+        Text("Automatic backup can only find media Android allows TeleVault to access.", style = MaterialTheme.typography.bodySmall)
+    }
+    if (setup) AlertDialog(onDismissRequest = { setup = false }, title = { Text("Choose what to back up") }, text = {
+        Column {
+            Text("Choose whether to include videos. You can review folders and the item count before backup starts.")
+            Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(videos, { videos = it }); Text("Include videos") }
+        }
+    }, confirmButton = { TextButton(onClick = {
+        setup = false
+        permissions.launch(buildList {
+            if (Build.VERSION.SDK_INT >= 33) {
+                add(Manifest.permission.READ_MEDIA_IMAGES)
+                if (videos) add(Manifest.permission.READ_MEDIA_VIDEO)
+                if (Build.VERSION.SDK_INT >= 34) add(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
+            } else add(Manifest.permission.READ_EXTERNAL_STORAGE)
+        }.toTypedArray())
+    }) { Text("Review library") } }, dismissButton = { TextButton(onClick = { setup = false }) { Text("Cancel") } })
+    preview?.let { p -> AlertDialog(onDismissRequest = { vm.backupPreview.value = null }, title = { Text("Confirm initial backup") }, text = {
+        Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("${p.count} accessible ${if (p.videos) "photos and videos" else "photos"} will be checked. Verified cloud copies are kept; new eligible media can be backed up automatically.")
+            if (p.limited) Text("Access is limited. These counts do not cover your entire library.", color = MaterialTheme.colorScheme.error)
+            Text("Folders (no selection means all):", fontWeight = FontWeight.SemiBold)
+            p.albums.forEach { (album, count) -> Row(verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(album in p.selectedAlbums, onCheckedChange = { vm.previewBackup(p.videos, toggle(p.selectedAlbums, album)) }, enabled = !busy)
+                Text("$album · $count")
+            } }
+            Text("Uploads follow Wi-Fi and charging preferences. Large libraries may take several Android-scheduled batches.")
+        }
+    }, confirmButton = { TextButton(onClick = vm::enableBackup, enabled = !busy) { Text("Enable and back up") } },
+        dismissButton = { TextButton(onClick = { vm.backupPreview.value = null }) { Text("Cancel") } }) }
+}
+
+@Composable
+private fun BackupStatus(vm: VaultViewModel, transfers: List<TransferEntity>) {
+    val counts by vm.backupCounts.collectAsStateWithLifecycle()
+    val speed by vm.backupThroughput.collectAsStateWithLifecycle()
+    val activity by vm.backupActivity.collectAsStateWithLifecycle()
+    val backup by vm.backupPrefs.collectAsStateWithLifecycle()
+    val prefs by vm.prefs.collectAsStateWithLifecycle()
+    val destination by vm.destination.collectAsStateWithLifecycle()
+    val auth by vm.auth.collectAsStateWithLifecycle()
+    val access by vm.mediaAccess.collectAsStateWithLifecycle()
+    val index by vm.lastIndex.collectAsStateWithLifecycle()
+    val enabled = backup.enabled && backup.account == auth.accountId && backup.chat == destination?.id
+    val discovered = counts.eligible
+    val completed = counts.completed.coerceAtMost(discovered)
+    val progress = if (discovered > 0) completed.toFloat() / discovered else 0f
+    val waitConditions = buildList {
+        if (prefs?.wifiOnly != false) add("Wi-Fi")
+        if (prefs?.chargingOnly == true) add("charging")
+    }.joinToString(" and ")
+    val rateLimitMessage = transfers.firstOrNull { it.state == "FAILED" && it.error?.contains("wait", ignoreCase = true) == true }?.error
+    val waitingForCooldown = activity.contains("wait", ignoreCase = true) || activity.contains("cooldown", ignoreCase = true) || rateLimitMessage != null
+    val status = when {
+        !enabled -> "Automatic backup is off"
+        backup.paused -> "Backup is paused"
+        waitingForCooldown -> "Telegram requested a cooldown"
+        counts.failed > 0 -> "Some items need attention"
+        activity.contains("Discovering", ignoreCase = true) -> "Checking your library"
+        counts.uploading > 0 -> "Backing up your photos"
+        counts.pending > 0 -> if (waitConditions.isNotBlank()) "Waiting for $waitConditions or Android scheduling" else "Waiting for network or Android scheduling"
+        discovered > 0 && completed >= discovered -> "Backup complete"
+        activity.contains("Scan finished", ignoreCase = true) && discovered == 0 -> "No items need backup"
+        activity.contains("Scan finished", ignoreCase = true) -> "Backup is up to date"
+        activity.contains("No automatic backup scan yet", ignoreCase = true) -> "Ready when you are"
+        else -> activity
+    }
+    Surface(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceContainerLow) {
+        Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text(status, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Medium)
+            if (rateLimitMessage != null) Text("$rateLimitMessage Review the affected transfer before retrying.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (enabled && discovered > 0 && !activity.contains("Discovering", ignoreCase = true)) {
+                LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
+                Text("${(progress * 100).toInt()}% complete", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Medium)
+                Text("$completed of $discovered discovered items backed up", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            } else if (enabled && counts.uploading > 0) {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            }
+            if (speed.uploadedBytes > 0 || speed.currentBytesPerSecond > 0) {
+                val activeSpeed = if (counts.uploading > 0) "${humanSize(speed.currentBytesPerSecond)}/s current · " else ""
+                Text("$activeSpeed${humanSize(speed.averageBytesPerSecond)}/s batch average · ${speed.filesPerMinute} files/min · ${humanSize(speed.uploadedBytes)} confirmed", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            if (enabled) Text(destination?.title.orEmpty(), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (enabled && !access.full(backup.videos)) Text("Counts cover only media Android lets TeleVault access.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (index == null) Text("Choose storage and finish recovery before enabling backup.", style = MaterialTheme.typography.bodySmall)
+            counts.lastSuccess?.let { Text("Last backed up ${date(it)}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+            if (counts.failed > 0 && enabled && !backup.paused) TextButton(onClick = vm::retryBackups) { Text("Review and retry failed items") }
+        }
+    }
 }
 
 @Composable

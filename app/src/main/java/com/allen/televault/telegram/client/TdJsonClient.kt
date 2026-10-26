@@ -19,13 +19,13 @@ import javax.inject.Singleton
 
 fun td(type: String, vararg fields: Pair<String, Any?>) = JSONObject().put("@type", type).apply { fields.forEach { (key, value) -> put(key, value ?: JSONObject.NULL) } }
 
-class TelegramException(val code: Int, val retryAfterSeconds: Long? = null) : Exception(when {
+class TelegramException(val code: Int, retryAfterSeconds: Long? = null) : CloudOperationException(when {
     code == 429 -> "Telegram asked us to wait${retryAfterSeconds?.let { " $it seconds" } ?: ""}. Please retry later."
     code == 401 -> "Your Telegram session has expired. Please connect again."
     code == 400 -> "Telegram could not accept this request. Check your input and try again."
     code == 403 -> "Telegram denied access. Check that you own the private storage channel."
     else -> "Telegram could not finish this request. Please try again."
-})
+}, transient = code == 429 || code >= 500, retryAfterSeconds = retryAfterSeconds ?: if (code == 429) 60 else null)
 
 @Singleton
 class TdJsonClient @Inject constructor(@param:ApplicationContext private val context: Context, private val keys: DatabaseKeyStore) {

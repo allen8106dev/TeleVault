@@ -1,5 +1,8 @@
 package com.allen.televault.telegram.storage
 
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.media.MediaMetadataRetriever
 import com.allen.televault.domain.model.*
 import com.allen.televault.domain.repository.CloudStorageProvider
 import com.allen.televault.telegram.client.TdJsonClient
@@ -10,6 +13,8 @@ import kotlinx.coroutines.*
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.Base64
+import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -93,11 +98,16 @@ class TelegramStorageProvider @Inject constructor(private val client: TdJsonClie
         verifyDestination(chatId)
         metadata.validate()
         require(file.isFile && file.length() == metadata.size) { "The selected file changed before upload. Select it again." }
-        val input = td("inputMessageDocument", "document" to td("inputDocument", "document" to td("inputFileLocal", "path" to file.path), "disable_content_type_detection" to true),
+        val thumbnail = createUploadThumbnail(file, metadata.mime)
+        val thumbInput = thumbnail?.let { (preview, width, height) ->
+            td("inputThumbnail", "thumbnail" to td("inputFileLocal", "path" to preview.path), "width" to width, "height" to height)
+        }
+        val input = td("inputMessageDocument", "document" to td("inputDocument", "document" to td("inputFileLocal", "path" to file.path),
+            "thumbnail" to thumbInput, "disable_content_type_detection" to true),
             "caption" to td("formattedText", "text" to metadata.encode(), "entities" to JSONArray()))
         client.outgoingStorageChats.add(chatId)
         val pending = try { client.request(td("sendMessage", "chat_id" to chatId, "input_message_content" to input)) }
-        catch (error: Exception) { client.outgoingStorageChats.remove(chatId); throw error }
+        catch (error: Exception) { client.outgoingStorageChats.remove(chatId); thumbnail?.first?.delete(); throw error }
         val pendingId = pending.getLong("id")
         val key = "$chatId:$pendingId"
         val documentFile = document(pending)?.getJSONObject("document")?.getJSONObject("document")
@@ -123,23 +133,55 @@ class TelegramStorageProvider @Inject constructor(private val client: TdJsonClie
             return requireNotNull(map(remote)) { "Telegram accepted the message but file metadata could not be verified. Rebuild your index before retrying." }
                 .also { require(it.id == metadata.id && it.sha256 == metadata.sha256) { "Cloud metadata verification failed." } }
         } catch (cancelled: CancellationException) {
-            // User cancellation revokes only this newly created transfer message, never device originals.
-            withContext(NonCancellable) {
-                runCatching {
-                    val messageId = client.sentMessages[key]?.optLong("id") ?: pendingId
-                    client.request(td("deleteMessages", "chat_id" to chatId, "message_ids" to JSONArray().put(messageId), "revoke" to true))
-                }
-            }
+            // Android can cancel a worker without user intent. Never delete a cloud message
+            // in response; the durable transfer intent is reconciled before any resend.
             throw cancelled
         } finally {
             client.outgoingStorageChats.remove(chatId)
             client.sentMessages.remove(key)
             client.sendErrors.remove(key)
             fileId?.let { client.files.remove(it); client.trackedFiles.remove(it) }
+            thumbnail?.first?.delete()
         }
     }
 
+    private fun createUploadThumbnail(file: File, mimeType: String): Triple<File, Int, Int>? = runCatching {
+        if (!mimeType.startsWith("image/") && !mimeType.startsWith("video/")) return null
+        val source = if (mimeType.startsWith("image/")) {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.path, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+            var sample = 1
+            while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 640) sample *= 2
+            BitmapFactory.decodeFile(file.path, BitmapFactory.Options().apply { inSampleSize = sample })
+        } else {
+            val retriever = MediaMetadataRetriever()
+            try {
+                retriever.setDataSource(file.path)
+                if (android.os.Build.VERSION.SDK_INT >= 27) retriever.getScaledFrameAtTime(0,
+                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 640, 640)
+                else retriever.getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            }
+            finally { retriever.release() }
+        } ?: return null
+        val factor = (maxOf(source.width, source.height) / 320f).coerceAtLeast(1f)
+        val preview = if (factor > 1f) Bitmap.createScaledBitmap(source,
+            (source.width / factor).toInt().coerceAtLeast(1), (source.height / factor).toInt().coerceAtLeast(1), true) else source
+        val width = preview.width
+        val height = preview.height
+        val output = File(file.parentFile, ".${UUID.randomUUID()}.thumb.jpg")
+        val written = output.outputStream().use { preview.compress(Bitmap.CompressFormat.JPEG, 78, it) }
+        if (preview !== source) preview.recycle()
+        source.recycle()
+        if (!written || !output.isFile || output.length() !in 1..CLOUD_THUMBNAIL_LIMIT.toLong()) {
+            output.delete()
+            return null
+        }
+        Triple(output, width, height)
+    }.getOrNull()
+
     override suspend fun download(file: CloudFile, onProgress: suspend (Long) -> Unit): File {
+        require(currentAccountId() == file.accountId) { "Reconnect the account that owns this media." }
         verifyDestination(file.chatId)
         val message = client.request(td("getMessage", "chat_id" to file.chatId, "message_id" to file.messageId))
         val current = requireNotNull(map(message)) { "The stored document no longer has valid TeleVault metadata." }
@@ -173,6 +215,47 @@ class TelegramStorageProvider @Inject constructor(private val client: TdJsonClie
         }
     }
 
+    override suspend fun downloadThumbnail(file: CloudFile): ByteArray? {
+        require(currentAccountId() == file.accountId) { "Reconnect the account that owns this media." }
+        verifyDestination(file.chatId)
+        val message = client.request(td("getMessage", "chat_id" to file.chatId, "message_id" to file.messageId))
+        val current = requireNotNull(map(message)) { "The stored document no longer has valid TeleVault metadata." }
+        require(current.id == file.id && current.sha256 == file.sha256) { "Cloud document metadata changed. Rebuild your index." }
+        val doc = document(message)?.optJSONObject("document") ?: return null
+        val tiny = doc.optJSONObject("thumbnail")?.optJSONObject("file")
+        val thumbId = tiny?.optInt("id", 0) ?: 0
+        val thumbSize = tiny?.optLong("size", 0) ?: 0
+        if (thumbId <= 0 || thumbSize !in 1..MAX_THUMBNAIL_BYTES.toLong()) {
+            val encoded = doc.optJSONObject("minithumbnail")?.optString("data").orEmpty()
+            return runCatching { Base64.getDecoder().decode(encoded).takeIf { it.isNotEmpty() && it.size <= MAX_THUMBNAIL_BYTES } }.getOrNull()
+        }
+        client.trackedFiles.add(thumbId)
+        var complete = false
+        try {
+            var result = client.request(td("downloadFile", "file_id" to thumbId, "priority" to 8, "offset" to 0, "limit" to MAX_THUMBNAIL_BYTES, "synchronous" to false))
+            return withTimeout(15_000L) {
+                while (true) {
+                    val local = result.optJSONObject("local") ?: JSONObject()
+                    if (local.optBoolean("is_downloading_completed")) {
+                        val path = local.optString("path")
+                        val downloaded = File(path)
+                        if (!downloaded.isFile || downloaded.length() !in 1..MAX_THUMBNAIL_BYTES.toLong()) return@withTimeout null
+                        complete = true
+                        return@withTimeout withContext(Dispatchers.IO) { downloaded.readBytes() }
+                    }
+                    if (!local.optBoolean("is_downloading_active") && local.optLong("downloaded_size") == 0L) return@withTimeout null
+                    delay(250)
+                    result = client.files[thumbId] ?: client.request(td("getFile", "file_id" to thumbId))
+                }
+                @Suppress("UNREACHABLE_CODE") null
+            }
+        } finally {
+            client.files.remove(thumbId)
+            client.trackedFiles.remove(thumbId)
+            if (!complete) withContext(NonCancellable) { runCatching { client.request(td("cancelDownloadFile", "file_id" to thumbId, "only_if_pending" to false)) } }
+        }
+    }
+
     override suspend fun scan(chatId: Long, onPage: suspend (List<CloudFile>) -> Unit) {
         verifyDestination(chatId)
         var cursor = 0L
@@ -199,9 +282,19 @@ class TelegramStorageProvider @Inject constructor(private val client: TdJsonClie
     }
 
     override suspend fun delete(file: CloudFile) {
+        require(currentAccountId() == file.accountId)
         verifyDestination(file.chatId)
         val existing = client.request(td("getMessage", "chat_id" to file.chatId, "message_id" to file.messageId))
         require(map(existing)?.id == file.id) { "The cloud record changed. Rebuild the index before deleting." }
         client.request(td("deleteMessages", "chat_id" to file.chatId, "message_ids" to JSONArray().put(file.messageId), "revoke" to true))
     }
+
+    override suspend fun resolve(file: CloudFile): CloudFile? {
+        require(currentAccountId() == file.accountId)
+        verifyDestination(file.chatId)
+        return try { map(client.request(td("getMessage", "chat_id" to file.chatId, "message_id" to file.messageId))) }
+        catch (e: TelegramException) { if (e.code == 404) null else throw e }
+    }
+
+    companion object { const val MAX_THUMBNAIL_BYTES = 2 * 1024 * 1024; private const val CLOUD_THUMBNAIL_LIMIT = 256 * 1024 }
 }

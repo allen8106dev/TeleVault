@@ -19,6 +19,13 @@ interface CloudStorageProvider : AuthenticationRepository {
     suspend fun createDestination(): Destination
     suspend fun upload(chatId: Long, file: File, metadata: FileMetadata, onProgress: suspend (Long) -> Unit, onPending: suspend (Long) -> Unit): CloudFile
     suspend fun download(file: CloudFile, onProgress: suspend (Long) -> Unit): File
+    /** Returns Telegram's small generated thumbnail for a cloud message, when one exists. */
+    suspend fun downloadThumbnail(file: CloudFile): ByteArray? = null
     suspend fun scan(chatId: Long, onPage: suspend (List<CloudFile>) -> Unit)
     suspend fun delete(file: CloudFile)
+    suspend fun resolve(file: CloudFile): CloudFile? {
+        var found: CloudFile? = null
+        scan(file.chatId) { page -> found = page.firstOrNull { it.messageId == file.messageId } ?: found }
+        return found
+    }
 }

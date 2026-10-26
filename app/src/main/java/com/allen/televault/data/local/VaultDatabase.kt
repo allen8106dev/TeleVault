@@ -3,8 +3,17 @@ package com.allen.televault.data.local
 import androidx.room.*
 import com.allen.televault.domain.model.*
 import kotlinx.coroutines.flow.Flow
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 
-@Entity(tableName = "cloud_files", indices = [Index(value = ["accountId", "chatId", "messageId"], unique = true), Index(value = ["accountId", "chatId", "sha256"]), Index("createdAt")])
+@Entity(tableName = "backup_candidates", indices = [Index(value = ["accountId", "chatId"])])
+data class BackupCandidateEntity(@PrimaryKey val id: String, val accountId: Long, val chatId: Long,
+    val sourceUri: String, val size: Long, val modifiedAt: Long)
+
+data class BackupCounts(val eligible: Int = 0, val completed: Int = 0, val pending: Int = 0,
+    val uploading: Int = 0, val failed: Int = 0, val lastSuccess: Long? = null)
+
+@Entity(tableName = "cloud_files", indices = [Index(value = ["accountId", "chatId", "messageId"], unique = true), Index(value = ["accountId", "chatId", "sha256"]), Index(value = ["accountId", "chatId", "createdAt"]), Index("createdAt")])
 data class CloudFileEntity(
     @PrimaryKey val key: String,
     val id: String, val accountId: Long, val chatId: Long, val messageId: Long,
@@ -40,6 +49,20 @@ data class AppMetadataEntity(@PrimaryKey val key: String, val value: String)
 
 @Dao
 interface VaultDao {
+    @Insert(onConflict = OnConflictStrategy.IGNORE) suspend fun insertCandidate(candidate: BackupCandidateEntity): Long
+    @Query("SELECT * FROM backup_candidates WHERE id = :id") suspend fun candidate(id: String): BackupCandidateEntity?
+    @Transaction suspend fun discover(candidate: BackupCandidateEntity, transfer: TransferEntity) {
+        if (insertCandidate(candidate) != -1L) upsertTransfer(transfer)
+    }
+    @Query("SELECT t.* FROM transfers t INNER JOIN backup_candidates b ON b.id = t.id WHERE b.accountId = :account AND b.chatId = :chat AND t.state != 'COMPLETED' AND t.state != 'CANCELLED' ORDER BY CASE WHEN t.state = 'FAILED' THEN 1 ELSE 0 END, t.createdAt LIMIT 100")
+    suspend fun backupPending(account: Long, chat: Long): List<TransferEntity>
+    @Query("SELECT t.* FROM transfers t LEFT JOIN backup_candidates b ON b.id = t.id WHERE t.accountId = :account AND b.id IS NULL AND t.state = 'QUEUED'")
+    suspend fun orphanCandidates(account: Long): List<TransferEntity>
+    @Query("SELECT * FROM backup_candidates WHERE accountId = :account AND chatId = :chat")
+    fun observeCandidates(account: Long, chat: Long): Flow<List<BackupCandidateEntity>>
+    @Query("SELECT COUNT(*) AS eligible, COALESCE(SUM(t.state = 'COMPLETED'), 0) AS completed, COALESCE(SUM(t.state = 'QUEUED'), 0) AS pending, COALESCE(SUM(t.state IN ('PREPARING','UPLOADING','VERIFYING')), 0) AS uploading, COALESCE(SUM(t.state IN ('FAILED','CANCELLED')), 0) AS failed, MAX(CASE WHEN t.state = 'COMPLETED' THEN r.verifiedAt END) AS lastSuccess FROM backup_candidates b INNER JOIN transfers t ON t.id = b.id LEFT JOIN backup_records r ON r.cloudKey = t.cloudKey WHERE b.accountId = :account AND b.chatId = :chat")
+    fun observeBackupCounts(account: Long, chat: Long): Flow<BackupCounts>
+    @Query("SELECT * FROM app_metadata WHERE `key` = :key") fun observeMetadata(key: String): Flow<AppMetadataEntity?>
     @Query("SELECT * FROM cloud_files WHERE accountId = :accountId AND chatId = :chatId ORDER BY createdAt DESC")
     fun observeFiles(accountId: Long, chatId: Long): Flow<List<CloudFileEntity>>
     @Query("SELECT * FROM cloud_files WHERE `key` = :key") suspend fun file(key: String): CloudFileEntity?
@@ -58,6 +81,8 @@ interface VaultDao {
     @Query("SELECT * FROM transfers WHERE id = :id") suspend fun transfer(id: String): TransferEntity?
     @Query("SELECT * FROM transfers WHERE accountId = :accountId AND state NOT IN ('COMPLETED', 'FAILED', 'CANCELLED')")
     suspend fun activeTransfers(accountId: Long): List<TransferEntity>
+    @Query("SELECT EXISTS(SELECT 1 FROM transfers t LEFT JOIN backup_candidates b ON b.id = t.id WHERE t.accountId = :accountId AND t.direction = 'UPLOAD' AND t.state = 'QUEUED' AND b.id IS NULL)")
+    suspend fun hasQueuedUserUpload(accountId: Long): Boolean
     @Upsert suspend fun upsertTransfer(transfer: TransferEntity)
     @Query("UPDATE transfers SET state = :state, error = :error WHERE id = :id")
     suspend fun state(id: String, state: String, error: String? = null)
@@ -87,5 +112,21 @@ interface VaultDao {
     }
 }
 
-@Database(entities = [CloudFileEntity::class, FolderEntity::class, TransferEntity::class, BackupRecordEntity::class, AppMetadataEntity::class], version = 1, exportSchema = true)
-abstract class VaultDatabase : RoomDatabase() { abstract fun dao(): VaultDao }
+@Database(entities = [CloudFileEntity::class, FolderEntity::class, TransferEntity::class, BackupRecordEntity::class, AppMetadataEntity::class, BackupCandidateEntity::class], version = 3, exportSchema = true)
+abstract class VaultDatabase : RoomDatabase() {
+    abstract fun dao(): VaultDao
+    companion object {
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("CREATE TABLE IF NOT EXISTS backup_candidates (id TEXT NOT NULL PRIMARY KEY, accountId INTEGER NOT NULL, chatId INTEGER NOT NULL, sourceUri TEXT NOT NULL, size INTEGER NOT NULL, modifiedAt INTEGER NOT NULL)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_backup_candidates_accountId_chatId ON backup_candidates (accountId, chatId)")
+            }
+        }
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                // Supports the account/destination filter and date ordering used by the gallery.
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_cloud_files_accountId_chatId_createdAt ON cloud_files (accountId, chatId, createdAt)")
+            }
+        }
+    }
+}

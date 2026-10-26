@@ -2,6 +2,8 @@ package com.allen.televault.data.repository
 
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.StatFs
 import android.provider.OpenableColumns
@@ -22,6 +24,8 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import java.io.File
 import java.security.MessageDigest
 import java.util.UUID
@@ -37,9 +41,79 @@ class VaultRepository @Inject constructor(
     private val preferences: VaultPreferences,
 ) {
     val destination = MutableStateFlow<Destination?>(null)
-    private val operationMutex = Mutex()
+    private val operationGate = BoundedOperationGate(maxConcurrent = 1)
     private val destinationMutex = Mutex()
     private val transfers get() = WorkManager.getInstance(context)
+    private val mediaCache = VerifiedMediaCache(File(context.cacheDir, "verified_media"))
+    private val thumbnailCache = CloudThumbnailCache(File(context.cacheDir, "cloud_thumbnails"))
+    private val thumbnailRequests = Semaphore(2)
+    private val thumbnailFallbackBudget = ThumbnailFallbackBudget()
+
+    suspend fun thumbnail(file: CloudFileEntity, allowFullFallback: Boolean): File? = thumbnailRequests.withPermit {
+        check(provider.currentAccountId() == file.accountId) { "Reconnect the account that owns this media." }
+        thumbnailCache.get(file.model(), fetch = {
+            if (!networkAvailable()) null else try { provider.downloadThumbnail(file.model()) }
+            catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { null }
+        }, fallback = {
+            if (!file.mimeType.startsWith("image/")) return@get null
+            val original = dao.file(file.key)?.localPath?.let(::File) ?: return@get null
+            if (VerifiedMediaCache.valid(original, file.model())) original
+            else if (!allowFullFallback || !networkAvailable() || !thumbnailFallbackBudget.reserve(file.size)) null
+            else try {
+                provider.download(file.model()) { }
+                    .takeIf { VerifiedMediaCache.valid(it, file.model()) }
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { null }
+        })
+    }
+
+    private fun networkAvailable(): Boolean {
+        val manager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
+        val network = manager.activeNetwork ?: return false
+        val caps = manager.getNetworkCapabilities(network) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+    }
+
+    suspend fun viewMedia(file: CloudFileEntity, progress: (Long) -> Unit, ready: suspend (File) -> Unit) {
+        check(provider.currentAccountId() == file.accountId)
+        val budget = preferences.values.first().cacheMb * 1024L * 1024
+        mediaCache.use(file.model(), budget, fetch = {
+            operationGate.withPermit {
+                check(provider.currentAccountId() == file.accountId)
+                val existing = dao.file(file.key)?.localPath?.let(::File)
+                if (existing != null && VerifiedMediaCache.valid(existing, file.model())) existing
+                else provider.download(file.model()) { progress(it) }
+            }
+        }) { cached ->
+            check(provider.currentAccountId() == file.accountId)
+            dao.localPath(file.key, cached.path)
+            ready(cached)
+        }
+    }
+
+    suspend fun recoverQueuedTransfers(account: Long) {
+        dao.orphanCandidates(account).forEach { schedule(it.id) }
+    }
+
+    suspend fun reconcileBackup(account: Long, chat: Long) = operationGate.withPermit {
+        check(provider.currentAccountId() == account)
+        val pending = dao.backupPending(account, chat)
+        pending.filter { it.state !in setOf("QUEUED", "FAILED") }.forEach {
+            dao.state(it.id, TransferState.FAILED.name, "Interrupted. Checking the cloud before any retry.")
+        }
+        if (pending.any { it.pendingMessageId != null }) {
+            rebuildLocked(chat)
+            pending.filter { it.pendingMessageId != null }.forEach { transfer ->
+                val found = dao.byMetadataId(account, chat, transfer.id)
+                if (found != null) dao.confirm(found.model(), transfer.id, reconciliation = true)
+                else dao.state(transfer.id, "FAILED", "The previous upload has an uncertain result. Rebuild the cloud index to reconcile; automatic resend is blocked.")
+            }
+        }
+        pending.filter { it.state !in setOf("QUEUED", "FAILED") && BackupPolicy.canSafelyRequeue(it.state, it.pendingMessageId) }.forEach {
+            dao.state(it.id, "QUEUED")
+        }
+    }
 
     suspend fun restoreDestination(): Boolean {
         destination.value = null
@@ -52,6 +126,11 @@ class VaultRepository @Inject constructor(
     suspend fun selectDestination(id: Long) = destinationMutex.withLock {
         val account = provider.currentAccountId()
         val verified = provider.verifyDestination(id)
+        val backup = preferences.backup.first()
+        if (backup.account == account && backup.chat != id) {
+            preferences.backup(backup.copy(enabled = false, paused = true))
+            transfers.cancelAllWorkByTag(BackupRepository.TAG)
+        }
         preferences.destination(account, verified.id)
         preferences.creationPending(account, false)
         destination.value = verified
@@ -63,6 +142,8 @@ class VaultRepository @Inject constructor(
         check(candidates.isEmpty()) { "A TeleVault channel already exists. Choose it from Find existing storage to avoid duplicates." }
         check(!preferences.creationPending(account)) { "A previous creation attempt has an uncertain result. Find existing storage in Telegram before trying again; automatic channel recreation is disabled." }
         preferences.creationPending(account, true)
+        val backup = preferences.backup.first()
+        if (backup.account == account) preferences.backup(backup.copy(enabled = false, paused = true))
         val created = provider.createDestination()
         preferences.destination(account, created.id)
         preferences.creationPending(account, false)
@@ -103,6 +184,15 @@ class VaultRepository @Inject constructor(
         val prefs = preferences.values.first()
         val constraints = Constraints.Builder().setRequiredNetworkType(if (prefs.wifiOnly) NetworkType.UNMETERED else NetworkType.CONNECTED)
             .setRequiresCharging(prefs.chargingOnly).build()
+        val candidate = dao.candidate(id)
+        if (candidate != null) {
+            val backup = preferences.backup.first()
+            check(backup.enabled && !backup.paused && backup.account == candidate.accountId && backup.chat == candidate.chatId) { "Resume automatic backup for this account and destination before retrying." }
+            val request = OneTimeWorkRequestBuilder<BackupWorker>().setInputData(workDataOf("account" to candidate.accountId, "chat" to candidate.chatId))
+                .setConstraints(constraints).addTag(BackupRepository.TAG).build()
+            transfers.enqueueUniqueWork("backup-now", ExistingWorkPolicy.KEEP, request)
+            return
+        }
         val request = OneTimeWorkRequestBuilder<TransferWorker>().setInputData(workDataOf("id" to id))
             .setConstraints(constraints).setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
             .addTag("televault-transfer").build()
@@ -112,6 +202,10 @@ class VaultRepository @Inject constructor(
         val transfer = requireNotNull(dao.transfer(id))
         check(transfer.accountId == provider.currentAccountId())
         check(transfer.state in setOf(TransferState.FAILED.name, TransferState.CANCELLED.name))
+        if (dao.candidate(id) != null) {
+            val backup = preferences.backup.first()
+            check(backup.enabled && !backup.paused && backup.account == transfer.accountId && backup.chat == transfer.chatId) { "Resume automatic backup for this destination before retrying." }
+        }
         // A send that outlived the process is recovered before another send is considered.
         if (transfer.direction == TransferDirection.UPLOAD.name && transfer.pendingMessageId != null) {
             rebuildIndex(transfer.chatId)
@@ -133,13 +227,15 @@ class VaultRepository @Inject constructor(
         transfers.cancelUniqueWork(id)
     }
     suspend fun logout() {
+        preferences.backup(preferences.backup.first().copy(enabled = false, paused = true))
+        transfers.cancelAllWorkByTag("televault-backup")
         val account = provider.currentAccountId()
         dao.activeTransfers(account).forEach { cancel(it.id) }
         provider.logout()
         destination.value = null
     }
 
-    suspend fun executeTransfer(id: String): Boolean = operationMutex.withLock {
+    suspend fun executeTransfer(id: String, beforeUpload: suspend () -> Unit = {}, onUploadProgress: suspend (Long) -> Unit = {}, onUploadConfirmed: suspend (Long) -> Unit = {}): Boolean = operationGate.withPermit {
         withContext(Dispatchers.IO) {
             var transfer = requireNotNull(dao.transfer(id))
             if (transfer.state == TransferState.CANCELLED.name || transfer.state == TransferState.COMPLETED.name) return@withContext
@@ -149,6 +245,10 @@ class VaultRepository @Inject constructor(
                 check(transfer.state == TransferState.QUEUED.name) { "This transfer was interrupted. Rebuild your cloud index before retrying." }
                 state(id, TransferState.PREPARING)
                 if (transfer.direction == TransferDirection.UPLOAD.name) {
+                    check(preferences.destination(transfer.accountId) == transfer.chatId) { "The storage destination changed. This upload is suspended." }
+                    val cooldown = dao.metadata("cooldown_${transfer.accountId}")?.value?.toLongOrNull() ?: 0
+                    check(BackupCooldown.canSend(System.currentTimeMillis(), cooldown)) { "Telegram requested a wait. This upload will not be sent until the cooldown expires." }
+                    beforeUpload()
                     transfer = stage(transfer)
                     val duplicate = dao.duplicate(transfer.accountId, transfer.chatId, requireNotNull(transfer.sha256))
                     val verifiedDuplicate = FindVerifiedDuplicate(provider).run(transfer.accountId, transfer.chatId, requireNotNull(transfer.sha256), duplicate?.model())
@@ -157,20 +257,34 @@ class VaultRepository @Inject constructor(
                     val metadata = FileMetadata(transfer.id, transfer.name, transfer.mimeType, transfer.totalBytes,
                         transfer.originalCreatedAt, requireNotNull(transfer.sha256))
                     // Persist intent before invoking TDLib, including the response-loss window.
+                    beforeUpload()
+                    check(provider.currentAccountId() == transfer.accountId && preferences.destination(transfer.accountId) == transfer.chatId)
                     check(dao.pending(id, Long.MIN_VALUE) == 1) { "Transfer was cancelled before sending." }
+                    var lastPersistedBytes = -1L
+                    var lastPersistedAt = 0L
                     val cloud = provider.upload(transfer.chatId, File(requireNotNull(transfer.stagedPath)), metadata,
-                        onProgress = { dao.progress(id, it.coerceAtMost(transfer.totalBytes), transfer.totalBytes) },
+                        onProgress = { uploaded ->
+                            val bytes = uploaded.coerceIn(0, transfer.totalBytes)
+                            val now = System.currentTimeMillis()
+                            if (lastPersistedBytes < 0 || bytes == transfer.totalBytes || bytes - lastPersistedBytes >= 256 * 1024 || now - lastPersistedAt >= 750) {
+                                dao.progress(id, bytes, transfer.totalBytes)
+                                lastPersistedBytes = bytes
+                                lastPersistedAt = now
+                                onUploadProgress(bytes)
+                            }
+                        },
                         onPending = { messageId -> check(dao.pending(id, messageId) == 1) { "Transfer was cancelled after sending. Rebuild your index to reconcile." } })
                     ensureNotCancelled(id)
                     state(id, TransferState.VERIFYING)
                     dao.confirm(cloud, id)
+                    onUploadConfirmed(transfer.totalBytes)
                     cleanupStage(transfer)
                 } else {
                     val file = requireNotNull(dao.file(requireNotNull(transfer.cloudKey))) { "Rebuild the cloud index to locate this file." }
                     state(id, TransferState.DOWNLOADING)
                     val downloaded = provider.download(file.model()) { dao.progress(id, it.coerceAtMost(file.size), file.size) }
                     state(id, TransferState.VERIFYING)
-                    require(hash(downloaded) == file.sha256) { "Download verification failed: SHA-256 does not match. This file has not been marked complete." }
+                    require(downloaded.length() == file.size && hash(downloaded) == file.sha256) { "Download verification failed: size or SHA-256 does not match. This file has not been marked complete." }
                     ensureNotCancelled(id)
                     dao.localPath(file.key, downloaded.path)
                     state(id, TransferState.COMPLETED)
@@ -183,6 +297,14 @@ class VaultRepository @Inject constructor(
                 }
                 throw cancelled
             } catch (exception: Exception) {
+                val retryAfter = (exception as? CloudOperationException)?.retryAfterSeconds
+                if (retryAfter != null) dao.metadata(AppMetadataEntity("cooldown_${transfer.accountId}", (System.currentTimeMillis() + retryAfter.coerceIn(1, 604800) * 1000).toString()))
+                if (dao.candidate(id) != null && dao.transfer(id)?.pendingMessageId == null &&
+                    (exception is java.io.IOException || (exception as? CloudOperationException)?.transient == true)) {
+                    val attempts = (dao.metadata("attempts_$id")?.value?.toIntOrNull() ?: 0) + 1
+                    dao.metadata(AppMetadataEntity("attempts_$id", attempts.toString()))
+                    if (attempts <= 3) dao.metadata(AppMetadataEntity("retry_$id", (System.currentTimeMillis() + maxOf(retryAfter ?: 0, 30L * (1L shl attempts)) * 1000).toString()))
+                }
                 if (dao.transfer(id)?.state != TransferState.CANCELLED.name)
                     dao.state(id, TransferState.FAILED.name, friendlyError(exception))
             }
@@ -240,12 +362,18 @@ class VaultRepository @Inject constructor(
     }
     private fun cleanupStage(transfer: TransferEntity) { transfer.stagedPath?.let { File(it).delete() } }
 
-    suspend fun rebuildIndex(chatId: Long = requireNotNull(destination.value).id) = operationMutex.withLock {
+    suspend fun rebuildIndex(chatId: Long = requireNotNull(destination.value).id) = operationGate.withPermit {
         val account = provider.currentAccountId()
-        check(dao.activeTransfers(account).isEmpty()) { "Wait for active transfers to finish or cancel them before rebuilding the index." }
+        rebuildLocked(chatId)
+    }
+    private suspend fun rebuildLocked(chatId: Long) {
+        val account = provider.currentAccountId()
         RebuildCloudIndex(provider, object : CloudIndexStore {
             override suspend fun writePage(files: List<CloudFile>, generation: String) {
-                dao.upsertFiles(files.map { CloudFileEntity.from(it).copy(indexGeneration = generation) })
+                dao.upsertFiles(files.map {
+                    val entity = CloudFileEntity.from(it)
+                    entity.copy(indexGeneration = generation, localPath = dao.file(entity.key)?.takeIf { old -> old.sha256 == it.sha256 }?.localPath)
+                })
             }
             override suspend fun finish(accountId: Long, chatId: Long, generation: String) {
                 dao.pruneGeneration(accountId, chatId, generation)
@@ -253,7 +381,7 @@ class VaultRepository @Inject constructor(
         }).run(account, chatId)
         dao.metadata(AppMetadataEntity("last_index_$account:$chatId", System.currentTimeMillis().toString()))
     }
-    suspend fun delete(file: CloudFileEntity) = operationMutex.withLock {
+    suspend fun delete(file: CloudFileEntity) = operationGate.withPermit {
         check(provider.currentAccountId() == file.accountId)
         provider.delete(file.model())
         dao.deleteFile(file.key)
@@ -269,12 +397,13 @@ class VaultRepository @Inject constructor(
             local.inputStream().use { it.copyTo(out) }
         }
     }
-    suspend fun cacheBytes(): Long = withContext(Dispatchers.IO) { context.cacheDir.walkTopDown().filter(File::isFile).sumOf(File::length) }
+    suspend fun cacheBytes(): Long = mediaCache.bytes() + thumbnailCache.bytes()
+    suspend fun trimCache() = mediaCache.trim(preferences.values.first().cacheMb * 1024L * 1024)
     suspend fun clearCache() = withContext(Dispatchers.IO) {
-        check(dao.activeTransfers(provider.auth.value.accountId).isEmpty()) { "Wait for transfers to finish before clearing cache." }
         SingletonImageLoader.get(context).memoryCache?.clear()
         SingletonImageLoader.get(context).diskCache?.clear()
-        context.cacheDir.listFiles()?.forEach { it.deleteRecursively() }
+        mediaCache.clear()
+        thumbnailCache.clear()
     }
     companion object {
         fun safeName(value: String): String = value.replace(Regex("[\\p{Cntrl}/\\\\]"), "_").trim().take(160).takeUnless { it.isBlank() || it in setOf(".", "..") } ?: "file"

@@ -1,23 +1,26 @@
 # TeleVault
 
-An independent Android app for browsing and manually backing up original files through your own Telegram account. Kotlin, Compose Material 3, MVVM/StateFlow, Hilt, Room, DataStore, Navigation Compose, Coil, and WorkManager. Package: `com.allen.televault`; Android 8.0/API 26+.
+An independent Android app for browsing and backing up original files through your own Telegram account. Manual uploads remain available; an opt-in automatic photo/video backup is now implemented in code and awaits real-device validation. Kotlin, Compose Material 3, MVVM/StateFlow, Hilt, Room, DataStore, Navigation Compose, Coil, and WorkManager. Package: `com.allen.televault`; Android 8.0/API 26+.
 
 **Current readiness:** the app includes TDLib 1.8.69 JSONJava native libraries built from the pinned official source for `arm64-v8a` and `x86_64`. Both are packaged in the APK. The x86_64 Android emulator loaded JNI successfully and confirmed the reported version and commit. The user has reported successful real Telegram login, upload, and download. Reinstall recovery previously failed and is being addressed by loading TDLib's main and archived chat lists before searching; the updated recovery path still needs a live reinstall test. There is no production mock backend or demo cloud data.
 
 ## Implemented
 
-- Four-screen first-run onboarding, persistent light/dark/system appearance, Photos/Drive/Transfers/Settings navigation.
+- Four-screen first-run onboarding, persistent light/dark/system appearance, Photos/Files/Backup/Settings navigation.
 - Opt-in MediaStore browsing (up to 500 recent granted images/videos), Android selected-photo access, and permission-free Photo Picker for manual upload selection.
-- Date-grouped adaptive photo grid, image viewer with pinch zoom and paging, local/cloud labels; original video download, without an in-app video player.
-- Drive search, sorting, list/grid, multi-selection, file details, confirmed deletion, and browsing recovered logical folder metadata. Rename/move/folder creation are not implemented.
+- Date-grouped adaptive photo grid, image viewer with pinch zoom and paging, local/cloud labels; Telegram document thumbnails load for visible cloud items and nearby prefetch items, with placeholders when unavailable.
+- Files search, sorting, list/grid, multi-selection, upload, file details, confirmed deletion, and browsing recovered logical folder metadata. Rename/move/folder creation are not implemented.
+- Backup screen leads with completed-versus-discovered progress and clear paused/waiting/error states, followed by existing setup controls and individual transfers. Percent/counts come from actual backup candidates and completed records.
 - Room records scoped by Telegram account/destination, durable transfer queue, hash duplicate detection, persisted progress, cancel and explicit retry/reconciliation.
 - Real TDLib JSON authorization adapter: initialization, phone, code, password, email/code, restored sessions, logout/cancellation, and explicit unsupported-state errors.
 - Private single-member owner-only channel validation, explicit creation consent, discovery after loading main and archived TDLib chat lists, and durable ambiguous-creation protection.
 - Document uploads with original bytes, versioned recovery captions, server-acknowledged message references, SHA-256 verified downloads, and Android document-picker export.
 - Full designated-channel index reconstruction; a partial/failed scan never prunes prior cached records.
+- Automatic backup code: explicit initial count/folder confirmation, MediaStore incremental and periodic discovery, per-account/destination Room candidates, persistent batching over the existing Telegram transfer pipeline, Wi-Fi/charging constraints, foreground worker notification, pause/resume and dashboard counts. It remains off until explicitly enabled and waits for cloud recovery.
+- Cloud images and videos open in the viewer and download automatically. Size and SHA-256 must pass before display; verified media uses a configurable 256 MB–2 GB private LRU cache. Videos play after full download. No streaming claim is made.
 - Android Keystore-wrapped TDLib database encryption key, disabled OS backups, no credentials in logs, and private session/staging storage.
 
-The cloud capabilities above describe implemented code, **not successful live Telegram verification**. See [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md).
+Automatic backup, automatic media viewing, and video playback are implemented code, **not successful live-device/background verification**. See [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md).
 
 ## Build and run
 
@@ -33,7 +36,7 @@ Open this folder in Android Studio. The existing AGP 9.3.3, Gradle 9.5.0, Kotlin
 
 Install `app/build/outputs/apk/debug/app-debug.apk` or run `app` from Android Studio. A build without Telegram configuration remains useful for navigation, onboarding, appearance, and opt-in local photo browsing. Settings explains the missing connection setup.
 
-Verified on 2026-10-26: debug/release builds, **44 JVM tests**, lint, and Android test APK assembly passed. The prior Android API 37 x86_64 run passed all **8 instrumented tests** and loaded the pinned native library. The current authorized Android 17 16 KB emulator passed two instrumented tests but crashed during the native smoke test; see [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md). The user has reported that Telegram login, upload, and download work. Updated recovery code passed compilation and JVM coverage, but the reinstall flow still needs live account verification.
+Verified on 2026-10-26: Phase 3 debug and unsigned release builds, **61 JVM tests**, lint, and Android test APK assembly passed. Lint reported 14 advisory warnings and no errors. The prior Android API 37 x86_64 run passed all **8 instrumented tests** and loaded the pinned native library. The Android 17 16 KB emulator previously crashed during native smoke testing; both currently connected emulator transports were offline for this validation, so no instrumented tests ran. See [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md). The user reports that Telegram login, upload, and download work; updated recovery and Phase 3 behavior still need live account/device verification.
 
 ## Telegram API configuration — keep this local
 
@@ -61,10 +64,14 @@ After native/API setup: open Settings, authenticate an **existing** Telegram acc
 - Only the destination you choose is scanned for stored messages. Discovery loads TDLib's main and archived chat lists, searches loaded chats for names containing TeleVault, then validates each candidate as a private owner-only channel. It does not read unrelated conversation histories. An explicitly supplied existing channel ID can also be validated and selected. Selecting a verified destination starts a cloud index rebuild, and Settings retains an explicit Rebuild cloud index action for later retries.
 - Only TeleVault version-1 document captions are reconstructed. Editing/removing captions or deleting the channel can prevent recovery. Empty logical folders are not recoverable in this phase.
 - A conservative **2,000,000,000-byte** file limit applies; actual account restrictions may be lower. Files stage in private storage and need sufficient local free space.
-- Manual transfers use WorkManager, run serially, and obey preferences captured when queued. There is an eight-minute network-operation timeout and Android may stop a worker. Large/slow transfers require a future foreground-service design. No continuous/background automatic backup is promised or enabled.
-- Cancellation requests TDLib cancellation/revocation where possible. If a send result is lost, the transfer says so; retry scans first and never blindly resends an upload with an uncertain result. Check the approved channel before selecting that file again.
+- Transfers use a serial WorkManager pipeline and obey Wi-Fi/charging constraints. Automatic backup runs in bounded batches and uses foreground notifications; Android may defer or stop it. Long uploads remain subject to Android 15/16 foreground/job quotas and OEM background limits. No continuous execution is promised.
+- Cancellation stops local work. Telegram may already have accepted an upload, so the app reconciles its durable message reference before any retry and never blindly resends an uncertain upload.
 - A persistent ambiguous channel-creation marker prevents duplicate channels. If Telegram did not create a channel, resolve this manually before clearing the marker/application preferences; automatic repeated creation is intentionally disabled.
-- Cloud thumbnails require a locally downloaded original in Phase 1. Device thumbnails use Coil's bounded image decoding. No fake thumbnails or placeholder cloud photos are shown.
-- Device originals are never automatically removed. Clear cache removes Coil/preview cache, not TDLib sessions or stored downloads. OS data backup and device transfer exclude app data.
+- Cloud grid thumbnails use Telegram document thumbnails when available (including thumbnails recovered from Telegram messages after reinstall); new image and video uploads include a small thumbnail through TDLib's `inputThumbnail`. Missing thumbnails can use a locally cached verified image original. Legacy cloud images without either preview can use a controlled full-file fallback only while visible, capped at 8 MiB per image and 16 MiB per app process, with size and SHA-256 verification. Requests are limited to visible items plus six nearby gallery entries, two at a time, and each downloaded source thumbnail is capped at 2 MiB. The account-scoped thumbnail cache uses a 96 MiB LRU budget. Missing video thumbnails remain placeholders; original videos are never fetched to create a preview.
+- The configurable verified-media cache excludes Coil previews and TDLib-managed files. Clearing it never removes device originals, cloud messages, sessions, or TDLib downloads. OS data backup and device transfer exclude app data.
+
+Automatic uploads remain serialized through the existing transfer gate. Progress is persisted to Room at most every 750 ms or 256 KiB (and at completion), while the Backup screen reports sampled current and batch-average bytes/second, confirmed files/minute, and confirmed bytes. The queue favors smaller items but promotes items waiting six hours to avoid starvation. There is no measured one-versus-two-upload benchmark yet, so concurrency remains one; Telegram cooldowns remain authoritative and are never bypassed. Thumbnail downloads use a separate bounded request pool and may still share device/network resources. See [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md) for the current verification state.
+
+The Photos gallery caches its sorted month sections and key-to-position index, uses lookup maps when joining local media to cloud files/transfers, and only examines the bounded visible-neighbor range when requesting thumbnails. Progress-only transfer updates are excluded from gallery badge state. These source-level changes target repeated main-thread work; they do not establish frame-time or ANR improvements. The 10,000+ cloud-file list still loads from Room as a whole, and device scrolling/startup/backup-active performance require physical-device profiling.
 
 More architecture and future work: [PROJECT_SPEC.md](PROJECT_SPEC.md). Development rules: [AGENTS.md](AGENTS.md).

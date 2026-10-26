@@ -12,12 +12,12 @@ class NavigationTest {
         if (compose.onAllNodesWithText("Skip").fetchSemanticsNodes().isNotEmpty()) compose.onNodeWithText("Skip").performClick()
         compose.waitUntil(15_000) { compose.onAllNodesWithText("Photos").fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithText("Photos").assertIsDisplayed()
-        compose.onNodeWithText("Drive").performClick()
-        compose.onNodeWithText("Everything, in place").assertIsDisplayed()
-        compose.onNodeWithText("Transfers").performClick()
-        compose.onNodeWithText("On the move").assertIsDisplayed()
+        compose.onNodeWithText("Files").performClick()
+        compose.waitUntil(5_000) { compose.onAllNodesWithText("A home for every file").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("A home for every file").assertIsDisplayed()
+        compose.onNodeWithText("Backup").performClick()
+        compose.onNodeWithText("Automatic backup is off").assertIsDisplayed()
         compose.onNodeWithText("Settings").performClick()
-        compose.onNodeWithText("Make it yours").assertIsDisplayed()
         compose.onNodeWithText("ACCOUNT").assertIsDisplayed()
     }
 }
