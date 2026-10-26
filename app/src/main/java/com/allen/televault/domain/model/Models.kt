@@ -40,7 +40,7 @@ data class CloudFile(
     val id: String, val accountId: Long, val chatId: Long, val messageId: Long,
     val telegramFileId: Int, val name: String, val mimeType: String, val size: Long,
     val createdAt: Long, val uploadedAt: Long, val sha256: String?, val folder: String = "",
-    val localPath: String? = null,
+    val localPath: String? = null, val folderId: String? = null,
 ) { val isMedia: Boolean get() = mimeType.startsWith("image/") || mimeType.startsWith("video/") }
 
 data class Destination(val id: Long, val title: String)

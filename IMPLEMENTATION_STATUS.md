@@ -8,7 +8,7 @@ Updated: 2026-10-26, Asia/Calcutta.
 - Four onboarding pages and DataStore completion; persistent light/dark/system theme and transfer constraints.
 - Photos/Files/Backup/Settings navigation; opt-in bounded MediaStore browsing, Android selected-photo access and Photo Picker/SAF.
 - Space-efficient photo grid/viewer; Files search/sort/list/grid/details, picker upload, transfer progress/retry, verified download, secure open/export, recovered logical folder labels, visual backup progress and transfer errors. Files does not expose cloud deletion or bulk actions.
-- Room files/transfers/folders/backup records/app metadata; account/destination scoping and exported schema.
+- Room files/transfers/legacy folders/managed folders/backup records/app metadata; account/destination scoping and additive exported schema migrations.
 - WorkManager manual queue, private staging, streaming SHA-256, conservative 2 GB limit, free-space checks, duplicate verification, explicit retry/cancel/reconciliation.
 - Keystore-wrapped TDLib database encryption key, disabled OS backup/device transfer, private sessions, no sensitive logs or production mocks.
 - Versioned recovery captions and recovery use case with safe final pruning after a complete scan.
@@ -29,7 +29,7 @@ Updated: 2026-10-26, Asia/Calcutta.
 - Automatic backup is implemented in code as documented in the Phase 3 update below; live and background behavior are still unverified.
 - Photos browsing shows at most 500 granted device items. Automatic backup scanning is paged, but has no overall library cap. Cloud metadata currently loads its Room list rather than Paging.
 - Cloud thumbnails now resolve from Telegram document thumbnail metadata on the message when a visible gallery window requests them. Requests are limited to visible items plus six nearby entries, with two concurrent requests and a 2 MiB per-thumbnail cap. Files are account scoped in a 96 MiB LRU cache. Missing image thumbnails can be generated from an already cached, size/SHA-256 verified original; missing video thumbnails use a placeholder. Full originals are never downloaded for thumbnail generation. Gallery/index paging remains absent. In-app video playback downloads the full file first; streaming is missing.
-- Recovered folder paths can be browsed. Rename, move, folder creation, empty-folder cloud persistence, and albums are missing.
+- Files folder creation, nested navigation, rename, and file moves are implemented in source. Move/rename edit the existing private document caption through TDLib, without re-uploading bytes; rename recovery is journaled locally and retried during cloud-index rebuild. Empty folders remain local-only and cannot recover after app data loss. Caption updates have not been live-verified.
 - Transfer constraints apply to scheduled work. Automatic batches use foreground WorkManager execution; Android job quotas, the eight-minute Telegram operation timeout and OEM background limits remain.
 - Uncertain sends are deliberately conservative: reconciliation can recover a found object but will not automatically resend when the outcome remains ambiguous.
 - Discovery looks for `TeleVault` in TDLib-loaded main and archived chats. If a channel is renamed so its title no longer contains `TeleVault`, enter its known channel ID in Settings. The pinned schema does not expose an API to enumerate all custom folders for loading.
@@ -72,6 +72,15 @@ Updated: 2026-10-26, Asia/Calcutta.
 ## Next highest priority
 
 Repeat the reported uninstall/reinstall scenario with the same Telegram account and a disposable image. Verify destination discovery, selection, index reconstruction, and download/hash after recovery. Prioritize resulting bugs over additional UI features.
+
+## Phase 4.3 folder management (2026-10-26)
+
+- Files now supports nested folder creation and navigation, folder rename, and moving an already uploaded document. Room stores stable folder IDs, parent IDs, names, timestamps, and account/destination scope; cloud-file rows store their managed folder association.
+- Moving or renaming a populated folder updates the existing versioned TeleVault caption using TDLib `editMessageCaption`; the media bytes, Telegram message ID, SHA-256, verification state, and cached verified-download path are retained. Existing caption paths are turned into local folder rows when the selected destination is restored or its index is rebuilt.
+- Rename intent is recorded in Room before folder/caption changes. A later cloud-index rebuild resumes unfinished caption edits; repeated edits are idempotent. A move interrupted after Telegram accepted the caption but before Room updated is reconciled by rebuilding the index.
+- Folder rows are not separate cloud messages. A folder containing no files cannot be reconstructed after app data is lost and is explicitly shown as local-only in Files. This avoids adding a second metadata-message format or creating fake file records. Legacy files with blank folder metadata appear at root.
+- Additive Room migration 4→5 adds nullable `cloud_files.folderId` and a separate `managed_folders` table; the existing folders table and all file, transfer, cooldown, backup, and candidate rows remain. No TDLib schema or native library changes were made.
+- Validation on 2026-10-26: `:app:assembleDebug`, `:app:assembleRelease`, `:app:testDebugUnitTest` (**83 tests passed**), `:app:lintDebug` (**0 errors, existing warnings remain**), `:app:assembleDebugAndroidTest`, and the build-integrated `verifyTdlibSources` task passed. `git diff --check` passed. Android test sources, including migration and Room association tests, compiled into the test APK but were not executed. No device update, uninstall, or connected instrumented run occurred; Telegram caption edits remain live-unverified.
 
 ## Telegram cooldown display (2026-10-26)
 

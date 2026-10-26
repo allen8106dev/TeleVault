@@ -81,6 +81,7 @@ fun TeleVaultApp(vm: VaultViewModel, prefs: Preferences) {
     val auth by vm.auth.collectAsStateWithLifecycle()
     val destination by vm.destination.collectAsStateWithLifecycle()
     val indexedFiles by vm.files.collectAsStateWithLifecycle()
+    val managedFolders by vm.folders.collectAsStateWithLifecycle()
     val indexedTransfers by vm.transfers.collectAsStateWithLifecycle()
     val indexedGalleryTransfers by vm.galleryTransfers.collectAsStateWithLifecycle()
     val files = remember(indexedFiles, auth.accountId, destination?.id) { indexedFiles.filter { it.accountId == auth.accountId && it.chatId == destination?.id } }
@@ -124,7 +125,7 @@ fun TeleVaultApp(vm: VaultViewModel, prefs: Preferences) {
             if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
             NavHost(nav, startDestination = "photos", modifier = Modifier.weight(1f)) {
                 composable("photos") { PhotosScreen(vm, files, galleryTransfers, auth, onConnect = { settings() }, onCloudFile = { detail = it }) }
-                composable("files") { DriveScreen(files, transfers, destination, auth, onConnect = { settings() }, onFile = { detail = it }, onRetry = vm::retry) }
+                composable("files") { DriveScreen(files, transfers, managedFolders, destination, auth, vm, onConnect = { settings() }, onFile = { detail = it }, onRetry = vm::retry) }
                 composable("backup") { BackupScreen(transfers, vm, auth, destination, busy) }
                 composable("settings") { SettingsScreen(vm, prefs, auth, destination, busy) }
             }
@@ -135,9 +136,9 @@ fun TeleVaultApp(vm: VaultViewModel, prefs: Preferences) {
         AlertDialog(onDismissRequest = { detail = null }, icon = { Icon(fileIcon(current.mimeType), null) },
             title = { Text(current.name, maxLines = 3, overflow = TextOverflow.Ellipsis) },
             text = { Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("${humanSize(current.size)} · ${current.mimeType}")
-                Text("Stored ${date(current.uploadedAt)}\nPrivate Telegram channel · message ${current.messageId}", style = MaterialTheme.typography.bodySmall)
-                Text("${if (current.folder.isBlank()) "Root" else current.folder} · Logical app folder", style = MaterialTheme.typography.bodySmall)
+                Text("${humanSize(current.size)} Â· ${current.mimeType}")
+                Text("Stored ${date(current.uploadedAt)}\nPrivate Telegram channel Â· message ${current.messageId}", style = MaterialTheme.typography.bodySmall)
+                Text("${if (current.folder.isBlank()) "Root" else current.folder} Â· Logical app folder", style = MaterialTheme.typography.bodySmall)
                 Text("SHA-256\n${current.sha256 ?: "Unavailable"}", style = MaterialTheme.typography.labelSmall)
                 Button(onClick = { vm.download(current) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
                     Icon(Icons.Default.Download, null); Spacer(Modifier.width(8.dp)); Text("Download & verify")
@@ -145,7 +146,7 @@ fun TeleVaultApp(vm: VaultViewModel, prefs: Preferences) {
                 if (current.localPath != null) OutlinedButton(onClick = { vm.open(current) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
                     Icon(Icons.AutoMirrored.Filled.OpenInNew, null); Spacer(Modifier.width(8.dp)); Text("Open verified file")
                 }
-                if (current.localPath != null) OutlinedButton(onClick = { saving = current; export.launch(current.name); detail = null }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Save a verified copy…") }
+                if (current.localPath != null) OutlinedButton(onClick = { saving = current; export.launch(current.name); detail = null }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Save a verified copyâ€¦") }
             } }, confirmButton = { TextButton(onClick = { detail = null }) { Text("Done") } })
     }
 }
@@ -339,7 +340,7 @@ private fun PhotoViewer(items: List<GalleryItem>, initial: Int, vm: VaultViewMod
                                 item.cloud?.let { file -> Button(onClick = { vm.openMedia(file) }) { Text("Retry") } }
                             } else {
                                 CircularProgressIndicator()
-                                Text(if (viewing.bytes >= viewing.total && viewing.total > 0) "Verifying original…" else "Loading original · ${humanSize(viewing.bytes)} / ${humanSize(item.cloud?.size ?: 0)}")
+                                Text(if (viewing.bytes >= viewing.total && viewing.total > 0) "Verifying originalâ€¦" else "Loading original Â· ${humanSize(viewing.bytes)} / ${humanSize(item.cloud?.size ?: 0)}")
                                 TextButton(onClick = vm::cancelMedia) { Text("Cancel download") }
                             }
                         }
@@ -379,14 +380,22 @@ private fun VideoPlayer(source: String, key: String) {
 }
 
 @Composable
-private fun DriveScreen(files: List<CloudFileEntity>, transfers: List<TransferEntity>, destination: Destination?, auth: AuthState, onConnect: () -> Unit, onFile: (CloudFileEntity) -> Unit, onRetry: (String) -> Unit) {
+private fun DriveScreen(files: List<CloudFileEntity>, transfers: List<TransferEntity>, folders: List<ManagedFolderEntity>, destination: Destination?, auth: AuthState, vm: VaultViewModel, onConnect: () -> Unit, onFile: (CloudFileEntity) -> Unit, onRetry: (String) -> Unit) {
     var query by rememberSaveable { mutableStateOf("") }
     var grid by rememberSaveable { mutableStateOf(false) }
     var sort by rememberSaveable { mutableStateOf("Newest") }
-    var folder by rememberSaveable { mutableStateOf("") }
-    val folders = remember(files) { files.map { it.folder }.filter { it.isNotBlank() }.distinct().sorted() }
-    val visible = remember(files, query, sort, folder) {
-        files.filter { it.name.contains(query, ignoreCase = true) && (query.isNotEmpty() || it.folder == folder) }
+    var folderId by rememberSaveable { mutableStateOf<String?>(null) }
+    var createDialog by remember { mutableStateOf(false) }
+    var renameTarget by remember { mutableStateOf<ManagedFolderEntity?>(null) }
+    var moveTarget by remember { mutableStateOf<CloudFileEntity?>(null) }
+    var folderName by remember { mutableStateOf("") }
+    val current = folders.firstOrNull { it.id == folderId }
+    LaunchedEffect(folders, folderId) { if (folderId != null && current == null) folderId = null }
+    val currentPath = remember(folders, folderId) { folderId?.let { managedPath(folders, it) }.orEmpty() }
+    val children = remember(folders, folderId) { folders.filter { it.parentId == folderId }.sortedBy { it.name.lowercase() } }
+    val visible = remember(files, query, sort, folderId, currentPath) {
+        files.filter { it.name.contains(query, ignoreCase = true) &&
+            (if (it.folderId != null) it.folderId == folderId else it.folder == currentPath) }
             .let { list -> when (sort) { "Name" -> list.sortedBy { it.name.lowercase() }; "Size" -> list.sortedByDescending { it.size }; else -> list.sortedByDescending { it.uploadedAt } } }
     }
     val pendingTransfers = remember(transfers, destination?.id) {
@@ -394,6 +403,15 @@ private fun DriveScreen(files: List<CloudFileEntity>, transfers: List<TransferEn
     }
     Column(Modifier.fillMaxSize()) {
         Text("${files.size} files · ${humanSize(files.sumOf { it.size })} stored", Modifier.padding(horizontal = 20.dp, vertical = 8.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (folderId != null) TextButton(onClick = { folderId = current?.parentId }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, null); Text("Back") }
+            Text(if (folderId == null) "Root" else currentPath, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
+            TextButton(onClick = { folderName = ""; createDialog = true }, enabled = destination != null && auth.step == AuthStep.READY) {
+                Icon(Icons.Default.CreateNewFolder, null); Text("New folder")
+            }
+        }
+        Text("Folders are TeleVault labels. File locations are saved in private cloud captions; empty folders stay on this device.",
+            Modifier.padding(horizontal = 20.dp, vertical = 2.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth().padding(horizontal = 20.dp), singleLine = true,
             placeholder = { Text("Search your files") }, leadingIcon = { Icon(Icons.Default.Search, null) }, shape = RoundedCornerShape(12.dp))
         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -422,21 +440,25 @@ private fun DriveScreen(files: List<CloudFileEntity>, transfers: List<TransferEn
                 }
             }
         }
-        if (folders.isNotEmpty()) Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            (listOf("") + folders).forEach { value -> FilterChip(folder == value, { folder = value }, label = { Text(value.ifBlank { "Root" }) }, leadingIcon = { Icon(Icons.Default.Folder, null, Modifier.size(16.dp)) }) }
+        children.forEach { child ->
+            ListItem(modifier = Modifier.clickable { folderId = child.id }, headlineContent = { Text(child.name) },
+                supportingContent = { Text("Folder") }, leadingContent = { Icon(Icons.Default.Folder, null, tint = MaterialTheme.colorScheme.primary) },
+                trailingContent = { IconButton(onClick = { renameTarget = child; folderName = child.name }) { Icon(Icons.Default.Edit, "Rename ${child.name}") } })
         }
-        if (visible.isEmpty()) EmptyState(Icons.Default.FolderOpen, if (query.isNotBlank()) "No matching files" else "A home for every file",
-            if (query.isNotBlank()) "Try another filename." else "Choose Upload file to keep original documents, photos, videos, and more in your private storage.", Modifier.weight(1f), action = {
+        if (visible.isEmpty() && children.isEmpty()) EmptyState(Icons.Default.FolderOpen,
+            if (query.isNotBlank()) "No matching files" else if (folderId == null) "A home for every file" else "This folder is empty",
+            if (query.isNotBlank()) "Try another filename." else if (folderId == null) "Upload files or create a folder in your private storage." else "Move files here, or create a folder inside this one.", Modifier.weight(1f), action = {
                 if (auth.step != AuthStep.READY || destination == null) OutlinedButton(onClick = onConnect) { Text("Set up storage") }
             })
         else if (grid) LazyVerticalGrid(GridCells.Adaptive(150.dp), contentPadding = PaddingValues(16.dp, 4.dp, 16.dp, 96.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             items(visible, key = { it.key }) { file ->
                 Surface(shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.surfaceContainerLow,
-                modifier = Modifier.clickable(onClick = { onFile(file) })) {
+                    modifier = Modifier.clickable(onClick = { onFile(file) })) {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         Icon(fileIcon(file.mimeType), null, Modifier.size(34.dp), tint = MaterialTheme.colorScheme.primary)
                         Text(file.name, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleSmall)
                         Text(humanSize(file.size), style = MaterialTheme.typography.bodySmall)
+                        TextButton(onClick = { moveTarget = file }) { Text("Move") }
                     }
                 }
             }
@@ -446,14 +468,37 @@ private fun DriveScreen(files: List<CloudFileEntity>, transfers: List<TransferEn
                     headlineContent = { Text(file.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                     supportingContent = { Text("${humanSize(file.size)} · ${date(file.uploadedAt)}") },
                     leadingContent = { Surface(color = MaterialTheme.colorScheme.primaryContainer, shape = RoundedCornerShape(10.dp)) { Icon(fileIcon(file.mimeType), null, Modifier.padding(12.dp), tint = MaterialTheme.colorScheme.primary) } },
-                    trailingContent = { IconButton(onClick = { onFile(file) }) { Icon(Icons.Default.MoreVert, "File details and actions") } },
+                    trailingContent = { Row { IconButton(onClick = { moveTarget = file }) { Icon(Icons.AutoMirrored.Filled.DriveFileMove, "Move ${file.name}") }; IconButton(onClick = { onFile(file) }) { Icon(Icons.Default.MoreVert, "File details and actions") } } },
                     colors = ListItemDefaults.colors(containerColor = MaterialTheme.colorScheme.surface))
                 HorizontalDivider(Modifier.padding(start = 76.dp, end = 20.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .5f))
             }
         }
     }
+    if (createDialog) AlertDialog(onDismissRequest = { createDialog = false }, title = { Text("Create folder") },
+        text = { OutlinedTextField(folderName, { folderName = it }, label = { Text("Folder name") }, singleLine = true) },
+        confirmButton = { TextButton(onClick = { createDialog = false; vm.createFolder(folderId, folderName) }, enabled = folderName.isNotBlank()) { Text("Create") } },
+        dismissButton = { TextButton(onClick = { createDialog = false }) { Text("Cancel") } })
+    renameTarget?.let { target -> AlertDialog(onDismissRequest = { renameTarget = null }, title = { Text("Rename folder") },
+        text = { OutlinedTextField(folderName, { folderName = it }, label = { Text("Folder name") }, singleLine = true) },
+        confirmButton = { TextButton(onClick = { renameTarget = null; vm.renameFolder(target.id, folderName) }, enabled = folderName.isNotBlank()) { Text("Save") } },
+        dismissButton = { TextButton(onClick = { renameTarget = null }) { Text("Cancel") } }) }
+    moveTarget?.let { file -> AlertDialog(onDismissRequest = { moveTarget = null }, title = { Text("Move ${file.name}") },
+        text = { Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
+            TextButton(onClick = { moveTarget = null; vm.moveFile(file, null) }) { Text("Root") }
+            folders.sortedBy { managedPath(folders, it.id) }.forEach { target ->
+                TextButton(onClick = { moveTarget = null; vm.moveFile(file, target.id) }) { Text(managedPath(folders, target.id)) }
+            }
+        } }, confirmButton = { TextButton(onClick = { moveTarget = null }) { Text("Cancel") } }) }
 }
 
+private fun managedPath(folders: List<ManagedFolderEntity>, id: String): String {
+    val byId = folders.associateBy { it.id }
+    val parts = mutableListOf<String>()
+    var node = byId[id]
+    var remaining = 32
+    while (node != null && remaining-- > 0) { parts.add(node.name); node = node.parentId?.let(byId::get) }
+    return parts.asReversed().joinToString("/")
+}
 @Composable
 private fun BackupScreen(transfers: List<TransferEntity>, vm: VaultViewModel, auth: AuthState, destination: Destination?, busy: Boolean) {
     var failuresOnly by rememberSaveable { mutableStateOf(false) }
@@ -473,7 +518,7 @@ private fun BackupScreen(transfers: List<TransferEntity>, vm: VaultViewModel, au
                             if (state == TransferState.COMPLETED) Icon(Icons.Default.CheckCircle, "Verified completion", tint = MaterialTheme.colorScheme.tertiary)
                         }
                         val fraction = if (transfer.totalBytes > 0) (transfer.transferredBytes.toFloat() / transfer.totalBytes).coerceIn(0f, 1f) else 0f
-                        Text("${transfer.direction.lowercase().replaceFirstChar { it.uppercase() }} · ${state.name.lowercase().replaceFirstChar { it.uppercase() }} · ${humanSize(transfer.totalBytes)}", style = MaterialTheme.typography.bodySmall)
+                        Text("${transfer.direction.lowercase().replaceFirstChar { it.uppercase() }} Â· ${state.name.lowercase().replaceFirstChar { it.uppercase() }} Â· ${humanSize(transfer.totalBytes)}", style = MaterialTheme.typography.bodySmall)
                         if (state !in TransferRules.terminal) {
                             if (state in setOf(TransferState.PREPARING, TransferState.VERIFYING)) LinearProgressIndicator(Modifier.fillMaxWidth())
                             else LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
@@ -519,14 +564,14 @@ private fun SettingsScreen(vm: VaultViewModel, prefs: Preferences, auth: AuthSta
         item { SectionLabel("PRIVATE STORAGE") }
         item {
             Column(Modifier.padding(horizontal = 20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(destination?.let { "${it.title} · ${it.id}" } ?: "No storage channel selected", fontWeight = FontWeight.SemiBold)
+                Text(destination?.let { "${it.title} Â· ${it.id}" } ?: "No storage channel selected", fontWeight = FontWeight.SemiBold)
                 Text("A private Telegram channel stores your files. Folders are labels inside TeleVault.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 if (auth.step == AuthStep.READY && auth.accountId != 0L) {
                     OutlinedButton(onClick = vm::discover, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Find existing TeleVault storage") }
-                    candidates.forEach { candidate -> OutlinedButton(onClick = { vm.select(candidate.id) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Use ${candidate.title} · ${candidate.id}") } }
+                    candidates.forEach { candidate -> OutlinedButton(onClick = { vm.select(candidate.id) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Use ${candidate.title} Â· ${candidate.id}") } }
                     OutlinedTextField(channelId, { channelId = it }, label = { Text("Existing private channel ID (optional)") }, singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.fillMaxWidth())
                     if (channelId.toLongOrNull() != null) TextButton(onClick = { channelId.toLongOrNull()?.let(vm::select) }, enabled = !busy) { Text("Verify and use this destination") }
-                    if (destination == null) Button(onClick = { create = true }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Create private storage…") }
+                    if (destination == null) Button(onClick = { create = true }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Create private storageâ€¦") }
                     else OutlinedButton(onClick = vm::rebuild, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Icon(Icons.Default.Sync, null); Spacer(Modifier.width(8.dp)); Text("Rebuild cloud index") }
                 }
             }
@@ -539,14 +584,14 @@ private fun SettingsScreen(vm: VaultViewModel, prefs: Preferences, auth: AuthSta
             listOf("system" to "System", "light" to "Light", "dark" to "Dark").forEach { (value, label) -> FilterChip(prefs.theme == value, { vm.theme(value) }, label = { Text(label) }, enabled = !busy) }
         } }
         item { SectionLabel("STORAGE") }
-        item { ListItem(headlineContent = { Text("Temporary media cache") }, supportingContent = { Text("${humanSize(cache)} used · Cached previews and verified media") }, trailingContent = { TextButton(onClick = vm::clearCache, enabled = !busy) { Text("Clear cache") } }) }
+        item { ListItem(headlineContent = { Text("Temporary media cache") }, supportingContent = { Text("${humanSize(cache)} used Â· Cached previews and verified media") }, trailingContent = { TextButton(onClick = vm::clearCache, enabled = !busy) { Text("Clear cache") } }) }
         item { Row(Modifier.padding(horizontal = 20.dp).horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             listOf(256, 512, 1024, 2048).forEach { mb -> FilterChip(prefs.cacheMb == mb, onClick = { vm.cacheLimit(mb) }, label = { Text(if (mb < 1024) "$mb MB" else "${mb / 1024} GB") }, enabled = !busy) }
         } }
         item { SectionLabel("ABOUT") }
         item { ListItem(headlineContent = { Text("TeleVault ${BuildConfig.VERSION_NAME}") }, supportingContent = { Text("Private file storage using your Telegram account") }, leadingContent = { Icon(Icons.Default.CloudQueue, null) }) }
         item { SettingsLink("Privacy & storage limits", Icons.Default.PrivacyTip) { info = "TeleVault is an independent third-party app, not affiliated with Telegram. Selected files are uploaded directly through your own Telegram account to your approved private channel. Authentication stays in app-private TDLib storage; TeleVault has no separate server, ads, or analytics. Telegram cloud storage is not end-to-end encrypted. Telegram's terms, quotas, API restrictions, and account limits apply. This version uses a conservative 2 GB file limit. Keep an independent backup of important files. Permissions are requested only for browsing your device library; the photo picker needs no broad library access. Uninstalling removes local preferences and session data; recover files by choosing your original channel and rebuilding its index." } }
-        item { SettingsLink("Open-source acknowledgements", Icons.Default.Code) { info = "TDLib — Boost Software License 1.0 (Telegram). Kotlin, AndroidX, Jetpack Compose, Material 3, Room, DataStore, WorkManager, Hilt — Apache License 2.0. Coil — Apache License 2.0. Official TDLib source and license are recorded in docs/tdlib. No native TDLib binary is bundled until its provenance and version are verified." } }
+        item { SettingsLink("Open-source acknowledgements", Icons.Default.Code) { info = "TDLib â€” Boost Software License 1.0 (Telegram). Kotlin, AndroidX, Jetpack Compose, Material 3, Room, DataStore, WorkManager, Hilt â€” Apache License 2.0. Coil â€” Apache License 2.0. Official TDLib source and license are recorded in docs/tdlib. No native TDLib binary is bundled until its provenance and version are verified." } }
     }
     if (create) AlertDialog(onDismissRequest = { create = false }, title = { Text("Create your private storage?") },
         text = { Text("TeleVault will create one private Telegram channel named TeleVault in your account. Only you will be a member. It will check for existing storage first. Do not make this channel public or add other members.") },
@@ -609,7 +654,7 @@ private fun BackupControls(vm: VaultViewModel, auth: AuthState, destination: Des
             Text("Folders (no selection means all):", fontWeight = FontWeight.SemiBold)
             p.albums.forEach { (album, count) -> Row(verticalAlignment = Alignment.CenterVertically) {
                 Checkbox(album in p.selectedAlbums, onCheckedChange = { vm.previewBackup(p.videos, toggle(p.selectedAlbums, album)) }, enabled = !busy)
-                Text("$album · $count")
+                Text("$album Â· $count")
             } }
             Text("Uploads follow Wi-Fi and charging preferences. Large libraries may take several Android-scheduled batches.")
         }
@@ -695,7 +740,7 @@ private fun BackupStatus(vm: VaultViewModel, transfers: List<TransferEntity>) {
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSecondaryContainer)
                 if (enabled && discovered > 0) {
                     LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.primary)
-                    Text("$completed of $discovered complete · ${discovered - completed} remaining", style = MaterialTheme.typography.bodySmall,
+                    Text("$completed of $discovered complete Â· ${discovered - completed} remaining", style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSecondaryContainer)
                 }
                 Text(BackupCooldown.automaticResumeText(cooldownRaw, remainingMillis, enabled, backup.paused && enabled),
@@ -715,8 +760,8 @@ private fun BackupStatus(vm: VaultViewModel, transfers: List<TransferEntity>) {
                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
             }
             if (speed.uploadedBytes > 0 || speed.currentBytesPerSecond > 0) {
-                val activeSpeed = if (counts.uploading > 0) "${humanSize(speed.currentBytesPerSecond)}/s current · " else ""
-                Text("$activeSpeed${humanSize(speed.averageBytesPerSecond)}/s batch average · ${speed.filesPerMinute} files/min · ${humanSize(speed.uploadedBytes)} confirmed", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                val activeSpeed = if (counts.uploading > 0) "${humanSize(speed.currentBytesPerSecond)}/s current Â· " else ""
+                Text("$activeSpeed${humanSize(speed.averageBytesPerSecond)}/s batch average Â· ${speed.filesPerMinute} files/min Â· ${humanSize(speed.uploadedBytes)} confirmed", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             if (enabled) Text(destination?.title.orEmpty(), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             if (enabled && !access.full(backup.videos)) Text("Counts cover only media Android lets TeleVault access.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)

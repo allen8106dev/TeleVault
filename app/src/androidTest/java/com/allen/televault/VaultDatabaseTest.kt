@@ -29,6 +29,31 @@ class VaultDatabaseTest {
         assertNull(dao.duplicate(8, -100, file.sha256))
         assertNull(dao.duplicate(7, -200, file.sha256))
     }
+    @Test fun folderMoveChangesOnlyAssociationAndPreservesTelegramReferences() = runBlocking {
+        val original = CloudFileEntity.from(file)
+        dao.upsertFiles(listOf(original))
+        val now = System.currentTimeMillis()
+        val folder = ManagedFolderEntity("folder-a", 7, -100, null, "Trips", "trips", now, now)
+        dao.insertFolder(folder)
+        dao.assignFolder(original.key, folder.id, "Trips")
+        val moved = dao.file(original.key)!!
+        assertEquals(original.id, moved.id)
+        assertEquals(original.messageId, moved.messageId)
+        assertEquals(original.telegramFileId, moved.telegramFileId)
+        assertEquals(original.sha256, moved.sha256)
+        assertEquals(original.localPath, moved.localPath)
+        assertEquals(folder.id, moved.folderId)
+        assertEquals("Trips", moved.folder)
+    }
+
+    @Test fun foldersAreScopedAndNestedUnderStableIds() = runBlocking {
+        val now = System.currentTimeMillis()
+        dao.insertFolder(ManagedFolderEntity("root", 7, -100, null, "Trips", "trips", now, now))
+        dao.insertFolder(ManagedFolderEntity("nested", 7, -100, "root", "2026", "2026", now, now))
+        assertEquals("nested", dao.childFolders(7, -100, "root").single().id)
+        assertTrue(dao.childFolders(8, -100, "root").isEmpty())
+        assertTrue(dao.childFolders(7, -200, null).isEmpty())
+    }
     @Test fun recoveryPruningCannotDeleteOtherAccounts() = runBlocking {
         dao.upsertFiles(listOf(CloudFileEntity.from(file).copy(indexGeneration = "old"), CloudFileEntity.from(file.copy(accountId = 8)).copy(indexGeneration = "old")))
         dao.pruneGeneration(7, -100, "new")
@@ -119,7 +144,7 @@ class VaultDatabaseTest {
             close()
         }
         val migrated = Room.databaseBuilder(InstrumentationRegistry.getInstrumentation().targetContext, VaultDatabase::class.java, name)
-            .addMigrations(VaultDatabase.MIGRATION_2_3).build()
+            .addMigrations(VaultDatabase.MIGRATION_2_3, VaultDatabase.MIGRATION_3_4, VaultDatabase.MIGRATION_4_5).build()
         try {
             val record = migrated.dao().observeFiles(7, -100).first().single()
             assertEquals("legacy-id", record.id)
@@ -142,7 +167,7 @@ class VaultDatabaseTest {
             close()
         }
         val migrated = Room.databaseBuilder(InstrumentationRegistry.getInstrumentation().targetContext, VaultDatabase::class.java, name)
-            .addMigrations(VaultDatabase.MIGRATION_1_2, VaultDatabase.MIGRATION_2_3, VaultDatabase.MIGRATION_3_4).build()
+            .addMigrations(VaultDatabase.MIGRATION_1_2, VaultDatabase.MIGRATION_2_3, VaultDatabase.MIGRATION_3_4, VaultDatabase.MIGRATION_4_5).build()
         try {
             assertEquals("COMPLETED", migrated.dao().transfer("legacy-candidate")?.state)
             assertEquals(0L, migrated.dao().candidate("legacy-candidate")?.generationModified)

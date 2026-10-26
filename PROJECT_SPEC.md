@@ -4,11 +4,11 @@
 
 A calm Photos and Files experience backed by the user's own Telegram account, with separate Backup and Settings destinations. Intended for personal/family usability, with future provider extensibility. Free private-use Phase 1: no advertisements, analytics, payments, hosted service, bot backend, or automatic sharing. Independent from Telegram; its limits and terms apply.
 
-Primary navigation is Photos, Files, Backup, and Settings. Files is the cloud document browser with search, name/date/size sort, logical folder labels, SAF upload, transfer progress/retry, verified download, secure open, and verified export. Cloud deletion, bulk operations, rename, move, and folder creation are not exposed in this phase. Downloaded originals stay in app-private storage; export creates a user-selected copy.
+Primary navigation is Photos, Files, Backup, and Settings. Files is the cloud document browser with search, name/date/size sort, nested logical folders, SAF upload, transfer progress/retry, verified download, secure open, and verified export. Users can create folders, rename them, navigate the hierarchy, and move uploaded files without re-uploading. Cloud deletion and bulk operations remain unavailable. Downloaded originals stay in app-private storage; export creates a user-selected copy.
 
 ## Current architecture
 
-Single Android app module; Kotlin, Compose Material 3, MVVM/StateFlow, Hilt, Room (five entities), DataStore, Navigation Compose, Coil, MediaStore/Photo Picker/SAF, and WorkManager.
+Single Android app module; Kotlin, Compose Material 3, MVVM/StateFlow, Hilt, Room, DataStore, Navigation Compose, Coil, MediaStore/Photo Picker/SAF, and WorkManager.
 
 - `core/navigation`: app graph and current screen composables; move screen implementations into their feature packages as they grow.
 - `core/common`: DI module; `core/security`: Android Keystore-wrapped TDLib database key.
@@ -32,7 +32,7 @@ Photos and all other files are sent as documents to preserve bytes. A `TeleVault
 
 Room is a cache, and DataStore's per-account destination ID is only a convenience. Reinstallation recovery authenticates the same account, discovers candidate channels from fully loaded main/archive lists, lets the user select a verified destination, and immediately pages only that history. Only valid TeleVault documents become cloud records. Each successful scan has a generation marker; pruning happens only after the complete scan and an account recheck. Unknown/malformed metadata is ignored rather than treated as a backup. Full-index scans currently precede duplicate verification and are intentionally conservative; scalable remote lookup is future work. The channel must retain `TeleVault` in its title for automatic discovery; known channel IDs remain a manual recovery path.
 
-Logical folders are caption metadata, not a native Telegram filesystem. Recovered folder paths can be browsed; empty folders, rename/move, and folder creation are deferred.
+Logical folders are TeleVault metadata, not a native Telegram filesystem. Room stores stable folder IDs, parent links, timestamps, and account/destination scope. File captions store the logical path; moving a file or renaming a populated folder edits captions through TDLib without re-uploading the document, and a completed cloud-index rebuild reconstructs those paths. Rename intent is journaled in Room and retried during the next index rebuild after interruption. Empty folders have no file caption to carry them and remain local-only; they do not recover after local app data is lost. Legacy files with blank paths appear at root. Room migration 4→5 adds `folderId` to cloud files and a separate managed-folder table without removing the legacy folder table or existing file/transfer/backup rows. Cloud caption changes are remote operations and have not been live-verified.
 
 ## Transfers and backup
 

@@ -22,6 +22,8 @@ interface CloudStorageProvider : AuthenticationRepository {
     /** Returns Telegram's small generated thumbnail for a cloud message, when one exists. */
     suspend fun downloadThumbnail(file: CloudFile): ByteArray? = null
     suspend fun scan(chatId: Long, onPage: suspend (List<CloudFile>) -> Unit)
+    /** Updates only TeleVault's versioned caption metadata; the cloud document bytes stay untouched. */
+    suspend fun updateFolder(file: CloudFile, folder: String): CloudFile = error("Cloud folder metadata updates are unavailable.")
     suspend fun delete(file: CloudFile)
     suspend fun resolve(file: CloudFile): CloudFile? {
         var found: CloudFile? = null

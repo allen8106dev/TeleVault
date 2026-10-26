@@ -19,16 +19,22 @@ data class CloudFileEntity(
     val id: String, val accountId: Long, val chatId: Long, val messageId: Long,
     val telegramFileId: Int, val name: String, val mimeType: String, val size: Long,
     val createdAt: Long, val uploadedAt: Long, val sha256: String?, val folder: String = "",
-    val localPath: String? = null, val indexGeneration: String = "",
+    val localPath: String? = null, val indexGeneration: String = "", val folderId: String? = null,
 ) {
-    fun model() = CloudFile(id, accountId, chatId, messageId, telegramFileId, name, mimeType, size, createdAt, uploadedAt, sha256, folder, localPath)
+    fun model() = CloudFile(id, accountId, chatId, messageId, telegramFileId, name, mimeType, size, createdAt, uploadedAt, sha256, folder, localPath, folderId)
     companion object { fun from(file: CloudFile) = with(file) {
-        CloudFileEntity("$accountId:$chatId:$messageId", id, accountId, chatId, messageId, telegramFileId, name, mimeType, size, createdAt, uploadedAt, sha256, folder, localPath)
+        CloudFileEntity("$accountId:$chatId:$messageId", id, accountId, chatId, messageId, telegramFileId, name, mimeType, size, createdAt, uploadedAt, sha256, folder, localPath, folderId = folderId)
     } }
 }
 
 @Entity(tableName = "folders", indices = [Index(value = ["accountId", "path"], unique = true)])
 data class FolderEntity(@PrimaryKey val id: String, val accountId: Long, val path: String)
+
+@Entity(tableName = "managed_folders", indices = [Index(value = ["accountId", "chatId", "parentId", "normalizedName"], unique = true), Index(value = ["accountId", "chatId", "parentId"])])
+data class ManagedFolderEntity(
+    @PrimaryKey val id: String, val accountId: Long, val chatId: Long, val parentId: String?,
+    val name: String, val normalizedName: String, val createdAt: Long, val modifiedAt: Long,
+)
 
 @Entity(tableName = "transfers", indices = [Index("accountId"), Index("state")])
 data class TransferEntity(
@@ -84,6 +90,26 @@ interface VaultDao {
     @Query("SELECT * FROM app_metadata WHERE `key` = :key") fun observeMetadata(key: String): Flow<AppMetadataEntity?>
     @Query("SELECT * FROM cloud_files WHERE accountId = :accountId AND chatId = :chatId ORDER BY createdAt DESC")
     fun observeFiles(accountId: Long, chatId: Long): Flow<List<CloudFileEntity>>
+    @Query("SELECT * FROM cloud_files WHERE accountId = :account AND chatId = :chat AND folderId = :folder ORDER BY createdAt DESC")
+    suspend fun filesInFolder(account: Long, chat: Long, folder: String): List<CloudFileEntity>
+    @Query("SELECT * FROM cloud_files WHERE accountId = :account AND chatId = :chat")
+    suspend fun allFiles(account: Long, chat: Long): List<CloudFileEntity>
+    @Query("SELECT * FROM managed_folders WHERE accountId = :account AND chatId = :chat ORDER BY name COLLATE NOCASE")
+    fun observeFolders(account: Long, chat: Long): Flow<List<ManagedFolderEntity>>
+    @Query("SELECT * FROM managed_folders WHERE accountId = :account AND chatId = :chat AND parentId IS :parent ORDER BY name COLLATE NOCASE")
+    suspend fun childFolders(account: Long, chat: Long, parent: String?): List<ManagedFolderEntity>
+    @Query("SELECT * FROM managed_folders WHERE id = :id AND accountId = :account AND chatId = :chat")
+    suspend fun managedFolder(account: Long, chat: Long, id: String): ManagedFolderEntity?
+    @Query("SELECT * FROM managed_folders WHERE accountId = :account AND chatId = :chat AND parentId IS :parent AND normalizedName = :name LIMIT 1")
+    suspend fun siblingNamed(account: Long, chat: Long, parent: String?, name: String): ManagedFolderEntity?
+    @Query("SELECT * FROM managed_folders WHERE accountId = :account AND chatId = :chat AND parentId IS :parent AND id != :except AND normalizedName = :name LIMIT 1")
+    suspend fun duplicateSibling(account: Long, chat: Long, parent: String?, except: String, name: String): ManagedFolderEntity?
+    @Insert(onConflict = OnConflictStrategy.ABORT) suspend fun insertFolder(folder: ManagedFolderEntity)
+    @Upsert suspend fun upsertFolder(folder: ManagedFolderEntity)
+    @Query("DELETE FROM managed_folders WHERE id = :id AND accountId = :account AND chatId = :chat")
+    suspend fun deleteFolder(account: Long, chat: Long, id: String)
+    @Query("UPDATE cloud_files SET folderId = :folderId, folder = :folder WHERE `key` = :key")
+    suspend fun assignFolder(key: String, folderId: String?, folder: String)
     @Query("SELECT * FROM cloud_files WHERE `key` = :key") suspend fun file(key: String): CloudFileEntity?
     @Query("SELECT * FROM cloud_files WHERE accountId = :accountId AND chatId = :chatId AND sha256 = :hash LIMIT 1")
     suspend fun duplicate(accountId: Long, chatId: Long, hash: String): CloudFileEntity?
@@ -123,6 +149,7 @@ interface VaultDao {
     @Upsert suspend fun backup(record: BackupRecordEntity)
     @Upsert suspend fun metadata(value: AppMetadataEntity)
     @Query("SELECT * FROM app_metadata WHERE `key` = :key") suspend fun metadata(key: String): AppMetadataEntity?
+    @Query("SELECT * FROM app_metadata WHERE substr(`key`, 1, length(:prefix)) = :prefix ORDER BY `key`") fun observeMetadataPrefix(prefix: String): Flow<List<AppMetadataEntity>>
     @Query("DELETE FROM app_metadata WHERE `key` = :key") suspend fun deleteMetadata(key: String)
     @Transaction suspend fun confirm(file: CloudFile, transferId: String, reconciliation: Boolean = false) {
         val operation = requireNotNull(transfer(transferId))
@@ -136,7 +163,7 @@ interface VaultDao {
     }
 }
 
-@Database(entities = [CloudFileEntity::class, FolderEntity::class, TransferEntity::class, BackupRecordEntity::class, AppMetadataEntity::class, BackupCandidateEntity::class], version = 4, exportSchema = true)
+@Database(entities = [CloudFileEntity::class, FolderEntity::class, ManagedFolderEntity::class, TransferEntity::class, BackupRecordEntity::class, AppMetadataEntity::class, BackupCandidateEntity::class], version = 5, exportSchema = true)
 abstract class VaultDatabase : RoomDatabase() {
     abstract fun dao(): VaultDao
     companion object {
@@ -156,6 +183,16 @@ abstract class VaultDatabase : RoomDatabase() {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE backup_candidates ADD COLUMN generationModified INTEGER NOT NULL DEFAULT 0")
                 db.execSQL("CREATE INDEX IF NOT EXISTS index_backup_candidates_accountId_chatId_sourceUri ON backup_candidates (accountId, chatId, sourceUri)")
+            }
+        }
+        val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE cloud_files ADD COLUMN folderId TEXT")
+                db.execSQL("CREATE TABLE IF NOT EXISTS managed_folders (id TEXT NOT NULL PRIMARY KEY, accountId INTEGER NOT NULL, chatId INTEGER NOT NULL, parentId TEXT, name TEXT NOT NULL, normalizedName TEXT NOT NULL, createdAt INTEGER NOT NULL, modifiedAt INTEGER NOT NULL)")
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS index_managed_folders_accountId_chatId_parentId_normalizedName ON managed_folders (accountId, chatId, parentId, normalizedName)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_managed_folders_accountId_chatId_parentId ON managed_folders (accountId, chatId, parentId)")
+                // Existing caption-derived labels stay intact. Legacy records remain at their
+                // current logical paths until the user explicitly organizes them.
             }
         }
     }

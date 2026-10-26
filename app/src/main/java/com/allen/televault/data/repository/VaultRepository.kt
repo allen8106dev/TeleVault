@@ -123,6 +123,7 @@ class VaultRepository @Inject constructor(
         val id = preferences.destination(account)
         if (id == 0L) return false
         destination.value = provider.verifyDestination(id)
+        seedFolderAssociations(account, id)
         return true
     }
     suspend fun selectDestination(id: Long) = destinationMutex.withLock {
@@ -152,7 +153,148 @@ class VaultRepository @Inject constructor(
         destination.value = created
     }
     fun files(account: Long, chat: Long) = dao.observeFiles(account, chat)
+    fun folders(account: Long, chat: Long) = dao.observeFolders(account, chat)
     fun transfers(account: Long) = dao.observeTransfers(account)
+
+    suspend fun createFolder(parentId: String?, rawName: String) = withContext(Dispatchers.IO) {
+        val account = provider.currentAccountId()
+        val chat = requireNotNull(destination.value) { "Choose storage before creating folders." }
+        provider.verifyDestination(chat.id)
+        val name = validFolderName(rawName)
+        if (parentId != null) requireNotNull(dao.managedFolder(account, chat.id, parentId)) { "The parent folder is no longer available." }
+        val parentPath = parentId?.let { folderPath(account, chat.id, it) }.orEmpty()
+        require((if (parentPath.isBlank()) name else "$parentPath/$name").length <= 100) { "This folder would exceed the metadata path limit." }
+        require(dao.siblingNamed(account, chat.id, parentId, name.lowercase()) == null) { "A folder with this name already exists here." }
+        val now = System.currentTimeMillis()
+        dao.insertFolder(ManagedFolderEntity(UUID.randomUUID().toString(), account, chat.id, parentId,
+            name, name.lowercase(), now, now))
+    }
+
+    suspend fun renameFolder(folderId: String, rawName: String) = operationGate.withPermit {
+        val account = provider.currentAccountId()
+        val chat = requireNotNull(destination.value) { "Choose storage before renaming folders." }
+        provider.verifyDestination(chat.id)
+        val folder = requireNotNull(dao.managedFolder(account, chat.id, folderId)) { "This folder is no longer available." }
+        val name = validFolderName(rawName)
+        require(dao.duplicateSibling(account, chat.id, folder.parentId, folder.id, name.lowercase()) == null) { "A folder with this name already exists here." }
+        val journal = "folder_rename_${folder.id}"
+        dao.metadata(AppMetadataEntity(journal, name))
+        applyFolderRename(account, chat.id, folder, name, journal)
+    }
+
+    private suspend fun applyFolderRename(account: Long, chat: Long, folder: ManagedFolderEntity, name: String, journal: String) {
+        val sibling = dao.duplicateSibling(account, chat, folder.parentId, folder.id, name.lowercase())
+        require(sibling == null) { "A folder with this name already exists here." }
+        dao.upsertFolder(folder.copy(name = name, normalizedName = name.lowercase(), modifiedAt = System.currentTimeMillis()))
+        val all = dao.observeFolders(account, chat).first()
+        val descendants = buildList {
+            fun visit(parent: String) { add(parent); all.filter { it.parentId == parent }.forEach { visit(it.id) } }
+            visit(folder.id)
+        }
+        try {
+            for (id in descendants) {
+                val target = folderPath(account, chat, id)
+                for (file in dao.filesInFolder(account, chat, id)) {
+                    val updated = updateCloudFolder(file, target)
+                    dao.assignFolder(file.key, id, target)
+                    // Keep the durable file reference and verified local copy unchanged.
+                    check(updated.id == file.id && updated.messageId == file.messageId && updated.sha256 == file.sha256)
+                }
+            }
+            dao.deleteMetadata(journal)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            throw IllegalStateException("Folder rename is incomplete. Its recovery marker is saved; rebuild the cloud index when Telegram is available to finish it safely.", error)
+        }
+    }
+
+    private suspend fun resumeFolderRenames(account: Long, chat: Long) {
+        val rows = dao.observeMetadataPrefix("folder_rename_").first()
+        for (row in rows) {
+            val id = row.key.removePrefix("folder_rename_")
+            val folder = dao.managedFolder(account, chat, id) ?: continue
+            applyFolderRename(account, chat, folder, validFolderName(row.value), row.key)
+        }
+    }
+
+    suspend fun moveFile(file: CloudFileEntity, folderId: String?) = operationGate.withPermit {
+        val account = provider.currentAccountId()
+        val chat = requireNotNull(destination.value) { "Choose storage before moving files." }
+        check(file.accountId == account && file.chatId == chat.id) { "Reconnect the account and destination that own this file." }
+        provider.verifyDestination(chat.id)
+        val destinationFolder = folderId?.let { requireNotNull(dao.managedFolder(account, chat.id, it)) { "The destination folder is no longer available." } }
+        val path = folderId?.let { folderPath(account, chat.id, it) }.orEmpty()
+        val updated = updateCloudFolder(file, path)
+        check(updated.id == file.id && updated.messageId == file.messageId && updated.sha256 == file.sha256 && updated.folder == path) {
+            "Telegram did not confirm the folder metadata update. Rebuild your cloud index before retrying."
+        }
+        dao.assignFolder(file.key, destinationFolder?.id, path)
+    }
+
+    private suspend fun folderPath(account: Long, chat: Long, id: String): String {
+        val folder = requireNotNull(dao.managedFolder(account, chat, id)) { "This folder no longer exists." }
+        val parts = mutableListOf(folder.name)
+        var parent = folder.parentId
+        var remaining = 32
+        while (parent != null) {
+            check(remaining-- > 0) { "Invalid circular folder structure." }
+            val row = requireNotNull(dao.managedFolder(account, chat, parent)) { "The parent folder is missing." }
+            parts.add(row.name)
+            parent = row.parentId
+        }
+        return parts.asReversed().joinToString("/").also { require(it.length <= 100) { "Folder path exceeds the metadata limit." } }
+    }
+
+    private suspend fun updateCloudFolder(file: CloudFileEntity, path: String): CloudFile {
+        val cooldownKey = "cooldown_${file.accountId}"
+        val raw = dao.metadata(cooldownKey)?.value
+        check(raw != "unknown") { "Telegram has an unknown active cooldown. Wait for the existing transfer status to clear before organizing files." }
+        val deadline = BackupCooldown.deadline(raw)
+        check(deadline == null || BackupCooldown.remainingMillis(deadline, System.currentTimeMillis(), SystemClock.elapsedRealtime(), bootCount()) == 0L) {
+            "Telegram requested a cooldown. Wait for it to expire before organizing files."
+        }
+        try {
+            return provider.updateFolder(file.model(), path)
+        } catch (error: CloudOperationException) {
+            if (error.rateLimited) {
+                val value = error.retryAfterSeconds?.let { BackupCooldown.extend(raw, it, System.currentTimeMillis(), SystemClock.elapsedRealtime(), bootCount()) } ?: "unknown"
+                dao.metadata(AppMetadataEntity(cooldownKey, value))
+            }
+            throw error
+        }
+    }
+
+    private fun validFolderName(value: String): String = value.trim().also {
+        require(it.isNotEmpty() && it.length <= 60 && it !in setOf(".", "..") && it.none { c -> c == '/' || c == '\\' || c.isISOControl() }) {
+            "Use a folder name from 1 to 60 characters without slashes or control characters."
+        }
+    }
+
+    private suspend fun ensureFolderPath(account: Long, chat: Long, path: String): String? {
+        if (path.isBlank()) return null
+        var parent: String? = null
+        for (part in path.split('/')) {
+            val name = validFolderName(part)
+            val normalized = name.lowercase()
+            var row = dao.siblingNamed(account, chat, parent, normalized)
+            if (row == null) {
+                val now = System.currentTimeMillis()
+                row = ManagedFolderEntity(UUID.randomUUID().toString(), account, chat, parent, name, normalized, now, now)
+                dao.insertFolder(row)
+            }
+            parent = row.id
+        }
+        return parent
+    }
+
+    private suspend fun seedFolderAssociations(account: Long, chat: Long) {
+        for (file in dao.allFiles(account, chat)) {
+            if (file.folder.isBlank() || file.folderId != null) continue
+            val id = ensureFolderPath(account, chat, file.folder)
+            dao.assignFolder(file.key, id, file.folder)
+        }
+    }
 
     suspend fun queueUpload(uris: List<Uri>): Int = withContext(Dispatchers.IO) {
         val account = provider.currentAccountId()
@@ -431,12 +573,17 @@ class VaultRepository @Inject constructor(
     }
     private suspend fun rebuildLocked(chatId: Long) {
         val account = provider.currentAccountId()
+        resumeFolderRenames(account, chatId)
         RebuildCloudIndex(provider, object : CloudIndexStore {
             override suspend fun writePage(files: List<CloudFile>, generation: String) {
-                dao.upsertFiles(files.map {
+                val entities = files.map {
                     val entity = CloudFileEntity.from(it)
-                    entity.copy(indexGeneration = generation, localPath = dao.file(entity.key)?.takeIf { old -> old.sha256 == it.sha256 }?.localPath)
-                })
+                    val previous = dao.file(entity.key)
+                    val folderId = ensureFolderPath(entity.accountId, entity.chatId, entity.folder)
+                    entity.copy(indexGeneration = generation, folderId = folderId,
+                        localPath = previous?.takeIf { old -> old.sha256 == it.sha256 }?.localPath)
+                }
+                dao.upsertFiles(entities)
             }
             override suspend fun finish(accountId: Long, chatId: Long, generation: String) {
                 dao.pruneGeneration(accountId, chatId, generation)

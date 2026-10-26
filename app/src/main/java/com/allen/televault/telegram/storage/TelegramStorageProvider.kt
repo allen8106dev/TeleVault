@@ -215,6 +215,26 @@ class TelegramStorageProvider @Inject constructor(private val client: TdJsonClie
         }
     }
 
+    override suspend fun updateFolder(file: CloudFile, folder: String): CloudFile {
+        require(currentAccountId() == file.accountId) { "Reconnect the account that owns this file." }
+        verifyDestination(file.chatId)
+        val current = client.request(td("getMessage", "chat_id" to file.chatId, "message_id" to file.messageId))
+        val metadata = TelegramMessageMapper.decode(current, file.accountId)?.also {
+            require(it.id == file.id && it.sha256 == file.sha256) { "Cloud metadata changed. Rebuild your index before organizing this file." }
+        } ?: error("This file no longer has valid TeleVault metadata.")
+        val replacement = FileMetadata(metadata.id, metadata.name, metadata.mimeType, metadata.size,
+            metadata.createdAt, requireNotNull(metadata.sha256), folder).encode()
+        val result = client.request(td("editMessageCaption", "chat_id" to file.chatId, "message_id" to file.messageId,
+            "reply_markup" to null, "caption" to td("formattedText", "text" to replacement, "entities" to org.json.JSONArray()),
+            "show_caption_above_media" to false))
+        val updated = TelegramMessageMapper.decode(result, file.accountId)
+            ?: error("Telegram changed the caption, but the updated metadata could not be verified. Rebuild your cloud index.")
+        require(updated.id == file.id && updated.sha256 == file.sha256 && updated.folder == folder) {
+            "Telegram returned different file metadata. Rebuild your cloud index before organizing this file."
+        }
+        return updated.copy(localPath = file.localPath, folderId = file.folderId)
+    }
+
     override suspend fun downloadThumbnail(file: CloudFile): ByteArray? {
         require(currentAccountId() == file.accountId) { "Reconnect the account that owns this media." }
         verifyDestination(file.chatId)

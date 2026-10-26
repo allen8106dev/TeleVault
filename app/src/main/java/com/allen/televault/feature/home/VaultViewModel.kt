@@ -25,6 +25,9 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
     val files = combine(auth, destination) { account, destination -> account.accountId to (destination?.id ?: 0) }
         .flatMapLatest { (account, chat) -> repository.files(account, chat) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+    val folders = combine(auth, destination) { account, destination -> account.accountId to (destination?.id ?: 0) }
+        .flatMapLatest { (account, chat) -> repository.folders(account, chat) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
     val transfers = auth.map { it.accountId }.distinctUntilChanged().flatMapLatest { repository.transfers(it) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
     // Gallery badges depend on transfer state, not byte-by-byte progress. Suppress progress-only
@@ -124,6 +127,9 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
     fun retry(id: String) = action { repository.retry(id) }
     fun cancel(id: String) = action { repository.cancel(id) }
     fun delete(file: CloudFileEntity) = action("Deleted from your Telegram storage.") { repository.delete(file) }
+    fun createFolder(parentId: String?, name: String) = action("Folder created.") { repository.createFolder(parentId, name) }
+    fun renameFolder(id: String, name: String) = action("Folder renamed.") { repository.renameFolder(id, name) }
+    fun moveFile(file: CloudFileEntity, folderId: String?) = action("File moved without uploading it again.") { repository.moveFile(file, folderId) }
     fun rebuild() = action("Cloud index rebuilt from verified message metadata.") { repository.rebuildIndex() }
     fun export(file: CloudFileEntity, uri: Uri) = action("Verified copy saved to your chosen location.") { repository.export(file, uri) }
     fun open(file: CloudFileEntity) = action { repository.open(file) }
