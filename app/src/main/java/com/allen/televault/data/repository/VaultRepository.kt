@@ -53,22 +53,66 @@ class VaultRepository @Inject constructor(
 
     suspend fun thumbnail(file: CloudFileEntity, allowFullFallback: Boolean): File? = thumbnailRequests.withPermit {
         check(provider.currentAccountId() == file.accountId) { "Reconnect the account that owns this media." }
-        thumbnailCache.get(file.model(), fetch = {
-            if (!networkAvailable()) null else try { provider.downloadThumbnail(file.model()) }
-            catch (cancelled: CancellationException) { throw cancelled }
-            catch (_: Exception) { null }
+        val current = dao.file(file.key) ?: file
+        try { loadThumbnail(current, allowFullFallback) }
+        catch (cancelled: CancellationException) { throw cancelled }
+        catch (error: Exception) {
+            if (!error.isStaleCloudReference()) throw error
+            // The message reference is durable. Refresh that one message, then update this
+            // account/destination/message row in place; backup history and message identity stay.
+            val entity = refreshCloudRecord(current) ?: throw error
+            loadThumbnail(entity, allowFullFallback)
+        }
+    }
+
+    private suspend fun refreshCloudRecord(current: CloudFileEntity): CloudFileEntity? {
+        val refreshed = try { provider.resolve(current.model()) }
+        catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: Exception) { null } ?: return null
+        if (refreshed.accountId != current.accountId || refreshed.chatId != current.chatId || refreshed.messageId != current.messageId)
+            return null
+        val entity = CloudFileEntity.from(refreshed).copy(
+            localPath = current.localPath.takeIf { current.sha256 == refreshed.sha256 },
+            indexGeneration = current.indexGeneration,
+            folderId = current.folderId.takeIf { current.folder == refreshed.folder },
+        )
+        dao.upsertFiles(listOf(entity))
+        return entity
+    }
+
+    private suspend fun loadThumbnail(file: CloudFileEntity, allowFullFallback: Boolean): File? = thumbnailCache.get(
+        file.model(), fetch = {
+            if (!networkAvailable()) null else try {
+                CloudRetry.run { provider.downloadThumbnail(file.model()) }
+            } catch (error: CloudOperationException) {
+                if (error.rateLimited) persistCooldown(file.accountId, error.retryAfterSeconds)
+                throw error
+            }
         }, fallback = {
             if (!file.mimeType.startsWith("image/")) return@get null
             val original = dao.file(file.key)?.localPath?.let(::File) ?: return@get null
             if (VerifiedMediaCache.valid(original, file.model())) original
             else if (!allowFullFallback || !networkAvailable() || !thumbnailFallbackBudget.reserve(file.size)) null
             else try {
-                provider.download(file.model()) { }
+                CloudRetry.run { provider.download(file.model()) { } }
                     .takeIf { VerifiedMediaCache.valid(it, file.model()) }
             } catch (cancelled: CancellationException) { throw cancelled }
-            catch (_: Exception) { null }
+            catch (error: CloudOperationException) {
+                if (error.rateLimited) persistCooldown(file.accountId, error.retryAfterSeconds)
+                throw error
+            }
         })
+
+    private suspend fun persistCooldown(account: Long, retryAfterSeconds: Long?) {
+        val key = "cooldown_$account"
+        val value = retryAfterSeconds?.let { BackupCooldown.extend(dao.metadata(key)?.value, it,
+            System.currentTimeMillis(), SystemClock.elapsedRealtime(), bootCount()) } ?: "unknown"
+        dao.metadata(AppMetadataEntity(key, value))
     }
+
+    private fun Exception.isStaleCloudReference(): Boolean =
+        message?.contains("metadata", ignoreCase = true) == true ||
+            message?.contains("stored document", ignoreCase = true) == true
 
     private fun networkAvailable(): Boolean {
         val manager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
@@ -79,6 +123,19 @@ class VaultRepository @Inject constructor(
 
     suspend fun viewMedia(file: CloudFileEntity, progress: (Long) -> Unit, ready: suspend (File) -> Unit) {
         check(provider.currentAccountId() == file.accountId)
+        val current = dao.file(file.key) ?: file
+        try { viewMediaCurrent(current, progress, ready) }
+        catch (cancelled: CancellationException) { throw cancelled }
+        catch (error: Exception) {
+            if (!error.isStaleCloudReference()) throw error
+            val refreshed = refreshCloudRecord(current) ?: throw error
+            if (refreshed.id != current.id || refreshed.sha256 != current.sha256 || refreshed.size != current.size)
+                throw IllegalStateException("Telegram metadata changed. The cloud index was refreshed; reopen this item to load its current version.")
+            viewMediaCurrent(refreshed, progress, ready)
+        }
+    }
+
+    private suspend fun viewMediaCurrent(file: CloudFileEntity, progress: (Long) -> Unit, ready: suspend (File) -> Unit) {
         val budget = preferences.values.first().cacheMb * 1024L * 1024
         mediaCache.use(file.model(), budget, fetch = {
             operationGate.withPermit {
@@ -155,6 +212,9 @@ class VaultRepository @Inject constructor(
     fun files(account: Long, chat: Long) = dao.observeFiles(account, chat)
     fun folders(account: Long, chat: Long) = dao.observeFolders(account, chat)
     fun transfers(account: Long) = dao.observeTransfers(account)
+    fun galleryTransfers(account: Long, chat: Long, sourceUris: List<String>): Flow<List<GalleryTransferRecord>> =
+        if (account == 0L || chat == 0L || sourceUris.isEmpty()) flowOf(emptyList())
+        else dao.observeGalleryTransfers(account, chat, sourceUris.distinct().take(500))
 
     suspend fun createFolder(parentId: String?, rawName: String) = withContext(Dispatchers.IO) {
         val account = provider.currentAccountId()

@@ -29,6 +29,16 @@ class VaultDatabaseTest {
         assertNull(dao.duplicate(8, -100, file.sha256))
         assertNull(dao.duplicate(7, -200, file.sha256))
     }
+    @Test fun refreshingOneCloudMessageUpdatesItsRowWithoutDuplicatesOrLosingBackupHistory() = runBlocking {
+        val original = CloudFileEntity.from(file).copy(localPath = "/cache/verified", indexGeneration = "old")
+        dao.upsertFiles(listOf(original))
+        dao.backup(BackupRecordEntity("history", 7, -100, file.sha256!!, original.key, 99))
+        dao.upsertFiles(listOf(original.copy(telegramFileId = 42, indexGeneration = "refresh")))
+        assertEquals(1, dao.observeFiles(7, -100).first().size)
+        assertEquals(42, dao.file(original.key)?.telegramFileId)
+        assertEquals("/cache/verified", dao.file(original.key)?.localPath)
+        assertEquals(99L, dao.backupRecord(7, -100, file.sha256!!)?.verifiedAt)
+    }
     @Test fun folderMoveChangesOnlyAssociationAndPreservesTelegramReferences() = runBlocking {
         val original = CloudFileEntity.from(file)
         dao.upsertFiles(listOf(original))
@@ -144,7 +154,7 @@ class VaultDatabaseTest {
             close()
         }
         val migrated = Room.databaseBuilder(InstrumentationRegistry.getInstrumentation().targetContext, VaultDatabase::class.java, name)
-            .addMigrations(VaultDatabase.MIGRATION_2_3, VaultDatabase.MIGRATION_3_4, VaultDatabase.MIGRATION_4_5).build()
+            .addMigrations(VaultDatabase.MIGRATION_2_3, VaultDatabase.MIGRATION_3_4, VaultDatabase.MIGRATION_4_5, VaultDatabase.MIGRATION_5_6).build()
         try {
             val record = migrated.dao().observeFiles(7, -100).first().single()
             assertEquals("legacy-id", record.id)
@@ -167,7 +177,7 @@ class VaultDatabaseTest {
             close()
         }
         val migrated = Room.databaseBuilder(InstrumentationRegistry.getInstrumentation().targetContext, VaultDatabase::class.java, name)
-            .addMigrations(VaultDatabase.MIGRATION_1_2, VaultDatabase.MIGRATION_2_3, VaultDatabase.MIGRATION_3_4, VaultDatabase.MIGRATION_4_5).build()
+            .addMigrations(VaultDatabase.MIGRATION_1_2, VaultDatabase.MIGRATION_2_3, VaultDatabase.MIGRATION_3_4, VaultDatabase.MIGRATION_4_5, VaultDatabase.MIGRATION_5_6).build()
         try {
             assertEquals("COMPLETED", migrated.dao().transfer("legacy-candidate")?.state)
             assertEquals(0L, migrated.dao().candidate("legacy-candidate")?.generationModified)

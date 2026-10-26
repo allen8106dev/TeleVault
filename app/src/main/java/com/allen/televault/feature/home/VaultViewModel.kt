@@ -30,15 +30,20 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
     val transfers = auth.map { it.accountId }.distinctUntilChanged().flatMapLatest { repository.transfers(it) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+    val devicePhotos = MutableStateFlow<List<DevicePhoto>>(emptyList())
     // Gallery badges depend on transfer state, not byte-by-byte progress. Suppress progress-only
-    // Room emissions here so a long cloud gallery is not rebuilt during every upload update.
-    val galleryTransfers = transfers.map(GalleryTransferSnapshot::forBadges)
+    // Room emissions here. Query only history for the current 500-item MediaStore window instead
+    // of deriving associations from the Backup screen's intentionally capped 300-row transfer feed.
+    val galleryTransfers = combine(auth, destination, devicePhotos) { account, selected, photos ->
+        Triple(account.accountId, selected?.id ?: 0L, photos.map { it.uri }.distinct().take(500))
+    }.distinctUntilChanged().flatMapLatest { (account, chat, uris) ->
+        repository.galleryTransfers(account, chat, uris)
+    }.map(GalleryTransferSnapshot::forGalleryBadges)
         .distinctUntilChanged()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
     val busy = MutableStateFlow(false)
     val message = MutableStateFlow<String?>(null)
     val candidates = MutableStateFlow<List<Destination>>(emptyList())
-    val devicePhotos = MutableStateFlow<List<DevicePhoto>>(emptyList())
     val cacheBytes = MutableStateFlow(0L)
     val backupPrefs = backup.settings.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), BackupPreferences())
     val backupCooldown = auth.map { it.accountId }.distinctUntilChanged().flatMapLatest { backup.cooldown(it) }
@@ -54,6 +59,7 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
     val mediaAccess = MutableStateFlow(media.access())
     val viewing = MutableStateFlow(MediaViewState())
     val thumbnailPaths = MutableStateFlow<Map<String, String>>(emptyMap())
+    val thumbnailErrors = MutableStateFlow<Map<String, String>>(emptyMap())
     private var viewerJob: Job? = null
     private var devicePhotosJob: Job? = null
     private val thumbnailJobs = mutableMapOf<String, Job>()
@@ -141,24 +147,41 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
         val wanted = files.associateBy { it.key }
         thumbnailJobs.keys.filter { it !in wanted }.forEach { key -> thumbnailJobs.remove(key)?.cancel(); thumbnailFallbackJobs.remove(key) }
         thumbnailPaths.value = thumbnailPaths.value.filterKeys { it in wanted }
+        thumbnailErrors.value = thumbnailErrors.value.filterKeys { it in wanted }
         wanted.forEach { (key, file) ->
             val wantsFallback = key in visibleKeys
             if (key in thumbnailJobs && wantsFallback != (key in thumbnailFallbackJobs)) {
                 thumbnailJobs.remove(key)?.cancel()
                 thumbnailFallbackJobs.remove(key)
             }
-            if (key in thumbnailPaths.value || key in thumbnailJobs) return@forEach
-            if (wantsFallback) thumbnailFallbackJobs.add(key) else thumbnailFallbackJobs.remove(key)
-            val job = viewModelScope.launch {
-                try { repository.thumbnail(file, allowFullFallback = wantsFallback)?.let { thumbnailPaths.value = thumbnailPaths.value + (key to it.path) } }
-                catch (cancelled: CancellationException) { throw cancelled }
-                catch (_: Exception) { /* A later visible-window pass can retry after a transient failure. */ }
-                finally { if (thumbnailJobs[key] == coroutineContext[Job]) { thumbnailJobs.remove(key); thumbnailFallbackJobs.remove(key) } }
-            }
-            thumbnailJobs[key] = job
+            if (key in thumbnailPaths.value || key in thumbnailJobs || key in thumbnailErrors.value) return@forEach
+            queueThumbnail(file, wantsFallback)
         }
     }
-    fun clearCache() = action("Preview cache cleared.") { thumbnailJobs.values.forEach(Job::cancel); thumbnailJobs.clear(); thumbnailFallbackJobs.clear(); thumbnailPaths.value = emptyMap(); repository.clearCache(); cacheBytes.value = repository.cacheBytes() }
+    private fun queueThumbnail(file: CloudFileEntity, allowFallback: Boolean) {
+        val key = file.key
+        if (allowFallback) thumbnailFallbackJobs.add(key) else thumbnailFallbackJobs.remove(key)
+        val job = viewModelScope.launch {
+            try {
+                val path = repository.thumbnail(file, allowFullFallback = allowFallback)
+                if (path != null) {
+                    thumbnailPaths.value = thumbnailPaths.value + (key to path.path)
+                    thumbnailErrors.value = thumbnailErrors.value - key
+                }
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (error: Exception) { thumbnailErrors.value = thumbnailErrors.value + (key to VaultRepository.friendlyError(error)) }
+            finally { if (thumbnailJobs[key] == coroutineContext[Job]) { thumbnailJobs.remove(key); thumbnailFallbackJobs.remove(key) } }
+        }
+        thumbnailJobs[key] = job
+    }
+    fun retryThumbnail(file: CloudFileEntity) {
+        thumbnailErrors.value = thumbnailErrors.value - file.key
+        thumbnailPaths.value = thumbnailPaths.value - file.key
+        thumbnailJobs.remove(file.key)?.cancel()
+        thumbnailFallbackJobs.remove(file.key)
+        queueThumbnail(file, allowFallback = true)
+    }
+    fun clearCache() = action("Preview cache cleared.") { thumbnailJobs.values.forEach(Job::cancel); thumbnailJobs.clear(); thumbnailFallbackJobs.clear(); thumbnailPaths.value = emptyMap(); thumbnailErrors.value = emptyMap(); repository.clearCache(); cacheBytes.value = repository.cacheBytes() }
     fun loadDevicePhotos() {
         // Activity resume and the permission callback can arrive together. Keep one MediaStore
         // cursor traversal alive instead of launching duplicate scans of the same library.

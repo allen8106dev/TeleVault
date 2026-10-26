@@ -13,6 +13,13 @@ data class BackupCandidateEntity(@PrimaryKey val id: String, val accountId: Long
 data class BackupCounts(val eligible: Int = 0, val completed: Int = 0, val pending: Int = 0,
     val uploading: Int = 0, val failed: Int = 0, val lastSuccess: Long? = null)
 
+data class GalleryTransferRecord(
+    @Embedded val transfer: TransferEntity,
+    @ColumnInfo(name = "candidateSize") val candidateSize: Long?,
+    @ColumnInfo(name = "candidateModifiedAt") val candidateModifiedAt: Long?,
+    @ColumnInfo(name = "candidateGeneration") val candidateGeneration: Long?,
+)
+
 @Entity(tableName = "cloud_files", indices = [Index(value = ["accountId", "chatId", "messageId"], unique = true), Index(value = ["accountId", "chatId", "sha256"]), Index(value = ["accountId", "chatId", "createdAt"]), Index("createdAt")])
 data class CloudFileEntity(
     @PrimaryKey val key: String,
@@ -36,7 +43,7 @@ data class ManagedFolderEntity(
     val name: String, val normalizedName: String, val createdAt: Long, val modifiedAt: Long,
 )
 
-@Entity(tableName = "transfers", indices = [Index("accountId"), Index("state")])
+@Entity(tableName = "transfers", indices = [Index("accountId"), Index("state"), Index(value = ["accountId", "chatId", "sourceUri"])])
 data class TransferEntity(
     @PrimaryKey val id: String, val accountId: Long, val chatId: Long,
     val direction: String, val state: String = TransferState.QUEUED.name,
@@ -123,6 +130,9 @@ interface VaultDao {
     suspend fun byMetadataId(accountId: Long, chatId: Long, id: String): CloudFileEntity?
     @Query("SELECT * FROM transfers WHERE accountId = :accountId ORDER BY createdAt DESC LIMIT 300")
     fun observeTransfers(accountId: Long): Flow<List<TransferEntity>>
+    /** Gallery asks only for the currently visible MediaStore identities; never use the capped Backup feed here. */
+    @Query("SELECT t.*, b.size AS candidateSize, b.modifiedAt AS candidateModifiedAt, b.generationModified AS candidateGeneration FROM transfers t LEFT JOIN backup_candidates b ON b.id = t.id WHERE t.accountId = :account AND t.chatId = :chat AND t.direction = 'UPLOAD' AND t.sourceUri IN (:sourceUris) AND t.state != 'CANCELLED' ORDER BY t.createdAt DESC LIMIT 5000")
+    fun observeGalleryTransfers(account: Long, chat: Long, sourceUris: List<String>): Flow<List<GalleryTransferRecord>>
     @Query("SELECT * FROM transfers WHERE id = :id") suspend fun transfer(id: String): TransferEntity?
     @Query("SELECT * FROM transfers WHERE accountId = :account AND chatId = :chat AND sourceUri = :uri AND state != 'CANCELLED' LIMIT 1")
     suspend fun transferForSource(account: Long, chat: Long, uri: String): TransferEntity?
@@ -147,6 +157,8 @@ interface VaultDao {
     suspend fun progress(id: String, bytes: Long, total: Long)
     @Query("UPDATE cloud_files SET localPath = :path WHERE `key` = :key") suspend fun localPath(key: String, path: String)
     @Upsert suspend fun backup(record: BackupRecordEntity)
+    @Query("SELECT * FROM backup_records WHERE accountId = :account AND chatId = :chat AND sha256 = :hash")
+    suspend fun backupRecord(account: Long, chat: Long, hash: String): BackupRecordEntity?
     @Upsert suspend fun metadata(value: AppMetadataEntity)
     @Query("SELECT * FROM app_metadata WHERE `key` = :key") suspend fun metadata(key: String): AppMetadataEntity?
     @Query("SELECT * FROM app_metadata WHERE substr(`key`, 1, length(:prefix)) = :prefix ORDER BY `key`") fun observeMetadataPrefix(prefix: String): Flow<List<AppMetadataEntity>>
@@ -163,7 +175,7 @@ interface VaultDao {
     }
 }
 
-@Database(entities = [CloudFileEntity::class, FolderEntity::class, ManagedFolderEntity::class, TransferEntity::class, BackupRecordEntity::class, AppMetadataEntity::class, BackupCandidateEntity::class], version = 5, exportSchema = true)
+@Database(entities = [CloudFileEntity::class, FolderEntity::class, ManagedFolderEntity::class, TransferEntity::class, BackupRecordEntity::class, AppMetadataEntity::class, BackupCandidateEntity::class], version = 6, exportSchema = true)
 abstract class VaultDatabase : RoomDatabase() {
     abstract fun dao(): VaultDao
     companion object {
@@ -193,6 +205,12 @@ abstract class VaultDatabase : RoomDatabase() {
                 db.execSQL("CREATE INDEX IF NOT EXISTS index_managed_folders_accountId_chatId_parentId ON managed_folders (accountId, chatId, parentId)")
                 // Existing caption-derived labels stay intact. Legacy records remain at their
                 // current logical paths until the user explicitly organizes them.
+            }
+        }
+        val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                // Targeted gallery association lookup is indexed by account, destination and local URI.
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_transfers_accountId_chatId_sourceUri ON transfers (accountId, chatId, sourceUri)")
             }
         }
     }

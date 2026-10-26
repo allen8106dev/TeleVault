@@ -64,6 +64,8 @@ import androidx.core.content.ContextCompat
 import android.content.pm.PackageManager
 import androidx.navigation.compose.*
 import coil3.compose.AsyncImage
+import coil3.compose.AsyncImagePainter
+import coil3.compose.rememberAsyncImagePainter
 import com.allen.televault.BuildConfig
 import com.allen.televault.data.local.*
 import com.allen.televault.data.preferences.Preferences
@@ -94,7 +96,7 @@ fun TeleVaultApp(vm: VaultViewModel, prefs: Preferences) {
     val indexedGalleryTransfers by vm.galleryTransfers.collectAsStateWithLifecycle()
     val files = remember(indexedFiles, auth.accountId, destination?.id) { indexedFiles.filter { it.accountId == auth.accountId && it.chatId == destination?.id } }
     val transfers = remember(indexedTransfers, auth.accountId) { indexedTransfers.filter { it.accountId == auth.accountId } }
-    val galleryTransfers = remember(indexedGalleryTransfers, auth.accountId) { indexedGalleryTransfers.filter { it.accountId == auth.accountId } }
+    val galleryTransfers = remember(indexedGalleryTransfers, auth.accountId) { indexedGalleryTransfers.filter { it.transfer.accountId == auth.accountId } }
     val busy by vm.busy.collectAsStateWithLifecycle()
     val message by vm.message.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
@@ -202,9 +204,10 @@ private fun EmptyState(icon: ImageVector, title: String, description: String, mo
 private data class GalleryItem(val key: String, val name: String, val uri: Any?, val createdAt: Long, val isVideo: Boolean, val status: String, val cloud: CloudFileEntity? = null, val deviceUri: String? = null)
 
 @Composable
-private fun PhotosScreen(vm: VaultViewModel, files: List<CloudFileEntity>, transfers: List<TransferEntity>, auth: AuthState, onConnect: () -> Unit, onCloudFile: (CloudFileEntity) -> Unit) {
+private fun PhotosScreen(vm: VaultViewModel, files: List<CloudFileEntity>, transfers: List<GalleryTransferRecord>, auth: AuthState, onConnect: () -> Unit, onCloudFile: (CloudFileEntity) -> Unit) {
     val device by vm.devicePhotos.collectAsStateWithLifecycle()
     val thumbnailPaths by vm.thumbnailPaths.collectAsStateWithLifecycle()
+    val thumbnailErrors by vm.thumbnailErrors.collectAsStateWithLifecycle()
     val gridState = rememberLazyGridState()
     var source by rememberSaveable { mutableStateOf("All") }
     var viewer by remember { mutableStateOf<GalleryItem?>(null) }
@@ -216,23 +219,19 @@ private fun PhotosScreen(vm: VaultViewModel, files: List<CloudFileEntity>, trans
         val cloud = if (source == "Device") emptyList() else files.filter { it.mimeType.startsWith("image/") || it.mimeType.startsWith("video/") }.map {
             GalleryItem(it.key, it.name, it.localPath?.let(::File), it.createdAt, it.mimeType.startsWith("video/"), "Stored in cloud", cloud = it)
         }
-        // Build lookup tables once per gallery input. A linear Room query for every local
-        // photo made a 500 item device window perform millions of comparisons on the UI thread.
-        val transferByUri = transfers.asSequence().filter { it.sourceUri.isNotBlank() }
-            .groupBy { it.sourceUri }.mapValues { (_, rows) -> rows.maxBy { it.createdAt } }
+        // Build cloud lookup tables once. Transfer history is already queried by the current
+        // MediaStore URIs, independently of the Backup screen's capped transfer feed.
         val cloudByKey = files.associateBy { it.key }
         val cloudByIdentity = files.associateBy { it.id to it.size }
-        val local = if (source == "Cloud") emptyList() else device.map { photo ->
-            val transfer = transferByUri[photo.uri]
-            val confirmed = transfer?.takeIf { it.state == "COMPLETED" && photo.modifiedAt <= it.createdAt + 1000 }?.let { operation ->
-                (operation.cloudKey?.let(cloudByKey::get) ?: cloudByIdentity[operation.id to photo.size])
-                    ?.takeIf { it.size == photo.size }
-            } ?: cloudByIdentity[BackupPolicy.identity(auth.accountId, destinationId, photo) to photo.size]
-            GalleryItem(photo.uri, photo.name, photo.uri, photo.createdAt, photo.mimeType.startsWith("video/"),
-                when { confirmed != null -> "Device & cloud"; transfer?.state == "FAILED" -> "Backup failed"; transfer != null && transfer.state !in setOf("COMPLETED", "CANCELLED") -> "Backing up"; else -> "On device" }, cloud = confirmed, deviceUri = photo.uri)
+        val localAssociations = if (source == "Cloud") emptyList() else device.map { photo ->
+            val association = GalleryReconciliation.associate(auth.accountId, destinationId, photo, transfers, cloudByKey, cloudByIdentity)
+            val transfer = association.transfer
+            val confirmed = association.cloud
+            association to GalleryItem(photo.uri, photo.name, photo.uri, photo.createdAt, photo.mimeType.startsWith("video/"),
+                when { confirmed != null -> "Device & cloud"; transfer?.state == "FAILED" -> "Backup failed"; transfer != null && transfer.state !in setOf("COMPLETED", "CANCELLED") -> "Backing up"; association.changedSinceBackup -> "Changed since backup"; else -> "On device" }, cloud = confirmed, deviceUri = photo.uri)
         }
-        val matched = local.mapNotNull { it.cloud?.key }.toSet()
-        (cloud.filter { it.key !in matched } + local).sortedByDescending { it.createdAt }
+        val matched = GalleryReconciliation.matchedCloudKeys(localAssociations.map { it.first })
+        (cloud.filter { it.key !in matched } + localAssociations.map { it.second }).sortedByDescending { it.createdAt }
     }
     val galleryKeys = remember(gallery) { gallery.map { it.key } }
     val galleryPositions = remember(gallery) { galleryKeys.withIndex().associate { it.value to it.index } }
@@ -276,12 +275,30 @@ private fun PhotosScreen(vm: VaultViewModel, files: List<CloudFileEntity>, trans
                     item(span = { GridItemSpan(maxLineSpan) }, key = "month:$month") { Text(month, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(16.dp)) }
                     items(items, key = { it.key }) { item ->
                         Box(Modifier.aspectRatio(1f).background(MaterialTheme.colorScheme.surfaceContainer).clickable { viewer = item }) {
-                            val image = item.cloud?.let { thumbnailPaths[it.key] ?: item.uri } ?: item.uri
-                            if (image != null) AsyncImage(image, item.name, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                            val image = item.deviceUri ?: item.cloud?.let { thumbnailPaths[it.key] }
+                            val thumbnailError = item.cloud?.let { thumbnailErrors[it.key] }
+                            val painter = image?.let { rememberAsyncImagePainter(it) }
+                            val imageState = if (painter != null) painter.state.collectAsState().value else null
+                            if (painter != null) Image(painter, item.name, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
                             else Icon(if (item.isVideo) Icons.Default.Videocam else Icons.Default.Image, null, Modifier.align(Alignment.Center).size(32.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                            if (thumbnailError != null || imageState is AsyncImagePainter.State.Error) {
+                                Surface(Modifier.align(Alignment.TopEnd).padding(4.dp), color = MaterialTheme.colorScheme.errorContainer.copy(alpha = .96f), shape = RoundedCornerShape(6.dp)) {
+                                    Row(Modifier.padding(start = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                        Icon(Icons.Default.BrokenImage, "Preview unavailable", Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onErrorContainer)
+                                        Text("Preview error", Modifier.padding(start = 3.dp).widthIn(max = 52.dp), style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onErrorContainer, maxLines = 1)
+                                        IconButton(onClick = { item.cloud?.let(vm::retryThumbnail) ?: vm.loadDevicePhotos() }, modifier = Modifier.size(32.dp)) {
+                                            Icon(Icons.Default.Refresh, "Retry preview", Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onErrorContainer)
+                                        }
+                                    }
+                                }
+                            }
                             Surface(Modifier.align(Alignment.BottomStart).padding(4.dp), color = MaterialTheme.colorScheme.surface.copy(alpha = .94f), shape = RoundedCornerShape(4.dp)) {
                                 Row(Modifier.padding(4.dp), horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically) {
-                                    Icon(if (item.cloud != null || item.status == "Device & cloud") Icons.Default.CloudDone else Icons.Default.PhoneAndroid, item.status, Modifier.size(14.dp))
+                                    if (item.deviceUri != null) Icon(Icons.Default.PhoneAndroid,
+                                        if (item.cloud != null) "On device" else item.status, Modifier.size(14.dp))
+                                    if (item.cloud != null) Icon(Icons.Default.CloudDone,
+                                        if (item.deviceUri != null) "Verified cloud backup" else "Stored in cloud", Modifier.size(14.dp))
                                     if (item.isVideo) Icon(Icons.Default.PlayArrow, "Video", Modifier.size(14.dp))
                                 }
                             }
