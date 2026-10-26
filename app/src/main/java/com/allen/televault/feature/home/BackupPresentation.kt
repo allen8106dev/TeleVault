@@ -1,0 +1,59 @@
+package com.allen.televault.feature.home
+
+import com.allen.televault.data.local.TransferEntity
+import com.allen.televault.data.repository.BackupCooldown
+import com.allen.televault.domain.model.TransferState
+
+enum class BackupControlAction { PAUSE, RESUME }
+
+/** Pure presentation rules shared by the Backup screen and regression tests. */
+object BackupPresentation {
+    fun cooldownVisible(
+        stateAccount: Long,
+        currentAccount: Long,
+        raw: String?,
+        remainingMillis: Long?,
+    ): Boolean = stateAccount != 0L && stateAccount == currentAccount &&
+        BackupCooldown.isActive(raw, remainingMillis)
+
+    fun controlAction(enabled: Boolean, paused: Boolean, pending: Int, uploading: Int): BackupControlAction? {
+        if (!enabled || pending + uploading <= 0) return null
+        return if (paused) BackupControlAction.RESUME else BackupControlAction.PAUSE
+    }
+
+    fun pausedAfter(action: BackupControlAction): Boolean = action == BackupControlAction.PAUSE
+
+    fun etaLabel(remainingFiles: Int, filesPerMinute: Int): String? {
+        if (remainingFiles <= 0) return null
+        if (filesPerMinute <= 0) return "Calculating…"
+        val seconds = (remainingFiles.toLong() * 60 + filesPerMinute - 1) / filesPerMinute
+        if (seconds < 60) return "<1 min"
+        val minutes = (seconds + 59) / 60
+        val hours = minutes / 60
+        val remainder = minutes % 60
+        return when {
+            hours == 0L -> "$minutes min"
+            remainder == 0L -> "$hours hr"
+            else -> "$hours hr $remainder min"
+        }
+    }
+
+    fun currentUpload(transfers: List<TransferEntity>): TransferEntity? = transfers.firstOrNull {
+        it.direction == "UPLOAD" && it.state in setOf(
+            TransferState.PREPARING.name,
+            TransferState.UPLOADING.name,
+            TransferState.VERIFYING.name,
+        )
+    }
+
+    fun currentFileLabel(transfer: TransferEntity): String = when (transfer.state) {
+        TransferState.PREPARING.name -> "Preparing: ${transfer.name}"
+        TransferState.VERIFYING.name -> "Verifying: ${transfer.name}"
+        else -> "Backing up: ${transfer.name}"
+    }
+
+    fun currentFileProgress(transfer: TransferEntity): Float? =
+        if (transfer.state == TransferState.UPLOADING.name && transfer.totalBytes > 0)
+            (transfer.transferredBytes.toFloat() / transfer.totalBytes).coerceIn(0f, 1f)
+        else null
+}

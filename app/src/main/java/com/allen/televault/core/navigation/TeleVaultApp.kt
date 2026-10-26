@@ -32,6 +32,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
@@ -69,8 +70,11 @@ import coil3.compose.rememberAsyncImagePainter
 import com.allen.televault.BuildConfig
 import com.allen.televault.data.local.*
 import com.allen.televault.data.preferences.Preferences
+import com.allen.televault.data.preferences.BackupPreferences
 import com.allen.televault.data.repository.BackupCooldown
 import com.allen.televault.domain.model.*
+import com.allen.televault.feature.home.BackupControlAction
+import com.allen.televault.feature.home.BackupPresentation
 import com.allen.televault.feature.home.VaultViewModel
 import java.io.File
 import java.text.SimpleDateFormat
@@ -569,7 +573,7 @@ private fun BackupScreen(transfers: List<TransferEntity>, vm: VaultViewModel, au
     val backup by vm.backupPrefs.collectAsStateWithLifecycle()
     val automaticBackupIsCurrent = backup.enabled && backup.account == auth.accountId && backup.chat == destination?.id
     LazyColumn(contentPadding = PaddingValues(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        item { BackupStatus(vm, transfers, auth, destination, busy) }
+        item { BackupStatus(vm, transfers, busy) }
         if (automaticBackupIsCurrent) item {
             TextButton(onClick = vm::backupNow, enabled = !busy && !backup.paused, modifier = Modifier.padding(horizontal = 16.dp)) {
                 Icon(Icons.Default.Sync, null); Spacer(Modifier.width(8.dp)); Text("Check for new media")
@@ -711,14 +715,21 @@ private fun SettingsScreen(vm: VaultViewModel, prefs: Preferences, auth: AuthSta
     info?.let { text -> AlertDialog(onDismissRequest = { info = null }, title = { Text("About TeleVault") }, text = { Text(text, Modifier.verticalScroll(rememberScrollState())) }, confirmButton = { TextButton(onClick = { info = null }) { Text("Done") } }) }
 }
 @Composable
-private fun BackupControls(vm: VaultViewModel, auth: AuthState, destination: Destination?, busy: Boolean) {
-    val backup by vm.backupPrefs.collectAsStateWithLifecycle()
+private fun BackupControls(
+    vm: VaultViewModel,
+    auth: AuthState,
+    destination: Destination?,
+    busy: Boolean,
+    backup: BackupPreferences,
+    enabled: Boolean,
+    pending: Int,
+    uploading: Int,
+) {
     val index by vm.lastIndex.collectAsStateWithLifecycle()
     var setup by rememberSaveable { mutableStateOf(false) }
     var videos by rememberSaveable { mutableStateOf(false) }
     val context = LocalContext.current
-    val scoped = backup.account == auth.accountId && backup.chat == destination?.id
-    val enabled = backup.enabled && scoped
+    val action = BackupPresentation.controlAction(enabled, backup.paused, pending, uploading)
     val notifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
     val notificationsAllowed = Build.VERSION.SDK_INT < 33 || ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
     val permissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
@@ -727,9 +738,8 @@ private fun BackupControls(vm: VaultViewModel, auth: AuthState, destination: Des
     if (enabled) {
         ListItem(headlineContent = { Text("Automatic backup") }, supportingContent = { Text(if (backup.paused) "Paused" else "On") },
             trailingContent = { Switch(checked = true, onCheckedChange = { vm.disableBackup() }, enabled = !busy) })
-        OutlinedButton(onClick = { vm.pauseBackup(!backup.paused) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
-            Icon(if (backup.paused) Icons.Default.PlayArrow else Icons.Default.Pause, null)
-            Spacer(Modifier.width(8.dp)); Text(if (backup.paused) "Resume backup" else "Pause backup")
+        BackupPauseResumeControl(action, enabled = !busy) { selected ->
+            vm.pauseBackup(BackupPresentation.pausedAfter(selected))
         }
     } else {
         ListItem(headlineContent = { Text("Automatic backup") }, supportingContent = { Text("Off") },
@@ -771,7 +781,32 @@ private fun BackupControls(vm: VaultViewModel, auth: AuthState, destination: Des
         dismissButton = { TextButton(onClick = { vm.backupPreview.value = null }) { Text("Cancel") } }) }
 }
 @Composable
-private fun BackupStatus(vm: VaultViewModel, transfers: List<TransferEntity>, auth: AuthState, destination: Destination?, busy: Boolean) {
+internal fun BackupStatusSurface(content: @Composable ColumnScope.() -> Unit) {
+    Surface(
+        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp).testTag("backup_status_card"),
+        shape = RoundedCornerShape(20.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+    ) {
+        Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp), content = content)
+    }
+}
+
+@Composable
+internal fun BackupPauseResumeControl(
+    action: BackupControlAction?,
+    enabled: Boolean = true,
+    onAction: (BackupControlAction) -> Unit,
+) {
+    if (action == null) return
+    OutlinedButton(onClick = { onAction(action) }, enabled = enabled, modifier = Modifier.fillMaxWidth()) {
+        Icon(if (action == BackupControlAction.RESUME) Icons.Default.PlayArrow else Icons.Default.Pause, null)
+        Spacer(Modifier.width(8.dp))
+        Text(if (action == BackupControlAction.RESUME) "Resume backup" else "Pause backup")
+    }
+}
+
+@Composable
+private fun BackupStatus(vm: VaultViewModel, transfers: List<TransferEntity>, busy: Boolean) {
     val counts by vm.backupCounts.collectAsStateWithLifecycle()
     val speed by vm.backupThroughput.collectAsStateWithLifecycle()
     val activity by vm.backupActivity.collectAsStateWithLifecycle()
@@ -781,13 +816,11 @@ private fun BackupStatus(vm: VaultViewModel, transfers: List<TransferEntity>, au
     val auth by vm.auth.collectAsStateWithLifecycle()
     val access by vm.mediaAccess.collectAsStateWithLifecycle()
     val index by vm.lastIndex.collectAsStateWithLifecycle()
-    val cooldownRaw by vm.backupCooldown.collectAsStateWithLifecycle()
+    val cooldown by vm.backupCooldown.collectAsStateWithLifecycle()
+    val cooldownRaw = cooldown.raw.takeIf { cooldown.accountId == auth.accountId && auth.accountId != 0L }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    var remainingMillis by remember(cooldownRaw) { mutableStateOf(vm.cooldownRemainingMillis(cooldownRaw)) }
-    var resuming by remember(cooldownRaw) { mutableStateOf(false) }
+    var remainingMillis by remember(cooldown.accountId, cooldownRaw) { mutableStateOf(vm.cooldownRemainingMillis(cooldownRaw)) }
     val enabled = backup.enabled && backup.account == auth.accountId && backup.chat == destination?.id
-    val activeBackup by rememberUpdatedState(enabled)
-    val hasPending by rememberUpdatedState(counts.pending + counts.uploading > 0)
     val discovered = counts.eligible
     val completed = counts.completed.coerceAtMost(discovered)
     val progress = if (discovered > 0) completed.toFloat() / discovered else 0f
@@ -796,29 +829,25 @@ private fun BackupStatus(vm: VaultViewModel, transfers: List<TransferEntity>, au
         if (prefs?.chargingOnly == true) add("charging")
     }.joinToString(" and ")
     val rateLimitedTransfer = transfers.firstOrNull { it.state == "FAILED" && it.error?.contains("wait", ignoreCase = true) == true }
-    LaunchedEffect(cooldownRaw, lifecycle) {
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { vm.refreshBackupCooldown(auth.accountId) }
+    LaunchedEffect(cooldown.accountId, cooldownRaw, lifecycle) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            while (true) {
+            while (cooldownRaw != null && cooldownRaw != "unknown") {
                 val remaining = vm.cooldownRemainingMillis(cooldownRaw)
                 remainingMillis = remaining
-                if (cooldownRaw == "unknown" || remaining == null || remaining <= 0) {
-                    if (cooldownRaw != null && remaining == 0L && activeBackup && hasPending) {
-                        resuming = true
-                        kotlinx.coroutines.delay(60_000)
-                        resuming = false
-                    }
+                if (!BackupCooldown.isActive(cooldownRaw, remaining)) {
+                    vm.refreshBackupCooldown(cooldown.accountId)
                     break
                 }
                 kotlinx.coroutines.delay(1_000)
             }
         }
     }
-    val cooldownVisible = cooldownRaw == "unknown" || (remainingMillis ?: 0L) > 0 || (resuming && counts.pending + counts.uploading > 0)
-    val waitingForCooldown = cooldownVisible
+    val cooldownVisible = BackupPresentation.cooldownVisible(cooldown.accountId, auth.accountId, cooldownRaw, remainingMillis)
     val status = when {
         !enabled -> "Automatic backup is off"
         backup.paused -> "Backup is paused"
-        waitingForCooldown -> "Telegram requested a cooldown"
+        cooldownVisible -> "Telegram requested a cooldown"
         counts.failed > 0 -> "Some items need attention"
         activity.contains("Discovering", ignoreCase = true) -> "Checking your library"
         counts.uploading > 0 -> "Backing up your photos"
@@ -829,70 +858,65 @@ private fun BackupStatus(vm: VaultViewModel, transfers: List<TransferEntity>, au
         activity.contains("No automatic backup scan yet", ignoreCase = true) -> "Ready when you are"
         else -> activity
     }
-    val activeTransfer = transfers.firstOrNull { it.direction == "UPLOAD" && it.state == TransferState.UPLOADING.name }
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-      if (cooldownVisible) {
-        Surface(Modifier.fillMaxWidth().padding(horizontal = 16.dp), shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.secondaryContainer) {
-            Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Icon(Icons.Default.HourglassTop, null, tint = MaterialTheme.colorScheme.onSecondaryContainer)
-                    Text("Telegram cooldown", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSecondaryContainer)
-                }
-                Text(BackupCooldown.cardStatus(cooldownRaw, remainingMillis, backup.paused && enabled,
-                    rateLimitedTransfer?.direction?.lowercase()) ?: "Waiting for Telegram",
-                    style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Medium, color = MaterialTheme.colorScheme.onSecondaryContainer)
-                if (cooldownRaw != "unknown" && (remainingMillis ?: 0L) > 0) {
-                    Text(BackupCooldown.formatCountdown(remainingMillis ?: 0L), style = MaterialTheme.typography.displaySmall,
-                        fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSecondaryContainer)
-                }
-                Text("Telegram has temporarily limited this operation. Progress saved by TeleVault is retained.",
-                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSecondaryContainer)
-                if (enabled && discovered > 0) {
-                    LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.primary)
-                    Text("$completed of $discovered complete Â· ${discovered - completed} remaining", style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSecondaryContainer)
-                }
-                Text(BackupCooldown.automaticResumeText(cooldownRaw, remainingMillis, enabled, backup.paused && enabled),
-                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSecondaryContainer)
-            }
-        }
-      }
-      Surface(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = if (cooldownVisible) 0.dp else 8.dp), shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceContainerLow) {
-        Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text(status, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Medium)
-            if (rateLimitedTransfer != null && !cooldownVisible) Text("${rateLimitedTransfer.error} Review the affected transfer before retrying.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            if (enabled) Text("Backed up", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            if (enabled) Text("$completed / $discovered items", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-            if (!cooldownVisible && enabled && discovered > 0 && !activity.contains("Discovering", ignoreCase = true)) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    LinearProgressIndicator(progress = { progress }, modifier = Modifier.weight(1f))
-                    Text("${(progress * 100).toInt()}%", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                }
-                Text("$completed of $discovered eligible items backed up", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            } else if (!cooldownVisible && enabled && counts.uploading > 0) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    LinearProgressIndicator(modifier = Modifier.weight(1f))
-                    Text("—", style = MaterialTheme.typography.titleSmall)
-                }
-            }
-            if (speed.uploadedBytes > 0 || speed.currentBytesPerSecond > 0) {
-                val activeSpeed = if (counts.uploading > 0) "${humanSize(speed.currentBytesPerSecond)}/s current Â· " else ""
-                Text("$activeSpeed${humanSize(speed.averageBytesPerSecond)}/s batch average Â· ${speed.filesPerMinute} files/min Â· ${humanSize(speed.uploadedBytes)} confirmed", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-            Text(if (activeTransfer != null && speed.currentBytesPerSecond > 0) "↑ ${humanSize(speed.currentBytesPerSecond)}/s" else "Transfer speed · Waiting", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Text(activeTransfer?.let { "Uploading: ${it.name}" } ?: if (counts.pending > 0) "Waiting for the next file" else "No file is uploading", maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
-            if (enabled) Text(destination?.title.orEmpty(), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            if (enabled && !access.full(backup.videos)) Text("Counts cover only media Android lets TeleVault access.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            if (index == null) Text("Choose storage and finish recovery before enabling backup.", style = MaterialTheme.typography.bodySmall)
-            Text(counts.lastSuccess?.let { "Last backed up ${date(it)}" } ?: "No successful backup yet", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            if (counts.failed > 0 && enabled && !backup.paused) TextButton(onClick = vm::retryBackups) { Text("Review and retry failed items") }
+    val activeTransfer = BackupPresentation.currentUpload(transfers)
+    val currentFile = activeTransfer?.let(BackupPresentation::currentFileLabel)
+        ?: activity.takeIf { it.startsWith("Backing up ") }
+    val currentFileProgress = activeTransfer?.let(BackupPresentation::currentFileProgress)
+    BackupStatusSurface {
+        Text(status, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Medium)
+        if (cooldownVisible) {
             HorizontalDivider()
-            BackupControls(vm, auth, destination, busy)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Icon(Icons.Default.HourglassTop, null, tint = MaterialTheme.colorScheme.primary)
+                Text("Telegram cooldown", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                Text(BackupCooldown.formatCountdown(remainingMillis ?: 0L), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+            }
+            Text(BackupCooldown.cardStatus(cooldownRaw, remainingMillis, backup.paused && enabled, rateLimitedTransfer?.direction?.lowercase())
+                ?: "Telegram temporarily limited uploads.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(BackupCooldown.automaticResumeText(cooldownRaw, remainingMillis, enabled, backup.paused && enabled),
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-      }
+        if (enabled) Text("Backed up", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (enabled) Text("$completed / $discovered items", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+        if (enabled && discovered > 0 && !activity.contains("Discovering", ignoreCase = true)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                LinearProgressIndicator(progress = { progress }, modifier = Modifier.weight(1f))
+                Text("${(progress * 100).toInt()}%", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+            }
+        } else if (enabled && counts.uploading > 0) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                LinearProgressIndicator(modifier = Modifier.weight(1f))
+            }
+        }
+        if (activeTransfer != null) {
+            if (currentFileProgress != null) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text("Current file", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    LinearProgressIndicator(progress = { currentFileProgress }, modifier = Modifier.weight(1f))
+                    Text("${(currentFileProgress * 100).toInt()}%", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+        if (enabled && counts.uploading > 0) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("Transfer rate: ${speed.filesPerMinute} files/min", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                BackupPresentation.etaLabel(counts.pending + counts.uploading, speed.filesPerMinute)?.let { eta ->
+                    Text("ETA: $eta", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+        Text(currentFile ?: if (counts.pending > 0) "Waiting for network, constraints, or Android scheduling" else "No file is uploading",
+            maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
+        if (enabled) Text(destination?.title.orEmpty(), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (enabled && !access.full(backup.videos)) Text("Counts cover only media Android lets TeleVault access.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (index == null) Text("Choose storage and finish recovery before enabling backup.", style = MaterialTheme.typography.bodySmall)
+        Text(counts.lastSuccess?.let { "Last backed up ${date(it)}" } ?: "No successful backup yet", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (rateLimitedTransfer != null && !cooldownVisible) Text("${rateLimitedTransfer.error} Review the affected transfer before retrying.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (counts.failed > 0 && enabled && !backup.paused) TextButton(onClick = vm::retryBackups) { Text("Review and retry failed items") }
+        HorizontalDivider()
+        BackupControls(vm, auth, destination, busy, backup, enabled, counts.pending, counts.uploading)
     }
 }
-
 @Composable
 private fun AuthenticationInput(auth: AuthState, busy: Boolean, submit: (String) -> Unit) {
     // Never save passwords or codes into SavedStateHandle, rememberSaveable, or preferences.

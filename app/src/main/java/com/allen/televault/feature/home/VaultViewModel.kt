@@ -19,6 +19,7 @@ import javax.inject.Inject
 @HiltViewModel
 class VaultViewModel @Inject constructor(val repository: VaultRepository, private val preferences: VaultPreferences, private val media: DeviceMediaRepository,
     private val backup: BackupRepository) : ViewModel() {
+    data class AccountCooldownSnapshot(val accountId: Long, val raw: String?)
     val auth = repository.provider.auth
     val prefs = preferences.values.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
     val destination = repository.destination.asStateFlow()
@@ -46,8 +47,9 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
     val candidates = MutableStateFlow<List<Destination>>(emptyList())
     val cacheBytes = MutableStateFlow(0L)
     val backupPrefs = backup.settings.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), BackupPreferences())
-    val backupCooldown = auth.map { it.accountId }.distinctUntilChanged().flatMapLatest { backup.cooldown(it) }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+    val backupCooldown = auth.map { it.accountId }.distinctUntilChanged().flatMapLatest { account ->
+        (if (account == 0L) flowOf(null) else backup.cooldown(account)).map { AccountCooldownSnapshot(account, it) }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), AccountCooldownSnapshot(0L, null))
     private val storageScope = combine(auth, destination) { a, d -> a.accountId to (d?.id ?: 0) }
     val backupCounts = storageScope.flatMapLatest { (a, d) -> backup.counts(a, d) }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), BackupCounts())
     val backupCandidates = storageScope.flatMapLatest { (a, d) -> backup.candidates(a, d) }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
@@ -199,6 +201,9 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
     }
     fun disableBackup() = action { backup.disable() }
     fun pauseBackup(paused: Boolean) = action { backup.pause(paused) }
+    fun refreshBackupCooldown(accountId: Long) {
+        if (accountId != 0L) viewModelScope.launch(Dispatchers.IO) { backup.refreshCooldown(accountId) }
+    }
     fun backupNow() = action("Backup scheduled. Network, charging and Android background limits still apply.") { backup.now() }
     fun retryBackups() = action { backup.retryFailed() }
     fun cacheLimit(mb: Int) = action { preferences.cacheLimit(mb); repository.trimCache(); cacheBytes.value = repository.cacheBytes() }

@@ -42,6 +42,29 @@ class BackupRepository @Inject constructor(
         return BackupCooldown.remainingMillis(deadline, System.currentTimeMillis(), SystemClock.elapsedRealtime(), bootCount())
     }
 
+    /** Rechecks only the existing per-account Room cooldown; no Telegram request is made. */
+    suspend fun refreshCooldown(account: Long) {
+        if (account == 0L) return
+        val key = "cooldown_$account"
+        val raw = dao.metadata(key)?.value ?: return
+        if (raw == "unknown") return // Keep the no-deadline FloodWait marker for the existing worker path.
+        val deadline = BackupCooldown.deadline(raw)
+        if (deadline == null) {
+            dao.deleteMetadataIfUnchanged(key, raw)
+            return
+        }
+        val wallNow = System.currentTimeMillis()
+        val elapsedNow = SystemClock.elapsedRealtime()
+        val boot = bootCount()
+        val rebased = BackupCooldown.rebaseAfterReboot(deadline, wallNow, elapsedNow, boot)
+        if (rebased != null) {
+            dao.replaceMetadataIfUnchanged(key, raw, rebased)
+            return
+        }
+        if (BackupCooldown.remainingMillis(deadline, wallNow, elapsedNow, boot) <= 0L)
+            dao.deleteMetadataIfUnchanged(key, raw)
+    }
+
     @OptIn(ExperimentalCoroutinesApi::class)
     fun start() {
         if (started) return

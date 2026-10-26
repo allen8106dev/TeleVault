@@ -29,6 +29,13 @@ class VaultDatabaseTest {
         assertNull(dao.duplicate(8, -100, file.sha256))
         assertNull(dao.duplicate(7, -200, file.sha256))
     }
+    @Test fun expiredCooldownCleanupCannotDeleteANewerFloodWaitValue() = runBlocking {
+        dao.metadata(AppMetadataEntity("cooldown_7", "expired-value"))
+        dao.metadata(AppMetadataEntity("cooldown_7", "new-active-value"))
+
+        assertEquals(0, dao.deleteMetadataIfUnchanged("cooldown_7", "expired-value"))
+        assertEquals("new-active-value", dao.metadata("cooldown_7")?.value)
+    }
     @Test fun refreshingOneCloudMessageUpdatesItsRowWithoutDuplicatesOrLosingBackupHistory() = runBlocking {
         val original = CloudFileEntity.from(file).copy(localPath = "/cache/verified", indexGeneration = "old")
         dao.upsertFiles(listOf(original))

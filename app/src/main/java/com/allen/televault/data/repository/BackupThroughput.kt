@@ -64,6 +64,8 @@ object BackupQueueScheduling {
 object BackupCooldown {
     fun canSend(nowMillis: Long, cooldownUntilMillis: Long): Boolean = nowMillis >= cooldownUntilMillis
     fun resumeDelayMillis(remainingMillis: Long): Long? = remainingMillis.takeIf { it > 0 }
+    fun isActive(raw: String?, remainingMillis: Long?): Boolean =
+        raw != null && raw != "unknown" && deadline(raw) != null && (remainingMillis ?: 0L) > 0L
 
     /** Stored in the existing account cooldown metadata row; old epoch-only values remain readable. */
     fun encode(seconds: Long, wallNow: Long, elapsedNow: Long, bootCount: Int): String {

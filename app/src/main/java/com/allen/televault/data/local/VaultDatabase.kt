@@ -161,8 +161,12 @@ interface VaultDao {
     suspend fun backupRecord(account: Long, chat: Long, hash: String): BackupRecordEntity?
     @Upsert suspend fun metadata(value: AppMetadataEntity)
     @Query("SELECT * FROM app_metadata WHERE `key` = :key") suspend fun metadata(key: String): AppMetadataEntity?
+    @Query("UPDATE app_metadata SET value = :value WHERE `key` = :key AND value = :expected")
+    suspend fun replaceMetadataIfUnchanged(key: String, expected: String, value: String): Int
     @Query("SELECT * FROM app_metadata WHERE substr(`key`, 1, length(:prefix)) = :prefix ORDER BY `key`") fun observeMetadataPrefix(prefix: String): Flow<List<AppMetadataEntity>>
     @Query("DELETE FROM app_metadata WHERE `key` = :key") suspend fun deleteMetadata(key: String)
+    @Query("DELETE FROM app_metadata WHERE `key` = :key AND value = :expected")
+    suspend fun deleteMetadataIfUnchanged(key: String, expected: String): Int
     @Transaction suspend fun confirm(file: CloudFile, transferId: String, reconciliation: Boolean = false) {
         val operation = requireNotNull(transfer(transferId))
         check(operation.accountId == file.accountId && operation.chatId == file.chatId)

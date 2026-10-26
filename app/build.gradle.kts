@@ -28,8 +28,8 @@ android {
         applicationId = "com.allen.televault"
         minSdk = 26
         targetSdk = 37
-        versionCode = 2
-        versionName = "1.1"
+        versionCode = 3
+        versionName = "1.2"
         buildConfigField("int", "TELEGRAM_API_ID", secret("TELEGRAM_API_ID").toIntOrNull()?.toString() ?: "0")
         buildConfigField("String", "TELEGRAM_API_HASH", quoted(secret("TELEGRAM_API_HASH")))
         buildConfigField("String", "TDLIB_VERSION", quoted(tdlibProperties.getProperty("version")))
