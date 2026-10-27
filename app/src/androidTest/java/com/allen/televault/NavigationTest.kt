@@ -2,6 +2,21 @@ package com.allen.televault
 
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.runtime.*
+import androidx.compose.foundation.layout.Box
+import android.widget.VideoView
+import com.allen.televault.core.navigation.VideoPlayerSurface
+import androidx.lifecycle.ViewModelProvider
+import com.allen.televault.core.navigation.DriveMediaViewerLayer
+import com.allen.televault.core.navigation.DriveScreen
+import com.allen.televault.core.navigation.GalleryItem
+import com.allen.televault.core.navigation.PhotoViewer
+import com.allen.televault.core.navigation.onDriveFileSelected
+import com.allen.televault.data.local.CloudFileEntity
+import com.allen.televault.data.local.ManagedFolderEntity
+import com.allen.televault.domain.model.AuthState
+import com.allen.televault.domain.model.AuthStep
+import com.allen.televault.feature.home.VaultViewModel
 import org.junit.Rule
 import org.junit.Test
 
@@ -19,5 +34,55 @@ class NavigationTest {
         compose.onNodeWithText("Automatic backup is off").assertIsDisplayed()
         compose.onNodeWithText("Settings").performClick()
         compose.onNodeWithText("ACCOUNT").assertIsDisplayed()
+    }
+
+    @Test fun closingMediaViewerReturnsToTheSameMyDriveFolder() {
+        val vm = ViewModelProvider(compose.activity)[VaultViewModel::class.java]
+        val now = System.currentTimeMillis()
+        val folder = ManagedFolderEntity("trips", 7, -100, null, "Trips", "trips", now, now)
+        val image = CloudFileEntity("7:-100:1", "photo-1", 7, -100, 1, 4,
+            "trip.jpg", "image/jpeg", 42, now, now, "ab".repeat(32), folder = "Trips", folderId = folder.id)
+        compose.setContent {
+            var viewer by remember { mutableStateOf<CloudFileEntity?>(null) }
+            Box {
+                DriveScreen(listOf(image), listOf(folder), null, AuthState(AuthStep.CLOSED), vm,
+                    onConnect = {}, onFile = { file -> onDriveFileSelected(file, { viewer = it }, {}) })
+                DriveMediaViewerLayer(viewer, listOf(image), vm,
+                    onDismiss = { viewer = null }, onDownload = {})
+            }
+        }
+
+        compose.onNodeWithText("Trips").performClick()
+        compose.onNodeWithText("trip.jpg").performClick()
+        compose.onNodeWithContentDescription("Close photo").performClick()
+        compose.onNodeWithText("trip.jpg").assertIsDisplayed()
+        compose.onNodeWithText("Trips").assertIsDisplayed()
+    }
+
+    @Test fun videoSurfaceIsAttachedWhilePreparationOverlayIsVisible() {
+        compose.setContent {
+            VideoPlayerSurface(VideoView(compose.activity), prepared = false, error = null)
+        }
+
+        compose.onNodeWithTag("shared-video-player").assertExists()
+        compose.onNodeWithText("Preparing local video playback...").assertIsDisplayed()
+    }
+
+    @Test fun preparedVideoRemovesPreparationOverlayAndKeepsPlayerSurface() {
+        compose.setContent {
+            VideoPlayerSurface(VideoView(compose.activity), prepared = true, error = null)
+        }
+
+        compose.onNodeWithTag("shared-video-player").assertExists()
+        compose.onNodeWithText("Preparing local video playback...").assertDoesNotExist()
+    }
+
+    @Test fun photosDeviceVideoUsesTheSharedAttachedPlayerSurface() {
+        val vm = ViewModelProvider(compose.activity)[VaultViewModel::class.java]
+        val video = GalleryItem("device-video", "clip.mp4", "content://test/video/1", 1,
+            isVideo = true, status = "On device", deviceUri = "content://test/video/1")
+        compose.setContent { PhotoViewer(listOf(video), 0, vm, {}, {}, {}) }
+
+        compose.onNodeWithTag("shared-video-player").assertExists()
     }
 }

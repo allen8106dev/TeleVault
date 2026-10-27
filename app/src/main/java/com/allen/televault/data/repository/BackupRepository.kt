@@ -33,6 +33,7 @@ class BackupRepository @Inject constructor(
     val settings = preferences.backup
     fun counts(account: Long, chat: Long) = dao.observeBackupCounts(account, chat)
     fun candidates(account: Long, chat: Long) = dao.observeCandidates(account, chat)
+    fun ambiguousTransfers(account: Long, chat: Long) = dao.observeAmbiguousBackupTransfers(account, chat)
     fun activity(account: Long, chat: Long) = dao.observeMetadata("backup_activity_$account:$chat").map { it?.value ?: "No automatic backup scan yet" }
     fun indexStatus(account: Long, chat: Long) = dao.observeMetadata("last_index_$account:$chat").map { it?.value?.toLongOrNull() }
     fun cooldown(account: Long) = dao.observeMetadata("cooldown_$account").map { it?.value }.distinctUntilChanged()
@@ -173,6 +174,13 @@ class BackupRepository @Inject constructor(
         vault.reconcileBackup(backup.account, backup.chat)
         dao.backupPending(backup.account, backup.chat).filter { it.state == "FAILED" && it.pendingMessageId == null }.forEach { dao.state(it.id, "QUEUED") }
         enqueue(backup, preferences.values.first(), ExistingWorkPolicy.KEEP)
+    }
+    suspend fun retryAmbiguousAfterConfirmedAbsence(id: String, expectedMessageId: Long) = mutex.withLock {
+        val backup = settings.first(); requireActive(backup)
+        check(dao.metadata("last_index_${backup.account}:${backup.chat}") != null) { "Complete cloud recovery before retrying this backup." }
+        val transfer = requireNotNull(dao.transfer(id))
+        check(transfer.accountId == backup.account && transfer.chatId == backup.chat) { "This item belongs to another account or storage destination." }
+        vault.retryAmbiguousBackupAfterConfirmedAbsence(id, expectedMessageId)
     }
     private suspend fun requireActive(expected: BackupPreferences) {
         val current = settings.first()

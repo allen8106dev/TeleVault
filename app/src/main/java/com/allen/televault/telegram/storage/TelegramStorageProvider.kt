@@ -94,6 +94,19 @@ class TelegramStorageProvider @Inject constructor(private val client: TdJsonClie
         return TelegramMessageMapper.decode(message, currentAccountId())
     }
 
+    override suspend fun resolvePendingUpload(chatId: Long, messageId: Long): CloudFile? {
+        verifyDestination(chatId)
+        val message = try {
+            client.request(td("getMessage", "chat_id" to chatId, "message_id" to messageId))
+        } catch (error: TelegramException) {
+            if (error.code == 404) return null
+            throw error
+        }
+        map(message)?.let { return it }
+        if (message.optJSONObject("sending_state") != null) return null
+        error("Telegram has a message at the interrupted upload reference, but its TeleVault metadata cannot be verified. Review it in Telegram before retrying.")
+    }
+
     override suspend fun upload(chatId: Long, file: File, metadata: FileMetadata, onProgress: suspend (Long) -> Unit, onPending: suspend (Long) -> Unit): CloudFile {
         verifyDestination(chatId)
         metadata.validate()

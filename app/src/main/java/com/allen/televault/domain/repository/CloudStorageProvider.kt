@@ -18,6 +18,8 @@ interface CloudStorageProvider : AuthenticationRepository {
     suspend fun verifyDestination(chatId: Long): Destination
     suspend fun createDestination(): Destination
     suspend fun upload(chatId: Long, file: File, metadata: FileMetadata, onProgress: suspend (Long) -> Unit, onPending: suspend (Long) -> Unit): CloudFile
+    /** Resolves one durable message reference left by an interrupted upload, when the provider supports it. */
+    suspend fun resolvePendingUpload(chatId: Long, messageId: Long): CloudFile? = null
     suspend fun download(file: CloudFile, onProgress: suspend (Long) -> Unit): File
     /** Returns Telegram's small generated thumbnail for a cloud message, when one exists. */
     suspend fun downloadThumbnail(file: CloudFile): ByteArray? = null

@@ -12,6 +12,23 @@ class VerifiedMediaCache(private val root: File) {
     private val mutex = Mutex()
     private val leases = mutableMapOf<String, Int>()
 
+    /** Reuses a verified viewing copy while preventing cache eviction during the caller's use. */
+    suspend fun <T> useIfPresent(file: CloudFile, budget: Long, ready: suspend (File) -> T): T? = withContext(Dispatchers.IO) {
+        val cached = mutex.withLock {
+            val target = File(root, "${file.accountId}_${file.chatId}_${file.messageId}.media")
+            if (!valid(target, file)) return@withLock null
+            target.setLastModified(System.currentTimeMillis())
+            leases[target.name] = (leases[target.name] ?: 0) + 1
+            target
+        } ?: return@withContext null
+        try { ready(cached) }
+        finally { withContext(NonCancellable) { mutex.withLock {
+            val count = (leases[cached.name] ?: 1) - 1
+            if (count == 0) leases.remove(cached.name) else leases[cached.name] = count
+            trimLocked(budget)
+        } } }
+    }
+
     suspend fun <T> use(file: CloudFile, budget: Long, fetch: suspend () -> File, ready: suspend (File) -> T): T = withContext(Dispatchers.IO) {
         val cached = mutex.withLock {
             root.mkdirs()

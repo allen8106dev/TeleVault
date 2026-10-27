@@ -1,6 +1,21 @@
 # Implementation status
 
-Updated: 2026-10-26, Asia/Calcutta.
+Updated: 2026-10-27, Asia/Calcutta.
+
+## Shared Photos and My Drive video playback fix (2026-10-27)
+
+- Root cause: `VideoPlayer` only composed its `AndroidView(VideoView)` after `OnPreparedListener` set `prepared=true`. Android's `VideoView` needs its attached `SurfaceView` to complete preparation, so the callback depended on a view that Compose was withholding. The player is now attached throughout preparation, with the loading overlay removed only after `OnPreparedListener`; `OnErrorListener` still presents the playback error.
+- Image and video My Drive taps continue to use the existing shared PhotoViewer/VideoPlayer. Telegram download, account scope, retained verified-download reuse, private temporary cache, cancellation, retry and exact size/SHA-256 gates are unchanged. No cloud originals, auth/session state, backup behavior, Room schema, app ID, or signing configuration were changed.
+- Regression coverage adds Android Compose tests for the Photos device-video entry and for the shared player surface during preparation and after readiness; JVM tests cover My Drive video routing, verified video-cache reuse, retry after download failure, verification rejection, and invalid-cache replacement.
+- Validation on 2026-10-27: `:app:testDebugUnitTest` passed (**106 tests, 0 failures**); `:app:assembleDebug`, unsigned `:app:assembleRelease`, `:app:lintDebug`, and `:app:assembleDebugAndroidTest` passed. Android instrumentation was compiled but not executed; no phone/device was operated. `git diff --check` passed. Debug APK: `app/build/outputs/apk/debug/app-debug.apk`.
+
+## My Drive media viewer update (2026-10-27)
+
+- Tapping an image or video in My Drive opens the existing Photos `PhotoViewer` and `VideoPlayer` layer over the current Files screen. Closing the viewer returns to the same folder; document details retain their existing Download & verify, Open, and export actions.
+- Cloud media is downloaded through the existing TDLib provider and `VerifiedMediaCache`. Display/playback starts only after exact size and SHA-256 validation. The viewer shows preparation, download progress, verification, retry, and cancellation states. Cancelling closes the viewer job and the TDLib download is cancelled by the provider's existing cancellation cleanup.
+- Viewing data remains in the bounded `cacheDir/verified_media` cache and is no longer written as a retained-download `localPath`. Verified files already in the app-private downloads directory open directly. An explicitly requested download can promote an already verified viewing-cache file into the retained downloads directory instead of fetching it again. Existing download files and cloud messages are not deleted or modified.
+- Telegram flood waits during media viewing are persisted through the existing account-scoped cooldown path. Account and selected destination changes dismiss the Drive viewer. No Room schema, TDLib session, authentication, backup scheduler, or gallery reconciliation changes are part of this feature.
+- Validation on 2026-10-27: `:app:testDebugUnitTest` passed (**104 tests, 0 failures**), `:app:assembleDebug`, `:app:assembleRelease`, `:app:lintDebug`, `:app:assembleDebugAndroidTest`, and `git diff --check` passed. Instrumentation was not run: `adb` is unavailable in this environment, and no device was installed/launched or operated. Debug APK: `app/build/outputs/apk/debug/app-debug.apk`.
 
 ## Completed application code
 
@@ -41,6 +56,12 @@ Updated: 2026-10-26, Asia/Calcutta.
 - A process crash between inserting a queued Room row and scheduling its WorkManager request can leave an orphaned QUEUED row. Cancel it and explicitly retry; startup queue reconciliation is future work.
 - Gallery matching merges a local item with a cloud copy when the account, destination, stable MediaStore metadata identity and byte size agree. Changed or unavailable local identities can still appear as separate items.
 - Live post-reinstall discovery/index reconstruction, authorization edge cases, remote deletion confirmation, and process-death/network-interruption behavior still need real-account/device validation. Unit tests are not a substitute for those checks.
+
+## Ambiguous backup upload recovery update (2026-10-27)
+
+- Interrupted backup uploads now first resolve their stored Telegram chat/message reference directly, verify TeleVault metadata and content identity, and only then fall back to a complete destination scan. A found message is committed to the account/destination-scoped cloud index and backup counts.
+- If neither lookup can verify the upload, Backup exposes the specific failed item and explains that Telegram may have accepted it. Requeueing that item requires a confirmation dialog after the user checks the private storage channel; the Room update clears the pending-message reference only when the failed state, account, destination, candidate, and expected message reference still match.
+- Source changes compile; debug APK assembly, `lintDebug`, Android test APK assembly, and `git diff --check` passed on 2026-10-27. The APK was installed over the existing package with `adb install -r`; Android retained the original `firstInstallTime`, and the existing 10,295 backup records (10,294 completed, 1 failed) remained present afterward. JVM tests and live Telegram behavior were not verified for this focused change. An absent or inaccessible original file and a Telegram message with invalid TeleVault metadata still require user review. No uncertain upload is resent automatically.
 
 ## Verification (2026-10-26)
 

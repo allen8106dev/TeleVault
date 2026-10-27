@@ -53,6 +53,7 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
     private val storageScope = combine(auth, destination) { a, d -> a.accountId to (d?.id ?: 0) }
     val backupCounts = storageScope.flatMapLatest { (a, d) -> backup.counts(a, d) }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), BackupCounts())
     val backupCandidates = storageScope.flatMapLatest { (a, d) -> backup.candidates(a, d) }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+    val ambiguousBackupTransfers = storageScope.flatMapLatest { (a, d) -> backup.ambiguousTransfers(a, d) }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
     val backupActivity = storageScope.flatMapLatest { (a, d) -> backup.activity(a, d) }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), "No backup scan yet")
     val backupThroughput = backup.throughput.asStateFlow()
     fun cooldownRemainingMillis(raw: String?) = backup.cooldownRemainingMillis(raw)
@@ -206,22 +207,42 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
     }
     fun backupNow() = action("Backup scheduled. Network, charging and Android background limits still apply.") { backup.now() }
     fun retryBackups() = action { backup.retryFailed() }
+    fun retryAmbiguousBackupAfterConfirmedAbsence(id: String, messageId: Long) = action("Retry scheduled after checking the Telegram storage channel.") {
+        backup.retryAmbiguousAfterConfirmedAbsence(id, messageId)
+    }
     fun cacheLimit(mb: Int) = action { preferences.cacheLimit(mb); repository.trimCache(); cacheBytes.value = repository.cacheBytes() }
     fun openMedia(file: CloudFileEntity) {
         viewerJob?.cancel()
-        viewing.value = MediaViewState(key = file.key, total = file.size)
+        viewing.value = MediaViewState(key = file.key, total = file.size, phase = MediaViewPhase.PREPARING)
         viewerJob = viewModelScope.launch {
             try {
-                repository.viewMedia(file, progress = { viewing.value = viewing.value.copy(bytes = it) }) {
-                    viewing.value = MediaViewState(file.key, it.path, bytes = file.size, total = file.size)
+                repository.viewMedia(file,
+                    progress = { viewing.value = viewing.value.copy(bytes = it, phase = MediaViewPhase.DOWNLOADING) },
+                    verifying = { viewing.value = viewing.value.copy(phase = MediaViewPhase.VERIFYING) }) {
+                    viewing.value = MediaViewState(file.key, it.path, bytes = file.size, total = file.size, phase = MediaViewPhase.READY)
                     awaitCancellation()
                 }
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (error: Exception) { viewing.value = MediaViewState(file.key, error = VaultRepository.friendlyError(error), total = file.size) }
         }
     }
-    fun cancelMedia() { viewerJob?.cancel(); viewing.value = viewing.value.copy(error = "Download cancelled. Retry when ready.") }
+    fun cancelMedia() { viewerJob?.cancel(); viewing.value = viewing.value.copy(error = "Download cancelled. Retry when ready.", phase = MediaViewPhase.PREPARING) }
     fun closeMedia() { viewerJob?.cancel(); viewerJob = null; viewing.value = MediaViewState() }
 }
 
-data class MediaViewState(val key: String = "", val path: String? = null, val error: String? = null, val bytes: Long = 0, val total: Long = 0)
+enum class MediaViewPhase { PREPARING, DOWNLOADING, VERIFYING, READY }
+
+data class MediaViewState(
+    val key: String = "", val path: String? = null, val error: String? = null,
+    val bytes: Long = 0, val total: Long = 0, val phase: MediaViewPhase = MediaViewPhase.PREPARING,
+)
+
+internal fun CloudFileEntity.supportsInAppMediaViewer(): Boolean =
+    mimeType.startsWith("image/") || mimeType.startsWith("video/")
+
+internal fun mediaViewProgressText(isVideo: Boolean, state: MediaViewState): String = when (state.phase) {
+    MediaViewPhase.PREPARING -> if (isVideo) "Preparing video for local playback..." else "Preparing verified image..."
+    MediaViewPhase.DOWNLOADING -> "Downloading ${if (isVideo) "video" else "image"} · ${humanSize(state.bytes)} / ${humanSize(state.total)}"
+    MediaViewPhase.VERIFYING -> "Verifying original size and SHA-256..."
+    MediaViewPhase.READY -> "Preparing playback..."
+}

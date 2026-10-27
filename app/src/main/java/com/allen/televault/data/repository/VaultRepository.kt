@@ -121,32 +121,47 @@ class VaultRepository @Inject constructor(
         return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
     }
 
-    suspend fun viewMedia(file: CloudFileEntity, progress: (Long) -> Unit, ready: suspend (File) -> Unit) {
+    suspend fun viewMedia(file: CloudFileEntity, progress: (Long) -> Unit, verifying: () -> Unit = {}, ready: suspend (File) -> Unit) {
         check(provider.currentAccountId() == file.accountId)
         val current = dao.file(file.key) ?: file
-        try { viewMediaCurrent(current, progress, ready) }
+        try { viewMediaCurrent(current, progress, verifying, ready) }
         catch (cancelled: CancellationException) { throw cancelled }
+        catch (error: CloudOperationException) {
+            if (error.rateLimited) persistCooldown(file.accountId, error.retryAfterSeconds)
+            if (!error.isStaleCloudReference()) throw error
+            val refreshed = refreshCloudRecord(current) ?: throw error
+            if (refreshed.id != current.id || refreshed.sha256 != current.sha256 || refreshed.size != current.size)
+                throw IllegalStateException("Telegram metadata changed. The cloud index was refreshed; reopen this item to load its current version.")
+            viewMediaCurrent(refreshed, progress, verifying, ready)
+        }
         catch (error: Exception) {
             if (!error.isStaleCloudReference()) throw error
             val refreshed = refreshCloudRecord(current) ?: throw error
             if (refreshed.id != current.id || refreshed.sha256 != current.sha256 || refreshed.size != current.size)
                 throw IllegalStateException("Telegram metadata changed. The cloud index was refreshed; reopen this item to load its current version.")
-            viewMediaCurrent(refreshed, progress, ready)
+            viewMediaCurrent(refreshed, progress, verifying, ready)
         }
     }
 
-    private suspend fun viewMediaCurrent(file: CloudFileEntity, progress: (Long) -> Unit, ready: suspend (File) -> Unit) {
+    private suspend fun viewMediaCurrent(file: CloudFileEntity, progress: (Long) -> Unit, verifying: () -> Unit, ready: suspend (File) -> Unit) {
+        val retained = verifiedRetainedDownload(file, dao.file(file.key)?.localPath)
+        if (retained != null) {
+            check(provider.currentAccountId() == file.accountId)
+            ready(retained)
+            return
+        }
         val budget = preferences.values.first().cacheMb * 1024L * 1024
         mediaCache.use(file.model(), budget, fetch = {
             operationGate.withPermit {
                 check(provider.currentAccountId() == file.accountId)
                 val existing = dao.file(file.key)?.localPath?.let(::File)
-                if (existing != null && VerifiedMediaCache.valid(existing, file.model())) existing
-                else provider.download(file.model()) { progress(it) }
+                if (existing != null && VerifiedMediaCache.valid(existing, file.model())) {
+                    verifying()
+                    existing
+                } else provider.download(file.model()) { progress(it) }.also { verifying() }
             }
         }) { cached ->
             check(provider.currentAccountId() == file.accountId)
-            dao.localPath(file.key, cached.path)
             ready(cached)
         }
     }
@@ -161,12 +176,20 @@ class VaultRepository @Inject constructor(
         pending.filter { it.state !in setOf("QUEUED", "FAILED") }.forEach {
             dao.state(it.id, TransferState.FAILED.name, "Interrupted. Checking the cloud before any retry.")
         }
-        if (pending.any { it.pendingMessageId != null }) {
+        val ambiguous = pending.filter { it.pendingMessageId != null }
+        val unresolved = mutableListOf<TransferEntity>()
+        ambiguous.forEach { transfer ->
+            val direct = resolvePendingUpload(transfer)
+            if (direct != null) dao.confirm(direct, transfer.id, reconciliation = true)
+            else unresolved += transfer
+        }
+        if (unresolved.isNotEmpty()) {
+            // A full history scan handles TDLib replacing its temporary message ID after send.
             rebuildLocked(chat)
-            pending.filter { it.pendingMessageId != null }.forEach { transfer ->
+            unresolved.forEach { transfer ->
                 val found = dao.byMetadataId(account, chat, transfer.id)
                 if (found != null) dao.confirm(found.model(), transfer.id, reconciliation = true)
-                else dao.state(transfer.id, "FAILED", "The previous upload has an uncertain result. Rebuild the cloud index to reconcile; automatic resend is blocked.")
+                else dao.state(transfer.id, "FAILED", "Telegram may have accepted this upload, but it is not yet verifiable. Check the storage channel; confirm it is absent before retrying.")
             }
         }
         pending.filter { it.state !in setOf("QUEUED", "FAILED") && BackupPolicy.canSafelyRequeue(it.state, it.pendingMessageId) }.forEach {
@@ -383,9 +406,8 @@ class VaultRepository @Inject constructor(
     }
     suspend fun queueDownload(file: CloudFileEntity) {
         check(provider.currentAccountId() == file.accountId)
-        val cached = file.localPath?.let(::File)
-        val hasVerifiedCache = cached != null && cached.isFile && cached.length() == file.size && file.sha256 != null && hash(cached) == file.sha256
-        if (hasVerifiedCache) return
+        val current = dao.file(file.key) ?: file
+        if (verifiedRetainedDownload(current, current.localPath) != null) return
         val existing = dao.downloadForFile(file.accountId, file.chatId, file.key)
         if (existing != null) {
             if (existing.state !in setOf(TransferState.FAILED.name, TransferState.CANCELLED.name, TransferState.COMPLETED.name)) return
@@ -427,15 +449,54 @@ class VaultRepository @Inject constructor(
         }
         // A send that outlived the process is recovered before another send is considered.
         if (transfer.direction == TransferDirection.UPLOAD.name && transfer.pendingMessageId != null) {
+            resolvePendingUpload(transfer)?.let {
+                dao.confirm(it, id, reconciliation = true)
+                return
+            }
             rebuildIndex(transfer.chatId)
             dao.byMetadataId(transfer.accountId, transfer.chatId, transfer.id)?.let {
                 dao.confirm(it.model(), id, reconciliation = true)
                 return
             }
-            error("The prior send has an uncertain outcome. Check the approved channel in Telegram and rebuild the index. Select the file again only after confirming it was not uploaded.")
+            error("Telegram may have accepted this upload, but it is not yet verifiable. Check the storage channel; confirm it is absent before retrying.")
         }
         dao.upsertTransfer(transfer.copy(state = TransferState.QUEUED.name, error = null, transferredBytes = 0))
         schedule(id)
+    }
+
+    /** Re-sends an unresolved backup only after explicit user confirmation that it is absent in Telegram. */
+    suspend fun retryAmbiguousBackupAfterConfirmedAbsence(id: String, expectedMessageId: Long) {
+        val transfer = requireNotNull(dao.transfer(id))
+        check(transfer.accountId == provider.currentAccountId())
+        check(transfer.direction == TransferDirection.UPLOAD.name && transfer.state == TransferState.FAILED.name &&
+            transfer.pendingMessageId == expectedMessageId && dao.candidate(id) != null) {
+            "This item changed while you were reviewing it. Reopen Transfers and check its current status."
+        }
+
+        // Re-check both the durable message reference and the index immediately before consent is applied.
+        reconcileBackup(transfer.accountId, transfer.chatId)
+        val current = requireNotNull(dao.transfer(id))
+        if (current.state == TransferState.COMPLETED.name) return
+        check(current.state == TransferState.FAILED.name && current.pendingMessageId == expectedMessageId) {
+            "This item changed while you were reviewing it. Reopen Transfers and check its current status."
+        }
+        check(dao.byMetadataId(current.accountId, current.chatId, current.id) == null) {
+            "The cloud index now contains this upload. Rebuild the index before retrying."
+        }
+        check(dao.requeueAmbiguousBackupAfterConfirmedAbsence(id, current.accountId, current.chatId, expectedMessageId) == 1) {
+            "This item changed while you were reviewing it. Reopen Transfers and check its current status."
+        }
+        schedule(id)
+    }
+
+    private suspend fun resolvePendingUpload(transfer: TransferEntity): CloudFile? {
+        val messageId = transfer.pendingMessageId ?: return null
+        val file = provider.resolvePendingUpload(transfer.chatId, messageId) ?: return null
+        check(file.accountId == transfer.accountId && file.chatId == transfer.chatId && file.id == transfer.id &&
+            file.size == transfer.totalBytes && file.sha256 == transfer.sha256) {
+            "A Telegram message exists at the interrupted upload reference, but its metadata does not match this file. Review it before retrying."
+        }
+        return file
     }
     suspend fun cancel(id: String) {
         val transfer = requireNotNull(dao.transfer(id))
@@ -511,13 +572,24 @@ class VaultRepository @Inject constructor(
                 } else {
                     val file = requireNotNull(dao.file(requireNotNull(transfer.cloudKey))) { "Rebuild the cloud index to locate this file." }
                     state(id, TransferState.DOWNLOADING)
-                    val downloaded = provider.download(file.model()) { dao.progress(id, it.coerceAtMost(file.size), file.size) }
-                    state(id, TransferState.VERIFYING)
-                    require(downloaded.length() == file.size && hash(downloaded) == file.sha256) { "Download verification failed: size or SHA-256 does not match. This file has not been marked complete." }
+                    val budget = preferences.values.first().cacheMb * 1024L * 1024
+                    var retained = verifiedRetainedDownload(file, dao.file(file.key)?.localPath)
+                    if (retained == null && file.size <= budget) mediaCache.useIfPresent(file.model(), budget) { cached ->
+                        retained = retainVerifiedDownload(file, cached)
+                    }
+                    if (retained == null) {
+                        val downloaded = provider.download(file.model()) { dao.progress(id, it.coerceAtMost(file.size), file.size) }
+                        state(id, TransferState.VERIFYING)
+                        require(downloaded.length() == file.size && hash(downloaded) == file.sha256) { "Download verification failed: size or SHA-256 does not match. This file has not been marked complete." }
+                        ensureNotCancelled(id)
+                        retained = retainVerifiedDownload(file, downloaded)
+                    } else {
+                        state(id, TransferState.VERIFYING)
+                    }
                     ensureNotCancelled(id)
-                    val retained = retainVerifiedDownload(file, downloaded)
-                    require(retained.length() == file.size && hash(retained) == file.sha256) { "The retained download failed verification." }
-                    dao.localPath(file.key, retained.path)
+                    val verified = requireNotNull(retained)
+                    require(verified.length() == file.size && hash(verified) == file.sha256) { "The retained download failed verification." }
+                    dao.localPath(file.key, verified.path)
                     state(id, TransferState.COMPLETED)
                     clearUnknownCooldown(transfer.accountId)
                 }
@@ -607,8 +679,8 @@ class VaultRepository @Inject constructor(
     private fun cleanupStage(transfer: TransferEntity) { transfer.stagedPath?.let { File(it).delete() } }
 
     private suspend fun retainVerifiedDownload(file: CloudFileEntity, source: File): File = withContext(Dispatchers.IO) {
-        val directory = File(context.filesDir, "downloads/${file.accountId}_${file.chatId}_${file.messageId}").apply { check(isDirectory || mkdirs()) }
-        val target = File(directory, safeName(file.name))
+        val target = retainedDownload(file)
+        val directory = requireNotNull(target.parentFile).apply { check(isDirectory || mkdirs()) }
         if (target.isFile && target.length() == file.size && hash(target) == file.sha256) return@withContext target
         val temporary = File(directory, "${target.name}.partial")
         try {
@@ -624,6 +696,16 @@ class VaultRepository @Inject constructor(
         } catch (error: Exception) {
             temporary.delete()
             throw error
+        }
+    }
+
+    private fun retainedDownload(file: CloudFileEntity): File = File(context.filesDir,
+        "downloads/${file.accountId}_${file.chatId}_${file.messageId}/${safeName(file.name)}")
+
+    private suspend fun verifiedRetainedDownload(file: CloudFileEntity, path: String?): File? {
+        val candidate = path?.let(::File) ?: return null
+        return candidate.takeIf {
+            it.canonicalFile == retainedDownload(file).canonicalFile && VerifiedMediaCache.valid(it, file.model())
         }
     }
 

@@ -16,9 +16,68 @@ class VerifiedMediaCacheTest {
         "test.jpg", "image/jpeg", source.length(), 1, 2, VerifiedMediaCache.digest(source))
     private fun original() = temp.newFile().apply { writeText("original media content") }
     @Test fun uncachedMediaDownloadsAndVerifiedCacheIsReused() = runBlocking {
-        val source = original(); val cloud = metadata(source); val cache = VerifiedMediaCache(temp.newFolder())
+        val source = original(); val cloud = metadata(source).copy(mimeType = "video/mp4"); val cache = VerifiedMediaCache(temp.newFolder())
         var downloads = 0
         repeat(2) { cache.use(cloud, 1024, { downloads++; source }) { assertEquals(source.readText(), it.readText()) } }
+        assertEquals(1, downloads)
+    }
+    @Test fun cloudImageAndVideoAreCachedOnlyAfterVerifiedDownload() = runBlocking {
+        val source = original()
+        val cache = VerifiedMediaCache(temp.newFolder())
+        for ((message, mime) in listOf(11L to "image/jpeg", 12L to "video/mp4")) {
+            var shown: File? = null
+            cache.use(metadata(source, message).copy(mimeType = mime), 1024, { source }) { shown = it }
+            assertNotNull(shown)
+            assertTrue(VerifiedMediaCache.valid(requireNotNull(shown), metadata(source, message).copy(mimeType = mime)))
+        }
+    }
+    @Test fun cloudOnlyVideoCanRetryAfterFailureAndOnlyVerifiedBytesReachPlayback() = runBlocking {
+        val source = original()
+        val cloud = metadata(source, message = 21).copy(mimeType = "video/mp4")
+        val cache = VerifiedMediaCache(temp.newFolder())
+        try {
+            cache.use(cloud, 1024, { throw IOException("network unavailable") }) { fail("Failed download must not reach playback") }
+            fail("Expected first download to fail")
+        } catch (_: IOException) { }
+        assertEquals(0, cache.bytes())
+
+        var playable: File? = null
+        cache.use(cloud, 1024, { source }) { playable = it }
+        assertNotNull(playable)
+        assertTrue(VerifiedMediaCache.valid(requireNotNull(playable), cloud))
+    }
+
+    @Test fun missingOrInvalidVideoCacheIsNeverReused() = runBlocking {
+        val source = original()
+        val cloud = metadata(source, message = 22).copy(mimeType = "video/mp4")
+        val cache = VerifiedMediaCache(temp.newFolder())
+        var first: File? = null
+        cache.use(cloud, 1024, { source }) { first = it }
+        requireNotNull(first).writeText("invalid local video")
+
+        var downloadedAgain = false
+        cache.use(cloud, 1024, { downloadedAgain = true; source }) {
+            assertTrue(VerifiedMediaCache.valid(it, cloud))
+        }
+        assertTrue(downloadedAgain)
+    }
+    @Test fun verifiedViewingCopyCanBePromotedWithoutAnotherTelegramDownload() = runBlocking {
+        val source = original(); val cloud = metadata(source); val cache = VerifiedMediaCache(temp.newFolder())
+        cache.use(cloud, 1024, { source }) { }
+        var reused: File? = null
+        val result = cache.useIfPresent(cloud, 1024) { reused = it; "reused" }
+        assertEquals("reused", result)
+        assertNotNull(reused)
+        assertTrue(VerifiedMediaCache.valid(requireNotNull(reused), cloud))
+    }
+    @Test fun concurrentOpenRequestsForSameMediaShareOneVerifiedFetch() = runBlocking {
+        val source = original(); val cloud = metadata(source); val cache = VerifiedMediaCache(temp.newFolder())
+        var downloads = 0
+        coroutineScope {
+            List(2) {
+                async { cache.use(cloud, 1024, { downloads++; delay(10); source }) { assertTrue(VerifiedMediaCache.valid(it, cloud)) } }
+            }.awaitAll()
+        }
         assertEquals(1, downloads)
     }
     @Test fun corruptCacheIsNeverShownAndGetsReplaced() = runBlocking {

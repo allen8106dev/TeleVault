@@ -75,6 +75,8 @@ import com.allen.televault.data.repository.BackupCooldown
 import com.allen.televault.domain.model.*
 import com.allen.televault.feature.home.BackupControlAction
 import com.allen.televault.feature.home.BackupPresentation
+import com.allen.televault.feature.home.mediaViewProgressText
+import com.allen.televault.feature.home.supportsInAppMediaViewer
 import com.allen.televault.feature.home.VaultViewModel
 import java.io.File
 import java.text.SimpleDateFormat
@@ -105,7 +107,9 @@ fun TeleVaultApp(vm: VaultViewModel, prefs: Preferences) {
     val message by vm.message.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
     var detail by remember { mutableStateOf<CloudFileEntity?>(null) }
+    var driveViewerFile by remember { mutableStateOf<CloudFileEntity?>(null) }
     var saving by remember { mutableStateOf<CloudFileEntity?>(null) }
+    LaunchedEffect(auth.accountId, destination?.id) { driveViewerFile = null }
     val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
         val file = saving; saving = null
         if (uri != null && file != null) vm.export(file, uri)
@@ -139,7 +143,9 @@ fun TeleVaultApp(vm: VaultViewModel, prefs: Preferences) {
             if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
             NavHost(nav, startDestination = "photos", modifier = Modifier.weight(1f)) {
                 composable("photos") { PhotosScreen(vm, files, galleryTransfers, auth, onConnect = { settings() }, onCloudFile = { detail = it }) }
-                composable("files") { DriveScreen(files, managedFolders, destination, auth, vm, onConnect = { settings() }, onFile = { detail = it }) }
+                composable("files") { DriveScreen(files, managedFolders, destination, auth, vm, onConnect = { settings() }, onFile = { file ->
+                    onDriveFileSelected(file, showMedia = { detail = null; driveViewerFile = it }, showDetails = { detail = it })
+                }) }
                 composable("backup") { BackupScreen(transfers, vm, auth, destination, busy) }
                 composable("settings") { SettingsScreen(vm, prefs, auth, destination, busy) }
             }
@@ -163,6 +169,26 @@ fun TeleVaultApp(vm: VaultViewModel, prefs: Preferences) {
                 if (current.localPath != null) OutlinedButton(onClick = { saving = current; export.launch(current.name); detail = null }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Save a verified copyâ€¦") }
             } }, confirmButton = { TextButton(onClick = { detail = null }) { Text("Done") } })
     }
+    DriveMediaViewerLayer(driveViewerFile, files, vm,
+        onDismiss = { driveViewerFile = null },
+        onDownload = { selected -> driveViewerFile = null; detail = selected })
+}
+
+internal fun onDriveFileSelected(file: CloudFileEntity, showMedia: (CloudFileEntity) -> Unit, showDetails: (CloudFileEntity) -> Unit) {
+    if (file.supportsInAppMediaViewer()) showMedia(file) else showDetails(file)
+}
+
+@Composable
+internal fun DriveMediaViewerLayer(
+    file: CloudFileEntity?, files: List<CloudFileEntity>, vm: VaultViewModel,
+    onDismiss: () -> Unit, onDownload: (CloudFileEntity) -> Unit,
+) {
+    file ?: return
+    val current = files.firstOrNull { it.key == file.key } ?: file
+    val item = remember(current) {
+        GalleryItem(current.key, current.name, null, current.createdAt, current.mimeType.startsWith("video/"), "Stored in cloud", cloud = current)
+    }
+    PhotoViewer(listOf(item), 0, vm, onDismiss, onDownload, onBackup = {})
 }
 
 @Composable
@@ -205,7 +231,7 @@ private fun EmptyState(icon: ImageVector, title: String, description: String, mo
     }
 }
 
-private data class GalleryItem(val key: String, val name: String, val uri: Any?, val createdAt: Long, val isVideo: Boolean, val status: String, val cloud: CloudFileEntity? = null, val deviceUri: String? = null)
+internal data class GalleryItem(val key: String, val name: String, val uri: Any?, val createdAt: Long, val isVideo: Boolean, val status: String, val cloud: CloudFileEntity? = null, val deviceUri: String? = null)
 
 @Composable
 private fun PhotosScreen(vm: VaultViewModel, files: List<CloudFileEntity>, transfers: List<GalleryTransferRecord>, auth: AuthState, onConnect: () -> Unit, onCloudFile: (CloudFileEntity) -> Unit) {
@@ -369,7 +395,7 @@ private fun GalleryScrollbar(state: LazyGridState, modifier: Modifier = Modifier
 }
 
 @Composable
-private fun PhotoViewer(items: List<GalleryItem>, initial: Int, vm: VaultViewModel, onDismiss: () -> Unit, onDownload: (CloudFileEntity) -> Unit, onBackup: (String) -> Unit) {
+internal fun PhotoViewer(items: List<GalleryItem>, initial: Int, vm: VaultViewModel, onDismiss: () -> Unit, onDownload: (CloudFileEntity) -> Unit, onBackup: (String) -> Unit) {
     if (items.isEmpty()) return
     val pager = rememberPagerState(initialPage = initial) { items.size }
     val viewing by vm.viewing.collectAsStateWithLifecycle()
@@ -394,8 +420,10 @@ private fun PhotoViewer(items: List<GalleryItem>, initial: Int, vm: VaultViewMod
                     val source = if (item.deviceUri != null) item.deviceUri else viewing.takeIf { it.key == item.cloud?.key }?.path?.let(::File)
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         if (source != null && item.isVideo && index == pager.currentPage) VideoPlayer(source.toString(), item.key)
-                        else if (source != null && !item.isVideo) AsyncImage(source, item.name,
-                            Modifier.fillMaxSize().pointerInput(index, pager.currentPage) {
+                        else if (source != null && !item.isVideo) {
+                            val painter = rememberAsyncImagePainter(source)
+                            val painterState = painter.state.collectAsState().value
+                            val imageModifier = Modifier.fillMaxSize().pointerInput(index, pager.currentPage) {
                                 awaitEachGesture {
                                     awaitFirstDown(requireUnconsumed = false)
                                     do {
@@ -411,7 +439,14 @@ private fun PhotoViewer(items: List<GalleryItem>, initial: Int, vm: VaultViewMod
                                         }
                                     } while (event.changes.any { it.pressed })
                                 }
-                            }.graphicsLayer { scaleX = zoom; scaleY = zoom; translationX = offsetX; translationY = offsetY }, contentScale = ContentScale.Fit)
+                            }.graphicsLayer { scaleX = zoom; scaleY = zoom; translationX = offsetX; translationY = offsetY }
+                            if (painterState is AsyncImagePainter.State.Error) {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    Text("This image preview could not be displayed.")
+                                    Button(onClick = { item.cloud?.let(vm::openMedia) ?: vm.loadDevicePhotos() }) { Text("Retry") }
+                                }
+                            } else Image(painter, item.name, imageModifier, contentScale = ContentScale.Fit)
+                        }
                         else Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(16.dp)) {
                             Icon(if (item.isVideo) Icons.Default.Videocam else Icons.Default.CloudDownload, null, Modifier.size(60.dp))
                             val error = viewing.takeIf { it.key == item.cloud?.key }?.error
@@ -420,7 +455,7 @@ private fun PhotoViewer(items: List<GalleryItem>, initial: Int, vm: VaultViewMod
                                 item.cloud?.let { file -> Button(onClick = { vm.openMedia(file) }) { Text("Retry") } }
                             } else {
                                 CircularProgressIndicator()
-                                Text(if (viewing.bytes >= viewing.total && viewing.total > 0) "Verifying originalâ€¦" else "Loading original Â· ${humanSize(viewing.bytes)} / ${humanSize(item.cloud?.size ?: 0)}")
+                                Text(mediaViewProgressText(item.isVideo, viewing.copy(total = item.cloud?.size ?: viewing.total)))
                                 TextButton(onClick = vm::cancelMedia) { Text("Cancel download") }
                             }
                         }
@@ -444,10 +479,11 @@ private fun VideoPlayer(source: String, key: String) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var position by rememberSaveable(key) { mutableIntStateOf(0) }
     var error by remember(source) { mutableStateOf<String?>(null) }
+    var prepared by remember(source) { mutableStateOf(false) }
     val player = remember(source) { VideoView(context).apply {
         setMediaController(MediaController(context).also { it.setAnchorView(this) })
         setVideoURI(if (source.startsWith("content:")) source.toUri() else Uri.fromFile(File(source)))
-        setOnPreparedListener { seekTo(position); start() }
+        setOnPreparedListener { prepared = true; seekTo(position); start() }
         setOnErrorListener { _, _, _ -> error = "This video could not be played on this device. Save a copy to open it with another player."; true }
     } }
     DisposableEffect(player, lifecycle) {
@@ -455,12 +491,29 @@ private fun VideoPlayer(source: String, key: String) {
         lifecycle.addObserver(observer)
         onDispose { position = player.currentPosition; player.stopPlayback(); lifecycle.removeObserver(observer) }
     }
-    if (error != null) Text(requireNotNull(error), Modifier.padding(24.dp))
-    else AndroidView(factory = { player }, modifier = Modifier.fillMaxSize())
+    VideoPlayerSurface(player, prepared, error)
 }
 
 @Composable
-private fun DriveScreen(files: List<CloudFileEntity>, folders: List<ManagedFolderEntity>, destination: Destination?, auth: AuthState, vm: VaultViewModel, onConnect: () -> Unit, onFile: (CloudFileEntity) -> Unit) {
+internal fun VideoPlayerSurface(player: VideoView, prepared: Boolean, error: String?) {
+    Box(Modifier.fillMaxSize()) {
+        // Keep VideoView attached while preparing: its SurfaceView must exist before
+        // MediaPlayer can report OnPrepared. Gating AndroidView on `prepared` deadlocks.
+        AndroidView(factory = { player }, modifier = Modifier.fillMaxSize().testTag("shared-video-player"))
+        if (error != null || !prepared) {
+            Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface), contentAlignment = Alignment.Center) {
+                if (error != null) Text(error, Modifier.padding(24.dp))
+                else Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    CircularProgressIndicator()
+                    Text("Preparing local video playback...")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun DriveScreen(files: List<CloudFileEntity>, folders: List<ManagedFolderEntity>, destination: Destination?, auth: AuthState, vm: VaultViewModel, onConnect: () -> Unit, onFile: (CloudFileEntity) -> Unit) {
     var query by rememberSaveable { mutableStateOf("") }
     var grid by rememberSaveable { mutableStateOf(false) }
     var sort by rememberSaveable { mutableStateOf("Newest") }
@@ -808,6 +861,7 @@ internal fun BackupPauseResumeControl(
 @Composable
 private fun BackupStatus(vm: VaultViewModel, transfers: List<TransferEntity>, busy: Boolean) {
     val counts by vm.backupCounts.collectAsStateWithLifecycle()
+    val ambiguousTransfers by vm.ambiguousBackupTransfers.collectAsStateWithLifecycle()
     val speed by vm.backupThroughput.collectAsStateWithLifecycle()
     val activity by vm.backupActivity.collectAsStateWithLifecycle()
     val backup by vm.backupPrefs.collectAsStateWithLifecycle()
@@ -819,6 +873,7 @@ private fun BackupStatus(vm: VaultViewModel, transfers: List<TransferEntity>, bu
     val cooldown by vm.backupCooldown.collectAsStateWithLifecycle()
     val cooldownRaw = cooldown.raw.takeIf { cooldown.accountId == auth.accountId && auth.accountId != 0L }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
+    var confirmAbsentTransfer by remember { mutableStateOf<TransferEntity?>(null) }
     var remainingMillis by remember(cooldown.accountId, cooldownRaw) { mutableStateOf(vm.cooldownRemainingMillis(cooldownRaw)) }
     val enabled = backup.enabled && backup.account == auth.accountId && backup.chat == destination?.id
     val discovered = counts.eligible
@@ -912,9 +967,30 @@ private fun BackupStatus(vm: VaultViewModel, transfers: List<TransferEntity>, bu
         if (index == null) Text("Choose storage and finish recovery before enabling backup.", style = MaterialTheme.typography.bodySmall)
         Text(counts.lastSuccess?.let { "Last backed up ${date(it)}" } ?: "No successful backup yet", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         if (rateLimitedTransfer != null && !cooldownVisible) Text("${rateLimitedTransfer.error} Review the affected transfer before retrying.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        if (counts.failed > 0 && enabled && !backup.paused) TextButton(onClick = vm::retryBackups) { Text("Review and retry failed items") }
+        if (counts.failed > 0 && enabled && !backup.paused) TextButton(onClick = vm::retryBackups) { Text("Reconcile failed items") }
+        if (enabled && !backup.paused) ambiguousTransfers.forEach { transfer ->
+            Text("Unconfirmed upload: ${transfer.name}. Telegram may already have accepted it.",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+            TextButton(onClick = { confirmAbsentTransfer = transfer }, enabled = !busy) {
+                Text("Retry after checking Telegram")
+            }
+        }
         HorizontalDivider()
         BackupControls(vm, auth, destination, busy, backup, enabled, counts.pending, counts.uploading)
+    }
+    confirmAbsentTransfer?.let { transfer ->
+        AlertDialog(
+            onDismissRequest = { confirmAbsentTransfer = null },
+            title = { Text("Confirm the upload is absent") },
+            text = { Text("Check the approved Telegram storage channel for ${transfer.name}. The earlier upload may have succeeded. Continue only if you confirmed that this file is not in the channel; retrying while it exists can create a duplicate.") },
+            confirmButton = {
+                TextButton(enabled = !busy, onClick = {
+                    confirmAbsentTransfer = null
+                    transfer.pendingMessageId?.let { vm.retryAmbiguousBackupAfterConfirmedAbsence(transfer.id, it) }
+                }) { Text("I checked; retry upload") }
+            },
+            dismissButton = { TextButton(onClick = { confirmAbsentTransfer = null }) { Text("Cancel") } },
+        )
     }
 }
 @Composable

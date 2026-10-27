@@ -88,6 +88,8 @@ interface VaultDao {
     }
     @Query("SELECT t.* FROM transfers t INNER JOIN backup_candidates b ON b.id = t.id WHERE b.accountId = :account AND b.chatId = :chat AND t.state != 'COMPLETED' AND t.state != 'CANCELLED' ORDER BY CASE WHEN t.state = 'FAILED' THEN 1 ELSE 0 END, t.createdAt LIMIT 100")
     suspend fun backupPending(account: Long, chat: Long): List<TransferEntity>
+    @Query("SELECT t.* FROM transfers t INNER JOIN backup_candidates b ON b.id = t.id WHERE b.accountId = :account AND b.chatId = :chat AND t.state = 'FAILED' AND t.pendingMessageId IS NOT NULL ORDER BY t.createdAt DESC LIMIT 50")
+    fun observeAmbiguousBackupTransfers(account: Long, chat: Long): Flow<List<TransferEntity>>
     @Query("SELECT t.* FROM transfers t LEFT JOIN backup_candidates b ON b.id = t.id WHERE t.accountId = :account AND b.id IS NULL AND t.state = 'QUEUED'")
     suspend fun orphanCandidates(account: Long): List<TransferEntity>
     @Query("SELECT * FROM backup_candidates WHERE accountId = :account AND chatId = :chat")
@@ -151,6 +153,8 @@ interface VaultDao {
     suspend fun staged(id: String, size: Long, path: String, hash: String): Int
     @Query("UPDATE transfers SET pendingMessageId = :messageId WHERE id = :id AND state = 'UPLOADING'")
     suspend fun pending(id: String, messageId: Long): Int
+    @Query("UPDATE transfers SET state = 'QUEUED', error = NULL, pendingMessageId = NULL, transferredBytes = 0 WHERE id = :id AND accountId = :account AND chatId = :chat AND direction = 'UPLOAD' AND state = 'FAILED' AND pendingMessageId = :expectedMessageId AND EXISTS (SELECT 1 FROM backup_candidates b WHERE b.id = transfers.id AND b.accountId = :account AND b.chatId = :chat)")
+    suspend fun requeueAmbiguousBackupAfterConfirmedAbsence(id: String, account: Long, chat: Long, expectedMessageId: Long): Int
     @Query("UPDATE transfers SET state = 'COMPLETED', cloudKey = :cloudKey, transferredBytes = totalBytes, error = NULL WHERE id = :id")
     suspend fun completeUpload(id: String, cloudKey: String)
     @Query("UPDATE transfers SET transferredBytes = :bytes, totalBytes = :total WHERE id = :id")
