@@ -14,6 +14,20 @@ object GalleryReconciliation {
     fun matchedCloudKeys(associations: List<GalleryAssociation>): Set<String> =
         associations.mapNotNull { it.cloud?.key }.toSet()
 
+    fun indexUploads(account: Long, chat: Long, uploads: List<GalleryTransferRecord>): Map<String, List<GalleryTransferRecord>> =
+        uploads.asSequence().filter { row -> row.transfer.accountId == account && row.transfer.chatId == chat && row.transfer.direction == "UPLOAD" }
+            .groupBy { it.transfer.sourceUri }
+
+    /** A cryptographic content match is independent of MediaStore IDs and historical transfer rows. */
+    fun cloudForVerifiedContent(photo: DevicePhoto, localSha256: String?, account: Long, chat: Long,
+        candidates: Iterable<CloudFileEntity>): CloudFileEntity? {
+        if (!hasSha256(localSha256)) return null
+        return candidates.firstOrNull { file ->
+            file.accountId == account && file.chatId == chat && file.size == photo.size && file.mimeType == photo.mimeType &&
+                hasSha256(file.sha256) && file.sha256.equals(localSha256, ignoreCase = true)
+        }
+    }
+
     fun associate(
         account: Long,
         chat: Long,
@@ -21,12 +35,35 @@ object GalleryReconciliation {
         uploads: List<GalleryTransferRecord>,
         cloudByKey: Map<String, CloudFileEntity>,
         cloudByIdentity: Map<Pair<String, Long>, CloudFileEntity>,
+        verifiedContentMatch: CloudFileEntity? = null,
+    ): GalleryAssociation {
+        val related = uploads.asSequence().filter {
+            it.transfer.accountId == account && it.transfer.chatId == chat && it.transfer.direction == "UPLOAD" && it.transfer.sourceUri == photo.uri
+        }.toList()
+        return associateRelated(account, chat, photo, related, cloudByKey, cloudByIdentity, verifiedContentMatch)
+    }
+
+    fun associateIndexed(
+        account: Long,
+        chat: Long,
+        photo: DevicePhoto,
+        uploadsBySourceUri: Map<String, List<GalleryTransferRecord>>,
+        cloudByKey: Map<String, CloudFileEntity>,
+        cloudByIdentity: Map<Pair<String, Long>, CloudFileEntity>,
+        verifiedContentMatch: CloudFileEntity? = null,
+    ): GalleryAssociation = associateRelated(account, chat, photo, uploadsBySourceUri[photo.uri].orEmpty(),
+        cloudByKey, cloudByIdentity, verifiedContentMatch)
+
+    private fun associateRelated(
+        account: Long,
+        chat: Long,
+        photo: DevicePhoto,
+        related: List<GalleryTransferRecord>,
+        cloudByKey: Map<String, CloudFileEntity>,
+        cloudByIdentity: Map<Pair<String, Long>, CloudFileEntity>,
+        verifiedContentMatch: CloudFileEntity?,
     ): GalleryAssociation {
         val identity = BackupPolicy.identity(account, chat, photo)
-        val related = uploads.asSequence().filter {
-            val transfer = it.transfer
-            transfer.accountId == account && transfer.chatId == chat && transfer.direction == "UPLOAD" && transfer.sourceUri == photo.uri
-        }.toList()
         val current = related.firstOrNull { it.transfer.id == identity }
         val compatible = related.filter { sameLocalVersion(photo, it, identity) }
         val confirmed = compatible.asSequence()
@@ -34,8 +71,10 @@ object GalleryReconciliation {
             .sortedByDescending { it.transfer.createdAt }
             .mapNotNull { row -> cloudByKey[row.transfer.cloudKey]?.takeIf { cloudConfirms(it, row.transfer, account, chat, photo.size) } }
             .firstOrNull()
+            ?: verifiedContentMatch?.takeIf { it.accountId == account && it.chatId == chat && it.size == photo.size &&
+                it.mimeType == photo.mimeType && hasSha256(it.sha256) }
             ?: cloudByIdentity[identity to photo.size]?.takeIf {
-                it.accountId == account && it.chatId == chat && it.size == photo.size && !it.sha256.isNullOrBlank()
+                it.accountId == account && it.chatId == chat && it.size == photo.size && hasSha256(it.sha256)
             }
 
         // Prefer the exact current generation so an older failed/successful attempt cannot
@@ -66,5 +105,7 @@ object GalleryReconciliation {
 
     private fun cloudConfirms(file: CloudFileEntity, transfer: TransferEntity, account: Long, chat: Long, size: Long): Boolean =
         file.accountId == account && file.chatId == chat && file.key == transfer.cloudKey && file.size == size &&
-            (transfer.sha256 == null || transfer.sha256 == file.sha256) && !file.sha256.isNullOrBlank()
+            (transfer.sha256 == null || transfer.sha256 == file.sha256) && hasSha256(file.sha256)
+
+    private fun hasSha256(value: String?): Boolean = value?.matches(Regex("(?i)[0-9a-f]{64}")) == true
 }

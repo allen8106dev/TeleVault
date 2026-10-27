@@ -1,0 +1,44 @@
+package com.allen.televault
+
+import com.allen.televault.data.local.GallerySelectionModel
+import com.allen.televault.domain.model.DevicePhoto
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class GallerySelectionModelTest {
+    private fun photo(index: Int) = DevicePhoto("media:$index", "photo-$index.jpg", "image/jpeg", index.toLong(), 1024)
+
+    @Test fun globalAndMonthSelectionCoverTenThousandItemsIncludingUnloadedOnes() = runBlocking {
+        val model = GallerySelectionModel()
+        val items = (0 until 10_000).map(::photo)
+        model.updateDataset(items) { if (it.createdAt < 5_000) "May" else "June" }
+        model.toggleGroup("May")
+        assertEquals(5_000, model.summary.value.selectedCount)
+        assertEquals(5_000L * 1024L, model.summary.value.selectedBytes)
+        assertEquals(5_000, model.groupState("May").value.selectedCount)
+        model.selectAll()
+        assertTrue(model.summary.value.allSelected)
+        assertTrue(model.itemState("media:9999").value)
+        assertEquals(10_000L * 1024L, model.summary.value.selectedBytes)
+
+        model.deselectAll()
+        assertEquals(0, model.summary.value.selectedCount)
+        assertFalse(model.itemState("media:9999").value)
+    }
+
+    @Test fun individualToggleUpdatesAggregatesAndRemovedItemsArePruned() = runBlocking {
+        val model = GallerySelectionModel()
+        model.updateDataset(listOf(photo(1), photo(2))) { if (it.uri.endsWith("1")) "May" else "June" }
+        model.toggle("media:1")
+        assertEquals(1, model.summary.value.selectedCount)
+        assertEquals(1024L, model.summary.value.selectedBytes)
+        assertEquals(1, model.groupState("May").value.selectedCount)
+
+        model.updateDataset(listOf(photo(2))) { "June" }
+        assertEquals(0, model.summary.value.selectedCount)
+        assertEquals(1, model.summary.value.totalCount)
+    }
+}

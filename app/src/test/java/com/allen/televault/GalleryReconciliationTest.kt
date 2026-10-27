@@ -39,6 +39,19 @@ class GalleryReconciliationTest {
         assertEquals(setOf(cloud.key), GalleryReconciliation.matchedCloudKeys(listOf(result)))
     }
 
+    @Test fun indexedUploadHistoryPreservesScopedAssociationWithoutRepeatedFullListFiltering() {
+        val matching = GalleryTransferRecord(transfer("matching", cloud.key).copy(sha256 = cloud.sha256), photo.size, photo.modifiedAt, photo.generationModified)
+        val otherUri = GalleryTransferRecord(transfer("other-uri", cloud.key).copy(sourceUri = "content://media/other"), photo.size, photo.modifiedAt, photo.generationModified)
+        val otherAccount = GalleryTransferRecord(transfer("other-account", cloud.key).copy(accountId = account + 1), photo.size, photo.modifiedAt, photo.generationModified)
+        val index = GalleryReconciliation.indexUploads(account, chat, listOf(matching, otherUri, otherAccount))
+
+        assertEquals(listOf(matching), index[photo.uri])
+        assertEquals(listOf(otherUri), index["content://media/other"])
+        assertFalse(index.values.flatten().contains(otherAccount))
+        assertEquals(GalleryReconciliation.associate(account, chat, photo, listOf(matching), mapOf(cloud.key to cloud), emptyMap()),
+            GalleryReconciliation.associateIndexed(account, chat, photo, index, mapOf(cloud.key to cloud), emptyMap()))
+    }
+
     @Test fun sameNameAndSizeAtDifferentUriIsNotMerged() {
         val unrelated = photo.copy(uri = "content://media/external/images/media/902")
         val history = GalleryTransferRecord(transfer("old", cloud.key), photo.size, photo.modifiedAt, photo.generationModified)
@@ -48,6 +61,57 @@ class GalleryReconciliationTest {
         assertNull(result.cloud)
         assertNull(result.transfer)
         assertTrue(GalleryReconciliation.matchedCloudKeys(listOf(result)).isEmpty())
+    }
+
+    @Test fun olderUploadWithoutTransferAssociationMatchesByVerifiedBytesAfterMediaStoreIdChanges() {
+        val changedId = photo.copy(uri = "content://media/external/images/media/99001", generationModified = 44)
+        val contentMatch = GalleryReconciliation.cloudForVerifiedContent(changedId, cloud.sha256, account, chat, listOf(cloud))
+
+        val result = GalleryReconciliation.associate(account, chat, changedId, emptyList(), mapOf(cloud.key to cloud), emptyMap(), contentMatch)
+
+        assertEquals(cloud, result.cloud)
+        assertEquals(setOf(cloud.key), GalleryReconciliation.matchedCloudKeys(listOf(result)))
+    }
+
+    @Test fun differentBytesWithSameNameAndSizeNeverBecomeAContentMatch() {
+        val differentFile = photo.copy(uri = "content://media/external/images/media/902")
+        val match = GalleryReconciliation.cloudForVerifiedContent(differentFile, "cd".repeat(32), account, chat, listOf(cloud))
+
+        assertNull(match)
+        val result = GalleryReconciliation.associate(account, chat, differentFile, emptyList(), mapOf(cloud.key to cloud), emptyMap(), match)
+        assertNull(result.cloud)
+    }
+
+    @Test fun contentMatchesRemainScopedToAccountAndDestination() {
+        val wrongAccount = cloud.copy(accountId = account + 1)
+        val wrongDestination = cloud.copy(chatId = chat - 1)
+
+        assertNull(GalleryReconciliation.cloudForVerifiedContent(photo, cloud.sha256, account, chat, listOf(wrongAccount)))
+        assertNull(GalleryReconciliation.cloudForVerifiedContent(photo, cloud.sha256, account, chat, listOf(wrongDestination)))
+    }
+
+    @Test fun changedMediaStoreGenerationCanMatchOnlyWhenCurrentBytesStillMatch() {
+        val changedGeneration = photo.copy(generationModified = photo.generationModified + 1)
+        assertEquals(cloud, GalleryReconciliation.cloudForVerifiedContent(changedGeneration, cloud.sha256, account, chat, listOf(cloud)))
+        assertNull(GalleryReconciliation.cloudForVerifiedContent(changedGeneration, "ef".repeat(32), account, chat, listOf(cloud)))
+    }
+
+    @Test fun reconciliationHasNoGalleryPositionCutoff() {
+        val photos = (0..700).map { index -> photo.copy(uri = "content://media/external/images/media/$index") }
+        val latePhoto = photos[650]
+        val matched = GalleryReconciliation.cloudForVerifiedContent(latePhoto, cloud.sha256, account, chat, listOf(cloud))
+        val result = GalleryReconciliation.associate(account, chat, latePhoto, emptyList(), mapOf(cloud.key to cloud), emptyMap(), matched)
+
+        assertEquals(cloud, result.cloud)
+        assertEquals(setOf(cloud.key), GalleryReconciliation.matchedCloudKeys(listOf(result)))
+    }
+
+    @Test fun unmatchedMediaRetainsSafePhoneOnlyAndCloudOnlyStates() {
+        val phoneOnly = GalleryReconciliation.associate(account, chat, photo, emptyList(), emptyMap(), emptyMap())
+        val cloudOnly = listOf(cloud).filter { it.key !in GalleryReconciliation.matchedCloudKeys(listOf(phoneOnly)) }
+
+        assertNull(phoneOnly.cloud)
+        assertEquals(listOf(cloud), cloudOnly)
     }
 
     @Test fun editedGenerationDoesNotInheritPreviousCloudBadge() {

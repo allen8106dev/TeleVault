@@ -2,6 +2,7 @@ package com.allen.televault.feature.home
 
 import android.net.Uri
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
 import com.allen.televault.data.local.*
 import com.allen.televault.data.preferences.*
@@ -12,13 +13,16 @@ import com.allen.televault.domain.model.*
 import com.allen.televault.domain.usecase.GalleryTransferSnapshot
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.flow.*
+import android.os.Build
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @HiltViewModel
 class VaultViewModel @Inject constructor(val repository: VaultRepository, private val preferences: VaultPreferences, private val media: DeviceMediaRepository,
-    private val backup: BackupRepository) : ViewModel() {
+    private val backup: BackupRepository, private val savedStateHandle: SavedStateHandle) : ViewModel() {
     data class AccountCooldownSnapshot(val accountId: Long, val raw: String?)
     val auth = repository.provider.auth
     val prefs = preferences.values.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
@@ -32,6 +36,21 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
     val transfers = auth.map { it.accountId }.distinctUntilChanged().flatMapLatest { repository.transfers(it) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
     val devicePhotos = MutableStateFlow<List<DevicePhoto>>(emptyList())
+    data class FreeSpaceItem(val photo: DevicePhoto, val cloud: CloudFileEntity, val sha256: String)
+    data class FreeSpaceState(
+        val scanning: Boolean = false, val scanned: Int = 0, val total: Int = 0,
+        val eligible: List<FreeSpaceItem> = emptyList(), val skipped: Int = 0,
+        val skipReasons: Map<FreeUpSpacePolicy.SkipReason, Int> = emptyMap(),
+        val selectedUris: Set<String> = emptySet(), val result: String? = null,
+    )
+    val freeSpace = MutableStateFlow(FreeSpaceState())
+    private var freeSpaceJob: Job? = null
+    /** Session-only, cryptographically verified local/cloud matches; no Room or file state is changed. */
+    val galleryContentMatches = MutableStateFlow<Map<String, DevicePhoto>>(emptyMap())
+    private val galleryReconciliationJobs = mutableMapOf<String, Job>()
+    private val attemptedGalleryReconciliation = linkedSetOf<String>()
+    private val galleryReconciliationSemaphore = kotlinx.coroutines.sync.Semaphore(1)
+    private var galleryReconciliationScope: Pair<Long, Long>? = null
     // Gallery badges depend on transfer state, not byte-by-byte progress. Suppress progress-only
     // Room emissions here. Query only history for the current 500-item MediaStore window instead
     // of deriving associations from the Backup screen's intentionally capped 300-row transfer feed.
@@ -61,14 +80,24 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
     val backupPreview = MutableStateFlow<BackupPreview?>(null)
     val mediaAccess = MutableStateFlow(media.access())
     val viewing = MutableStateFlow(MediaViewState())
-    val thumbnailPaths = MutableStateFlow<Map<String, String>>(emptyMap())
-    val thumbnailErrors = MutableStateFlow<Map<String, String>>(emptyMap())
+    data class ThumbnailUiState(val path: String? = null, val error: String? = null)
+    private val thumbnailStates = mutableMapOf<String, MutableStateFlow<ThumbnailUiState>>()
+    fun thumbnailState(key: String): MutableStateFlow<ThumbnailUiState> = synchronized(thumbnailStates) {
+        thumbnailStates.getOrPut(key) { MutableStateFlow(ThumbnailUiState()) }
+    }
     private var viewerJob: Job? = null
     private var devicePhotosJob: Job? = null
+    private var galleryIndexCheckpoint: MediaGenerationCheckpoint? = null
+    private var galleryIndexAccess: MediaAccess? = null
+    private var galleryIndexLoaded = false
+    private val mediaChangeVersion = AtomicLong(0)
+    private var indexedMediaChangeVersion: Long? = null
+    private var mediaChangeRegistration: AutoCloseable? = null
     private val thumbnailJobs = mutableMapOf<String, Job>()
     private val thumbnailFallbackJobs = mutableSetOf<String>()
 
     init {
+        mediaChangeRegistration = runCatching { media.observeChanges { mediaChangeVersion.incrementAndGet() } }.getOrNull()
         viewModelScope.launch {
             auth.map { it.accountId }.distinctUntilChanged().collectLatest { account ->
                 closeMedia()
@@ -149,15 +178,15 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
     fun thumbnailWindow(files: List<CloudFileEntity>, visibleKeys: Set<String> = emptySet()) {
         val wanted = files.associateBy { it.key }
         thumbnailJobs.keys.filter { it !in wanted }.forEach { key -> thumbnailJobs.remove(key)?.cancel(); thumbnailFallbackJobs.remove(key) }
-        thumbnailPaths.value = thumbnailPaths.value.filterKeys { it in wanted }
-        thumbnailErrors.value = thumbnailErrors.value.filterKeys { it in wanted }
+        synchronized(thumbnailStates) { thumbnailStates.keys.retainAll(wanted.keys) }
         wanted.forEach { (key, file) ->
             val wantsFallback = key in visibleKeys
             if (key in thumbnailJobs && wantsFallback != (key in thumbnailFallbackJobs)) {
                 thumbnailJobs.remove(key)?.cancel()
                 thumbnailFallbackJobs.remove(key)
             }
-            if (key in thumbnailPaths.value || key in thumbnailJobs || key in thumbnailErrors.value) return@forEach
+            val current = thumbnailState(key).value
+            if (current.path != null || key in thumbnailJobs || current.error != null) return@forEach
             queueThumbnail(file, wantsFallback)
         }
     }
@@ -168,33 +197,253 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
             try {
                 val path = repository.thumbnail(file, allowFullFallback = allowFallback)
                 if (path != null) {
-                    thumbnailPaths.value = thumbnailPaths.value + (key to path.path)
-                    thumbnailErrors.value = thumbnailErrors.value - key
+                    thumbnailState(key).value = ThumbnailUiState(path = path.path)
                 }
             } catch (cancelled: CancellationException) { throw cancelled }
-            catch (error: Exception) { thumbnailErrors.value = thumbnailErrors.value + (key to VaultRepository.friendlyError(error)) }
+            catch (error: Exception) { thumbnailState(key).value = ThumbnailUiState(error = VaultRepository.friendlyError(error)) }
             finally { if (thumbnailJobs[key] == coroutineContext[Job]) { thumbnailJobs.remove(key); thumbnailFallbackJobs.remove(key) } }
         }
         thumbnailJobs[key] = job
     }
     fun retryThumbnail(file: CloudFileEntity) {
-        thumbnailErrors.value = thumbnailErrors.value - file.key
-        thumbnailPaths.value = thumbnailPaths.value - file.key
+        thumbnailState(file.key).value = ThumbnailUiState()
         thumbnailJobs.remove(file.key)?.cancel()
         thumbnailFallbackJobs.remove(file.key)
         queueThumbnail(file, allowFallback = true)
     }
-    fun clearCache() = action("Preview cache cleared.") { thumbnailJobs.values.forEach(Job::cancel); thumbnailJobs.clear(); thumbnailFallbackJobs.clear(); thumbnailPaths.value = emptyMap(); thumbnailErrors.value = emptyMap(); repository.clearCache(); cacheBytes.value = repository.cacheBytes() }
+    fun clearCache() = action("Preview cache cleared.") { thumbnailJobs.values.forEach(Job::cancel); thumbnailJobs.clear(); thumbnailFallbackJobs.clear(); synchronized(thumbnailStates) { thumbnailStates.values.forEach { it.value = ThumbnailUiState() }; thumbnailStates.clear() }; repository.clearCache(); cacheBytes.value = repository.cacheBytes() }
     fun loadDevicePhotos() {
         // Activity resume and the permission callback can arrive together. Keep one MediaStore
         // cursor traversal alive instead of launching duplicate scans of the same library.
         if (devicePhotosJob?.isActive == true) return
         devicePhotosJob = viewModelScope.launch {
-            mediaAccess.value = media.access()
-            try { devicePhotos.value = media.photos() }
+            val access = media.access()
+            val checkpoint = withContext(Dispatchers.IO) { media.generationCheckpoint() }
+            val eventVersion = mediaChangeVersion.get()
+            mediaAccess.value = access
+            if (!GalleryIndexRefreshPolicy.shouldRefresh(galleryIndexLoaded, indexedMediaChangeVersion != eventVersion, galleryIndexAccess, access,
+                    galleryIndexCheckpoint, checkpoint)) return@launch
+            galleryReconciliationJobs.values.forEach(Job::cancel)
+            galleryReconciliationJobs.clear()
+            attemptedGalleryReconciliation.clear()
+            galleryContentMatches.value = emptyMap()
+            media.invalidateReconciliationHashes()
+            val before = checkpoint
+            try {
+                android.os.Trace.beginSection("TeleVault.MediaStore.index")
+                val refreshed = media.photos()
+                val after = withContext(Dispatchers.IO) { media.generationCheckpoint() }
+                devicePhotos.value = refreshed
+                galleryIndexLoaded = true
+                galleryIndexAccess = access
+                // A concurrent MediaStore mutation invalidates this snapshot; the next resume
+                // will traverse again instead of treating an inconsistent cursor as current.
+                galleryIndexCheckpoint = after?.takeIf { it == before }
+                indexedMediaChangeVersion = eventVersion.takeIf { mediaChangeVersion.get() == eventVersion }
+            }
             catch (cancelled: CancellationException) { throw cancelled }
-            catch (_: Exception) { devicePhotos.value = emptyList(); message.value = "Device media could not be read. Check photo access in Android Settings." }
+            catch (_: Exception) { indexedMediaChangeVersion = null; message.value = "Device media could not be read. Check photo access in Android Settings. The previous gallery index was kept." }
+            finally { android.os.Trace.endSection() }
         }
+    }
+
+    fun scanFreeUpSpace(selectedItems: List<DevicePhoto>? = null) {
+        if (freeSpaceJob?.isActive == true) return
+        freeSpace.value = FreeSpaceState(scanning = true)
+        freeSpaceJob = viewModelScope.launch {
+            try {
+                val account = auth.value.accountId
+                val chat = destination.value?.id ?: 0L
+                check(account != 0L && chat != 0L && auth.value.step == AuthStep.READY) { "Connect Telegram and select your storage destination first." }
+                val photos = if (selectedItems != null) selectedItems.distinctBy { it.uri }
+                    else mutableListOf<DevicePhoto>().also { all -> media.scan(videos = true) { page -> all.addAll(page) } }
+                if (Build.VERSION.SDK_INT < 30) {
+                    freeSpace.value = FreeSpaceState(scanned = photos.size, total = photos.size, skipped = photos.size,
+                        result = "Analysis complete. Android 10 and earlier do not support this feature's scoped deletion flow; no items are eligible for removal.")
+                    return@launch
+                }
+                val cloudFiles = files.value.filter { it.accountId == account && it.chatId == chat &&
+                    (it.mimeType.startsWith("image/") || it.mimeType.startsWith("video/")) }
+                val cloudFilesByShape = cloudFiles.groupBy { it.size to it.mimeType }
+                val eligible = mutableListOf<FreeSpaceItem>()
+                val reasons = linkedMapOf<FreeUpSpacePolicy.SkipReason, Int>()
+                var processed = 0
+                var lastPublishedCount = 0
+                var lastPublishedAt = android.os.SystemClock.elapsedRealtime()
+                fun publishProgress(force: Boolean = false) {
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    if (!force && processed - lastPublishedCount < 24 && now - lastPublishedAt < 200) return
+                    freeSpace.value = freeSpace.value.copy(scanned = processed, total = photos.size,
+                        eligible = eligible.toList(), skipped = reasons.values.sum(), skipReasons = reasons.toMap())
+                    lastPublishedCount = processed
+                    lastPublishedAt = now
+                }
+                fun skip(reason: FreeUpSpacePolicy.SkipReason) {
+                    reasons[reason] = (reasons[reason] ?: 0) + 1
+                    processed++
+                    publishProgress()
+                }
+                fun readFailure(error: Exception) = if (error is SecurityException || error is java.io.IOException ||
+                    (error is CloudOperationException && error.transient))
+                    FreeUpSpacePolicy.SkipReason.PERMISSION_OR_NETWORK else FreeUpSpacePolicy.SkipReason.OTHER
+                for (original in photos) {
+                    currentCoroutineContext().ensureActive()
+                    val current = try { media.current(original.uri) }
+                        catch (cancelled: CancellationException) { throw cancelled }
+                        catch (error: Exception) { skip(readFailure(error)); continue }
+                    if (current == null) { skip(FreeUpSpacePolicy.SkipReason.LOCAL_IDENTITY_UNAVAILABLE); continue }
+                    if (current != original) { skip(FreeUpSpacePolicy.SkipReason.LOCAL_CHANGED); continue }
+                    val associated = cloudFilesByShape[current.size to current.mimeType].orEmpty()
+                    if (associated.isEmpty()) { skip(FreeUpSpacePolicy.SkipReason.CLOUD_RECORD_MISSING); continue }
+                    val digest = try { media.sha256Fresh(current) }
+                        catch (cancelled: CancellationException) { throw cancelled }
+                        catch (error: Exception) { skip(readFailure(error)); continue }
+                    if (digest == null) { skip(FreeUpSpacePolicy.SkipReason.LOCAL_UNREADABLE); continue }
+                    val match = FreeUpSpacePolicy.diagnoseCloudMatch(current, digest, account, chat, associated)
+                    val cloud = match.file
+                    if (cloud == null) { skip(requireNotNull(match.reason)); continue }
+                    val reason = try { repository.diagnoseFreeUpSpace(current, digest, cloud) }
+                        catch (cancelled: CancellationException) { throw cancelled }
+                        catch (error: Exception) { readFailure(error) }
+                    if (reason != null) skip(reason)
+                    else if (auth.value.accountId == account && destination.value?.id == chat) {
+                        eligible += FreeSpaceItem(current, cloud, digest)
+                        processed++
+                        publishProgress()
+                    }
+                    else skip(FreeUpSpacePolicy.SkipReason.ACCOUNT_DESTINATION_MISMATCH)
+                }
+                android.util.Log.i("FreeUpSpace", "scan_complete scanned=${photos.size} eligible=${eligible.size} skip_reasons=${reasons.entries.joinToString(",") { "${it.key.name}:${it.value}" }}")
+                freeSpace.value = freeSpace.value.copy(scanning = false, scanned = photos.size, total = photos.size,
+                    eligible = eligible.toList(), skipped = reasons.values.sum(), skipReasons = reasons.toMap(),
+                    selectedUris = eligible.mapTo(linkedSetOf()) { it.photo.uri }, result = "Analysis complete.")
+            } catch (cancelled: CancellationException) {
+                freeSpace.value = FreeSpaceState(result = "Scan cancelled. No files were changed.")
+                throw cancelled
+            } catch (error: Exception) {
+                freeSpace.value = FreeSpaceState(result = "Scan stopped safely: ${VaultRepository.friendlyError(error)}")
+            }
+        }
+    }
+
+    fun cancelFreeUpScan() { freeSpaceJob?.cancel(); freeSpaceJob = null }
+    fun toggleFreeUpSelection(uri: String) {
+        val current = freeSpace.value
+        if (current.eligible.none { it.photo.uri == uri }) return
+        val next = if (uri in current.selectedUris) current.selectedUris - uri else current.selectedUris + uri
+        freeSpace.value = current.copy(selectedUris = next)
+    }
+
+    /** Revalidates identity, bytes, account, destination, Telegram message, and upload state. */
+    suspend fun prepareFreeUpDeletion(): List<String> {
+        val state = freeSpace.value
+        val selected = state.eligible.filter { it.photo.uri in state.selectedUris }.take(100)
+        check(selected.isNotEmpty()) { "Select verified items to review." }
+        val safe = mutableListOf<FreeSpaceItem>()
+        var skipped = 0
+        for (item in selected) {
+            val current = media.current(item.photo.uri)
+            if (current != item.photo || media.sha256Fresh(current ?: item.photo) != item.sha256 ||
+                !repository.verifyFreeUpSpace(item.photo, item.sha256, item.cloud)) skipped++ else safe += item
+        }
+        val unsafeUris = selected.map { it.photo.uri }.toSet() - safe.map { it.photo.uri }.toSet()
+        freeSpace.value = state.copy(eligible = state.eligible.filterNot { it.photo.uri in unsafeUris },
+            selectedUris = state.selectedUris - selected.map { it.photo.uri }.toSet(), skipped = state.skipped + skipped)
+        check(safe.isNotEmpty()) { "Selected items changed or could not be reverified. They were left untouched; scan again." }
+        savedStateHandle[FREE_SPACE_PENDING_URIS] = safe.map { it.photo.uri }
+        savedStateHandle[FREE_SPACE_PENDING_SIZES] = safe.map { it.photo.size }
+        return safe.map { it.photo.uri }
+    }
+
+    suspend fun finishFreeUpDeletion(systemApproved: Boolean) {
+        val pendingUris: List<String> = savedStateHandle[FREE_SPACE_PENDING_URIS] ?: emptyList()
+        val pendingSizes: List<Long> = savedStateHandle[FREE_SPACE_PENDING_SIZES] ?: emptyList()
+        savedStateHandle.remove<List<String>>(FREE_SPACE_PENDING_URIS)
+        savedStateHandle.remove<List<Long>>(FREE_SPACE_PENDING_SIZES)
+        if (!systemApproved) {
+            FreeUpSpacePolicy.deletionSummary(false, pendingUris, pendingSizes, emptyMap())
+            freeSpace.value = freeSpace.value.copy(result = "Android deletion was cancelled. No removal was counted as successful.")
+            return
+        }
+        val existence = mutableMapOf<String, Boolean?>()
+        for ((index, uri) in pendingUris.withIndex()) {
+            try {
+                val remaining = media.current(uri)
+                existence[uri] = remaining != null
+            } catch (_: SecurityException) { existence[uri] = null }
+            catch (_: Exception) { existence[uri] = null }
+        }
+        val summary = FreeUpSpacePolicy.deletionSummary(true, pendingUris, pendingSizes, existence)
+        loadDevicePhotos()
+        freeSpace.value = freeSpace.value.copy(result = "${summary.removed} removed (estimated ${humanSize(summary.estimatedBytes)}); ${summary.failed} failed; ${summary.uncertain} uncertain. Re-scan to refresh eligibility.",
+            eligible = freeSpace.value.eligible.filterNot { item -> existence[item.photo.uri] == false })
+    }
+
+    /** Hash only visible gallery candidates on IO and only within the active account/destination. */
+    fun reconcileGalleryWindow(local: List<DevicePhoto>, cloudOnly: List<CloudFileEntity>, cloudFiles: List<CloudFileEntity>,
+        account: Long, chat: Long) {
+        if (account == 0L || account != auth.value.accountId || chat != (destination.value?.id ?: 0L)) return
+        val scope = account to chat
+        if (galleryReconciliationScope != scope) {
+            galleryReconciliationJobs.values.forEach(Job::cancel)
+            galleryReconciliationJobs.clear()
+            attemptedGalleryReconciliation.clear()
+            galleryContentMatches.value = emptyMap()
+            galleryReconciliationScope = scope
+        }
+        val localRequests = local.distinctBy { it.uri }.take(20)
+        val cloudRequests = cloudOnly.distinctBy { it.key }.take(20)
+        val workBudget = GalleryReconciliationBudget()
+        val desired = (localRequests.map { "local:${it.uri}" } + cloudRequests.map { "cloud:${it.key}" }).toSet()
+        (galleryReconciliationJobs.keys - desired).toList().forEach { key ->
+            galleryReconciliationJobs.remove(key)?.cancel()
+            attemptedGalleryReconciliation.remove(key)
+        }
+        localRequests.forEach { photo ->
+            val requestKey = "local:${photo.uri}"
+            if (requestKey in attemptedGalleryReconciliation || requestKey in galleryReconciliationJobs) return@forEach
+            attemptedGalleryReconciliation += requestKey
+            galleryReconciliationJobs[requestKey] = viewModelScope.launch {
+                try {
+                    galleryReconciliationSemaphore.withPermit {
+                        val digest = media.sha256(photo, workBudget) ?: return@withPermit
+                        val match = withContext(Dispatchers.Default) {
+                            GalleryReconciliation.cloudForVerifiedContent(photo, digest, account, chat, cloudFiles)
+                        }
+                        if (match != null && galleryReconciliationScope == scope && auth.value.accountId == account &&
+                            (destination.value?.id ?: 0L) == chat) {
+                            galleryContentMatches.value = galleryContentMatches.value + (match.key to photo)
+                        }
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    attemptedGalleryReconciliation.remove(requestKey)
+                } finally { if (galleryReconciliationJobs[requestKey] == coroutineContext[Job]) galleryReconciliationJobs.remove(requestKey) }
+            }
+        }
+        cloudRequests.forEach { file ->
+            val requestKey = "cloud:${file.key}"
+            if (requestKey in attemptedGalleryReconciliation || requestKey in galleryReconciliationJobs) return@forEach
+            attemptedGalleryReconciliation += requestKey
+            galleryReconciliationJobs[requestKey] = viewModelScope.launch {
+                try {
+                    galleryReconciliationSemaphore.withPermit {
+                        if (file.accountId != account || file.chatId != chat) return@withPermit
+                        val match = media.findLocalContentMatch(file, workBudget)
+                        if (match != null && galleryReconciliationScope == scope && auth.value.accountId == account &&
+                            (destination.value?.id ?: 0L) == chat) {
+                            galleryContentMatches.value = galleryContentMatches.value + (file.key to match)
+                        }
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    attemptedGalleryReconciliation.remove(requestKey)
+                } finally { if (galleryReconciliationJobs[requestKey] == coroutineContext[Job]) galleryReconciliationJobs.remove(requestKey) }
+            }
+        }
+        while (attemptedGalleryReconciliation.size > 1_000) attemptedGalleryReconciliation.remove(attemptedGalleryReconciliation.first())
     }
     fun previewBackup(videos: Boolean, albums: Set<String>) = action { backupPreview.value = backup.preview(videos, albums) }
     fun enableBackup() = action("Automatic backup enabled. Android will schedule eligible files under your chosen constraints.") {
@@ -228,6 +477,17 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
     }
     fun cancelMedia() { viewerJob?.cancel(); viewing.value = viewing.value.copy(error = "Download cancelled. Retry when ready.", phase = MediaViewPhase.PREPARING) }
     fun closeMedia() { viewerJob?.cancel(); viewerJob = null; viewing.value = MediaViewState() }
+
+    override fun onCleared() {
+        mediaChangeRegistration?.close()
+        mediaChangeRegistration = null
+        super.onCleared()
+    }
+
+    private companion object {
+        const val FREE_SPACE_PENDING_URIS = "free_space_pending_uris"
+        const val FREE_SPACE_PENDING_SIZES = "free_space_pending_sizes"
+    }
 }
 
 enum class MediaViewPhase { PREPARING, DOWNLOADING, VERIFYING, READY }

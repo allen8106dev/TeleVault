@@ -764,6 +764,40 @@ class VaultRepository @Inject constructor(
         catch (_: android.content.ActivityNotFoundException) { error("No installed app can open this file. Save a verified copy to choose another app.") }
     }
     suspend fun cacheBytes(): Long = mediaCache.bytes() + thumbnailCache.bytes()
+
+    /** Rechecks the completed source upload evidence and current Telegram message identity. */
+    suspend fun diagnoseFreeUpSpace(photo: DevicePhoto, localSha256: String, expected: CloudFileEntity): FreeUpSpacePolicy.SkipReason? =
+        operationGate.withPermit {
+            val account = provider.currentAccountId()
+            if (account != expected.accountId || preferences.destination(account) != expected.chatId ||
+                destination.value?.id != expected.chatId) return@withPermit FreeUpSpacePolicy.SkipReason.ACCOUNT_DESTINATION_MISMATCH
+            if (dao.hasUnresolvedUpload(account, expected.chatId, photo.uri)) return@withPermit FreeUpSpacePolicy.SkipReason.UNRESOLVED_UPLOAD
+            val current = dao.file(expected.key) ?: return@withPermit FreeUpSpacePolicy.SkipReason.CLOUD_RECORD_MISSING
+            if (current.accountId != account || current.chatId != expected.chatId || current.messageId != expected.messageId ||
+                current.size != photo.size || current.mimeType != photo.mimeType || !current.sha256.equals(localSha256, true))
+                return@withPermit FreeUpSpacePolicy.SkipReason.CLOUD_METADATA_MISMATCH
+            val upload = dao.completedUploadForFreeUpSpace(account, expected.chatId, photo.uri, expected.key,
+                localSha256.lowercase(), photo.size) ?: return@withPermit FreeUpSpacePolicy.SkipReason.CLOUD_METADATA_MISMATCH
+            if (!FreeUpSpacePolicy.candidateVersionMatches(photo, upload.candidateSize, upload.candidateModifiedAt, upload.candidateGeneration))
+                return@withPermit FreeUpSpacePolicy.SkipReason.LOCAL_CHANGED
+            val backup = dao.backupRecord(account, expected.chatId, localSha256.lowercase())
+                ?.takeIf { it.cloudKey == expected.key }
+                ?: return@withPermit FreeUpSpacePolicy.SkipReason.CLOUD_METADATA_MISMATCH
+            val live = provider.resolve(current.model()) ?: return@withPermit FreeUpSpacePolicy.SkipReason.CLOUD_MESSAGE_UNAVAILABLE
+            val refreshed = FreeUpSpacePolicy.refreshedReference(current, live)
+                ?: return@withPermit FreeUpSpacePolicy.SkipReason.CLOUD_METADATA_MISMATCH
+            if (refreshed.telegramFileId != current.telegramFileId) dao.upsertFiles(listOf(refreshed))
+            if (!FreeUpSpacePolicy.exactLiveEvidence(refreshed, live, localSha256, upload.transfer.totalBytes, upload.transfer.sha256,
+                    dao.hasUnresolvedUpload(account, expected.chatId, photo.uri)) || backup.cloudKey != refreshed.key)
+                return@withPermit FreeUpSpacePolicy.SkipReason.CLOUD_METADATA_MISMATCH
+            if (provider.currentAccountId() != account || preferences.destination(account) != expected.chatId ||
+                dao.hasUnresolvedUpload(account, expected.chatId, photo.uri)) return@withPermit FreeUpSpacePolicy.SkipReason.ACCOUNT_DESTINATION_MISMATCH
+            null
+        }
+
+    suspend fun verifyFreeUpSpace(photo: DevicePhoto, localSha256: String, expected: CloudFileEntity): Boolean =
+        diagnoseFreeUpSpace(photo, localSha256, expected) == null
+
     suspend fun trimCache() = mediaCache.trim(preferences.values.first().cacheMb * 1024L * 1024)
     suspend fun clearCache() = withContext(Dispatchers.IO) {
         SingletonImageLoader.get(context).memoryCache?.clear()
