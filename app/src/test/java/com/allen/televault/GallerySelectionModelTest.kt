@@ -41,4 +41,20 @@ class GallerySelectionModelTest {
         assertEquals(0, model.summary.value.selectedCount)
         assertEquals(1, model.summary.value.totalCount)
     }
+
+    @Test fun individualToggleCanSelectAndThenDeselectItem() = runBlocking {
+        val model = GallerySelectionModel()
+        model.updateDataset(listOf(photo(1), photo(2))) { "May" }
+        model.toggle("media:1")
+        assertEquals(1, model.summary.value.selectedCount)
+        assertTrue(model.itemState("media:1").value)
+        assertEquals(1024L, model.summary.value.selectedBytes)
+
+        // Toggle again to deselect
+        model.toggle("media:1")
+        assertEquals(0, model.summary.value.selectedCount)
+        assertFalse(model.itemState("media:1").value)
+        assertEquals(0L, model.summary.value.selectedBytes)
+        assertEquals(0, model.groupState("May").value.selectedCount)
+    }
 }

@@ -34,6 +34,9 @@ class TdJsonClient @Inject constructor(@param:ApplicationContext private val con
     private val sequence = AtomicLong()
     private val mutableAuth = MutableStateFlow(AuthState())
     val auth = mutableAuth.asStateFlow()
+    private val mutableAccountInfo = MutableStateFlow<AccountInfo?>(null)
+    val accountInfo = mutableAccountInfo.asStateFlow()
+    @Volatile private var profilePhotoFileId: Int = 0
     private var clientId = 0
     private var receiveJob: Job? = null
     private val initializing = AtomicBoolean(false)
@@ -100,7 +103,26 @@ class TdJsonClient @Inject constructor(@param:ApplicationContext private val con
     private suspend fun handleUpdate(value: JSONObject) {
         when (value.optString("@type")) {
             "updateAuthorizationState" -> authorization(value.getJSONObject("authorization_state"))
-            "updateFile" -> value.getJSONObject("file").let { if (it.getInt("id") in trackedFiles) files[it.getInt("id")] = it }
+            "updateFile" -> {
+                val file = value.getJSONObject("file")
+                val id = file.getInt("id")
+                if (id in trackedFiles) files[id] = file
+                if (id == profilePhotoFileId) {
+                    val local = file.optJSONObject("local")
+                    if (local?.optBoolean("is_downloading_completed") == true) {
+                        val path = local.optString("path")
+                        if (path.isNotEmpty() && File(path).exists()) {
+                            mutableAccountInfo.value = mutableAccountInfo.value?.copy(profilePhotoPath = path)
+                        }
+                    }
+                }
+            }
+            "updateUser" -> {
+                val user = value.getJSONObject("user")
+                if (user.optLong("id") == auth.value.accountId) {
+                    updateAccountFromUser(user)
+                }
+            }
             "updateMessageSendSucceeded" -> {
                 val message = value.getJSONObject("message")
                 if (message.getLong("chat_id") in outgoingStorageChats) sentMessages["${message.getLong("chat_id")}:${value.getLong("old_message_id")}"] = message
@@ -110,6 +132,50 @@ class TdJsonClient @Inject constructor(@param:ApplicationContext private val con
                 if (message.getLong("chat_id") in outgoingStorageChats) sendErrors["${message.getLong("chat_id")}:${value.getLong("old_message_id")}"] = error(value.getJSONObject("error"))
             }
         }
+    }
+
+    private fun updateAccountFromUser(user: JSONObject) {
+        val accountId = user.optLong("id")
+        val firstName = user.optString("first_name").trim()
+        val lastName = user.optString("last_name").trim()
+        val displayName = listOf(firstName, lastName).filter { it.isNotBlank() }.joinToString(" ")
+            .ifBlank { firstName.ifBlank { "Telegram User" } }
+        val username = user.optJSONObject("usernames")?.optJSONArray("active_usernames")?.optString(0)?.takeIf { it.isNotBlank() }
+            ?: user.optString("username").takeIf { it.isNotBlank() }
+        val rawPhone = user.optString("phone_number").trim()
+        val phoneNumber = if (rawPhone.isNotBlank()) {
+            if (rawPhone.startsWith("+")) rawPhone else "+$rawPhone"
+        } else null
+
+        var photoPath: String? = null
+        val profilePhoto = user.optJSONObject("profile_photo")
+        val small = profilePhoto?.optJSONObject("small")
+        if (small != null) {
+            val fileId = small.optInt("id")
+            val local = small.optJSONObject("local")
+            val path = local?.optString("path").orEmpty()
+            val completed = local?.optBoolean("is_downloading_completed") == true
+            if (completed && path.isNotEmpty() && File(path).exists()) {
+                photoPath = path
+            } else if (fileId != 0) {
+                profilePhotoFileId = fileId
+                trackedFiles.add(fileId)
+                scope.launch {
+                    runCatching {
+                        request(td("downloadFile", "file_id" to fileId, "priority" to 32, "offset" to 0, "limit" to 0, "synchronous" to false))
+                    }
+                }
+            }
+        }
+        mutableAccountInfo.value = AccountInfo(
+            accountId = accountId,
+            firstName = firstName,
+            lastName = lastName,
+            displayName = displayName,
+            username = username,
+            phoneNumber = phoneNumber,
+            profilePhotoPath = photoPath ?: mutableAccountInfo.value?.takeIf { it.accountId == accountId }?.profilePhotoPath,
+        )
     }
 
     private fun authorization(state: JSONObject) {
@@ -150,10 +216,31 @@ class TdJsonClient @Inject constructor(@param:ApplicationContext private val con
             } catch (_: Exception) { setupFailure() }
         }
         if (step == AuthStep.READY) scope.launch {
-            try { val me = request(td("getMe")); if (mutableAuth.value.step == AuthStep.READY) mutableAuth.value = AuthState(AuthStep.READY, "Connected as ${me.optString("first_name")}", me.getLong("id")) }
-            catch (_: Exception) { mutableAuth.value = AuthState(AuthStep.UNSUPPORTED, "Could not verify your Telegram account. Reconnect to continue.") }
+            try {
+                val me = request(td("getMe"))
+                if (mutableAuth.value.step == AuthStep.READY) {
+                    val accountId = me.getLong("id")
+                    val firstName = me.optString("first_name").trim()
+                    val lastName = me.optString("last_name").trim()
+                    val displayName = listOf(firstName, lastName).filter { it.isNotBlank() }.joinToString(" ")
+                        .ifBlank { firstName.ifBlank { "Telegram User" } }
+                    mutableAuth.value = AuthState(AuthStep.READY, "Connected as $displayName", accountId)
+                    updateAccountFromUser(me)
+                }
+            } catch (_: Exception) {
+                mutableAuth.value = AuthState(AuthStep.UNSUPPORTED, "Could not verify your Telegram account. Reconnect to continue.")
+            }
         }
-        if (step == AuthStep.CLOSED) { clientId = 0; initializing.set(false); receiveJob?.cancel(); files.clear(); sentMessages.clear(); sendErrors.clear() }
+        if (step == AuthStep.CLOSED) {
+            clientId = 0
+            initializing.set(false)
+            receiveJob?.cancel()
+            files.clear()
+            sentMessages.clear()
+            sendErrors.clear()
+            profilePhotoFileId = 0
+            mutableAccountInfo.value = null
+        }
     }
 
     private fun setupFailure() { mutableAuth.value = AuthState(AuthStep.SETUP_REQUIRED, "TDLib initialization failed. Check local API configuration and the matching native build. Existing session data has been preserved.") }

@@ -233,6 +233,7 @@ class VaultRepository @Inject constructor(
         destination.value = created
     }
     fun files(account: Long, chat: Long) = dao.observeFiles(account, chat)
+    fun storageStats(account: Long, chat: Long): Flow<CloudStorageStats> = if (account == 0L || chat == 0L) flowOf(CloudStorageStats(0, 0L)) else dao.observeStorageStats(account, chat)
     fun folders(account: Long, chat: Long) = dao.observeFolders(account, chat)
     fun transfers(account: Long) = dao.observeTransfers(account)
     fun galleryTransfers(account: Long, chat: Long, sourceUris: List<String>): Flow<List<GalleryTransferRecord>> =

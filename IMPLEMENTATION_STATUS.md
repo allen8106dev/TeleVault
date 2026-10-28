@@ -1,6 +1,16 @@
 # Implementation status
 
-Updated: 2026-10-27, Asia/Calcutta.
+Updated: 2026-10-28, Asia/Calcutta.
+
+## Account panel implementation (2026-10-28)
+
+- Implemented Google Photos-inspired circular profile button in the top-right corner of the Photos screen top bar, loading the authenticated Telegram profile photo or falling back gracefully to account initials or default account icon.
+- Created full-height slide-in account panel entering from the right with smooth animation, backdrop scrim, system window insets padding, and support for Android back navigation and close button dismissal.
+- Added Account Information Card displaying real Telegram profile photo, display name, @username, phone number, and Telegram account ID. Logout action requires confirmation and preserves local cloud metadata and remote Telegram storage without deleting cloud messages or channels.
+- Added Cloud Storage Statistics Card backed by an efficient Room aggregate query (`SELECT COUNT(*), COALESCE(SUM(size), 0) FROM cloud_files WHERE accountId = :accountId AND chatId = :chatId`), running off the main thread, presenting file count and size with decorative infinity indicators ("1% of ∞ used", "X of ∞ GB").
+- Added Backup Control Card controlling the existing backup engine with an ON/OFF switch, concise status derivation ("Backing up", "Paused", "Waiting for Telegram", "Waiting for Wi-Fi", "Waiting for charging", "Needs attention", "Off"), Wi-Fi and charging constraint switches, and navigation to backup settings.
+- Added Free Up Space Card linking directly to Photos selection mode for reviewed, verified local-original cleanup without deleting cloud messages.
+- Verification on 2026-10-28: `:app:assembleDebug`, `:app:testDebugUnitTest`, `:app:lintDebug`, and `:app:assembleDebugAndroidTest` passed. Debug APK generated at `app/build/outputs/apk/debug/app-debug.apk`.
 
 ## Photos large-library responsiveness (2026-10-27)
 

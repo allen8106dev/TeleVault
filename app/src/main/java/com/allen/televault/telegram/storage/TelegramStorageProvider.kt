@@ -21,6 +21,7 @@ import javax.inject.Singleton
 @Singleton
 class TelegramStorageProvider @Inject constructor(private val client: TdJsonClient) : CloudStorageProvider {
     override val auth = client.auth
+    override val accountInfo = client.accountInfo
     override fun start() = client.start()
     override suspend fun submit(value: String) = client.submit(value)
     override suspend fun logout() { client.request(td("logOut")) }

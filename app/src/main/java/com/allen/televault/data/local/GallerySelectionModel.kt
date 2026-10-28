@@ -76,7 +76,8 @@ class GallerySelectionModel {
             selectedBytes += photo.size.coerceAtLeast(0)
             if (group != null) selectedByGroup[group] = (selectedByGroup[group] ?: 0) + 1
         } else {
-            selectedBytes -= photo.size.coerceAtLeast(0)
+            selected.remove(uri)
+            selectedBytes = (selectedBytes - photo.size.coerceAtLeast(0)).coerceAtLeast(0)
             if (group != null) selectedByGroup[group] = ((selectedByGroup[group] ?: 1) - 1).coerceAtLeast(0)
         }
         itemFlows[uri]?.value = uri in selected
@@ -94,7 +95,7 @@ class GallerySelectionModel {
                 if (index % 256 == 0) context.ensureActive()
                 val photo = photosByUri[uri] ?: return@forEachIndexed
                 if (all) {
-                    if (selected.remove(uri)) { selectedBytes -= photo.size.coerceAtLeast(0); count-- }
+                    if (selected.remove(uri)) { selectedBytes = (selectedBytes - photo.size.coerceAtLeast(0)).coerceAtLeast(0); count-- }
                 } else if (selected.add(uri)) { selectedBytes += photo.size.coerceAtLeast(0); count++ }
                 itemFlows[uri]?.value = uri in selected
             }

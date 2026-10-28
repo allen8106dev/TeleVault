@@ -13,6 +13,7 @@ Single Android app module; Kotlin, Compose Material 3, MVVM/StateFlow, Hilt, Roo
 - `core/navigation`: app graph and current screen composables; move screen implementations into their feature packages as they grow.
 - `core/common`: DI module; `core/security`: Android Keystore-wrapped TDLib database key.
 - `feature/home`: ViewModel and UI action/state coordination.
+- `feature/account`: Account panel overlay, profile button, backup controls, Room-backed storage statistics, and safe logout.
 - `domain/model`: provider-neutral cloud/auth/transfer models, transfer transition rules, validated versioned file captions.
 - `domain/repository`: `CloudStorageProvider` and `AuthenticationRepository` boundaries.
 - `domain/usecase`: recovery algorithm isolated for credential-free testing.

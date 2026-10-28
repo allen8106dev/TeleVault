@@ -162,6 +162,15 @@ class BackupRepository @Inject constructor(
         dao.metadata(AppMetadataEntity("backup_scan_${preview.account}:${preview.chat}", "0"))
         preferences.backup(BackupPreferences(true, false, preview.videos, preview.selectedAlbums, preview.account, preview.chat))
     }
+    suspend fun enableExisting() {
+        val backup = settings.first()
+        val account = vault.provider.currentAccountId()
+        val chat = vault.destination.value?.id ?: 0L
+        check(backup.account == account && backup.chat == chat && account != 0L && chat != 0L) { "Backup needs initial setup." }
+        check(dao.metadata("last_index_${account}:${chat}") != null) { "Complete cloud recovery before enabling backup." }
+        preferences.backup(backup.copy(enabled = true, paused = false))
+        enqueue(backup.copy(enabled = true, paused = false), preferences.values.first(), ExistingWorkPolicy.KEEP)
+    }
     suspend fun disable() { preferences.backup(settings.first().copy(enabled = false)); work.cancelAllWorkByTag(TAG) }
     suspend fun pause(paused: Boolean) { preferences.backup(settings.first().copy(paused = paused)); if (paused) work.cancelAllWorkByTag(TAG) }
     suspend fun now() {

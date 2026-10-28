@@ -25,8 +25,10 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
     private val backup: BackupRepository, private val savedStateHandle: SavedStateHandle) : ViewModel() {
     data class AccountCooldownSnapshot(val accountId: Long, val raw: String?)
     val auth = repository.provider.auth
+    val accountInfo = repository.provider.accountInfo
     val prefs = preferences.values.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
     val destination = repository.destination.asStateFlow()
+    val storageStats = combine(auth, destination) { a, d -> a.accountId to (d?.id ?: 0L) }.flatMapLatest { (account, chat) -> repository.storageStats(account, chat) }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), CloudStorageStats(0, 0L))
     val files = combine(auth, destination) { account, destination -> account.accountId to (destination?.id ?: 0) }
         .flatMapLatest { (account, chat) -> repository.files(account, chat) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
@@ -449,6 +451,7 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
     fun enableBackup() = action("Automatic backup enabled. Android will schedule eligible files under your chosen constraints.") {
         backup.enable(requireNotNull(backupPreview.value)); backupPreview.value = null
     }
+    fun enableExistingBackup() = action("Automatic backup enabled.") { backup.enableExisting() }
     fun disableBackup() = action { backup.disable() }
     fun pauseBackup(paused: Boolean) = action { backup.pause(paused) }
     fun refreshBackupCooldown(accountId: Long) {

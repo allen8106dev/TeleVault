@@ -96,6 +96,8 @@ interface VaultDao {
     fun observeCandidates(account: Long, chat: Long): Flow<List<BackupCandidateEntity>>
     @Query("SELECT COUNT(*) AS eligible, COALESCE(SUM(t.state = 'COMPLETED'), 0) AS completed, COALESCE(SUM(t.state = 'QUEUED'), 0) AS pending, COALESCE(SUM(t.state IN ('PREPARING','UPLOADING','VERIFYING')), 0) AS uploading, COALESCE(SUM(t.state IN ('FAILED','CANCELLED')), 0) AS failed, MAX(CASE WHEN t.state = 'COMPLETED' THEN r.verifiedAt END) AS lastSuccess FROM backup_candidates b INNER JOIN transfers t ON t.id = b.id LEFT JOIN backup_records r ON r.cloudKey = t.cloudKey WHERE b.accountId = :account AND b.chatId = :chat")
     fun observeBackupCounts(account: Long, chat: Long): Flow<BackupCounts>
+    @Query("SELECT COUNT(*) AS fileCount, COALESCE(SUM(size), 0) AS totalBytes FROM cloud_files WHERE accountId = :accountId AND chatId = :chatId")
+    fun observeStorageStats(accountId: Long, chatId: Long): Flow<CloudStorageStats>
     @Query("SELECT * FROM app_metadata WHERE `key` = :key") fun observeMetadata(key: String): Flow<AppMetadataEntity?>
     @Query("SELECT * FROM cloud_files WHERE accountId = :accountId AND chatId = :chatId ORDER BY createdAt DESC")
     fun observeFiles(accountId: Long, chatId: Long): Flow<List<CloudFileEntity>>

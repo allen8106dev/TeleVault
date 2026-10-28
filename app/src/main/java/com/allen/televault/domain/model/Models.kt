@@ -46,6 +46,18 @@ data class CloudFile(
 data class Destination(val id: Long, val title: String)
 data class DevicePhoto(val uri: String, val name: String, val mimeType: String, val createdAt: Long, val size: Long = 0, val modifiedAt: Long = 0, val album: String = "", val generationModified: Long = 0)
 
+data class AccountInfo(
+    val accountId: Long = 0,
+    val firstName: String = "",
+    val lastName: String = "",
+    val displayName: String = "",
+    val username: String? = null,
+    val phoneNumber: String? = null,
+    val profilePhotoPath: String? = null,
+)
+
+data class CloudStorageStats(val fileCount: Int = 0, val totalBytes: Long = 0L)
+
 fun humanSize(bytes: Long): String = when {
     bytes < 1024 -> "$bytes B"
     bytes < 1024 * 1024 -> "%.1f KB".format(bytes / 1024.0)

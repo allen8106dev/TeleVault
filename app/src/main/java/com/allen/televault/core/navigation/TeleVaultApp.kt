@@ -86,6 +86,8 @@ import com.allen.televault.feature.home.BackupPresentation
 import com.allen.televault.feature.home.mediaViewProgressText
 import com.allen.televault.feature.home.supportsInAppMediaViewer
 import com.allen.televault.feature.home.VaultViewModel
+import com.allen.televault.feature.account.AccountProfileButton
+import com.allen.televault.feature.account.AccountPanelOverlay
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -110,6 +112,9 @@ fun TeleVaultApp(vm: VaultViewModel, prefs: Preferences) {
     val busy by vm.busy.collectAsStateWithLifecycle()
     val message by vm.message.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
+    val accountInfo by vm.accountInfo.collectAsStateWithLifecycle()
+    var showAccountPanel by rememberSaveable { mutableStateOf(false) }
+    var requestPhotosSelectionMode by rememberSaveable { mutableStateOf(false) }
     var detail by remember { mutableStateOf<CloudFileEntity?>(null) }
     var driveViewerFile by remember { mutableStateOf<CloudFileEntity?>(null) }
     var saving by remember { mutableStateOf<CloudFileEntity?>(null) }
@@ -131,22 +136,22 @@ fun TeleVaultApp(vm: VaultViewModel, prefs: Preferences) {
     LaunchedEffect(message) { message?.let { snackbar.showSnackbar(it, duration = SnackbarDuration.Long); vm.message.value = null } }
     Scaffold(
         snackbarHost = { SnackbarHost(snackbar) },
-        topBar = { TopAppBar(title = { Text("TeleVault", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold) }) },
+        topBar = { TopAppBar(title = { Text("TeleVault", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold) }, actions = { AccountProfileButton(accountInfo = accountInfo, onClick = { showAccountPanel = true }, modifier = Modifier.padding(end = 8.dp)) }) },
         bottomBar = { NavigationBar {
             tabs.forEach { tab -> NavigationBarItem(selected = route == tab.route, onClick = {
                 nav.navigate(tab.route) { popUpTo(nav.graph.startDestinationId) { saveState = true }; restoreState = true; launchSingleTop = true }
             }, icon = { Icon(tab.icon, tab.label) }, label = { Text(tab.label) }) }
         } },
         floatingActionButton = {
-            if (route in listOf("photos", "files")) ExtendedFloatingActionButton(onClick = {
-                if (uploadAllowed()) { if (route == "photos") picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)) else documents.launch(arrayOf("*/*")) }
-            }, icon = { Icon(Icons.Default.Add, null) }, text = { Text(if (route == "photos") "Back up selected" else "Upload files") })
+            if (route == "files") ExtendedFloatingActionButton(onClick = {
+                if (uploadAllowed()) documents.launch(arrayOf("*/*"))
+            }, icon = { Icon(Icons.Default.Add, null) }, text = { Text("Upload files") })
         },
     ) { insets ->
         Column(Modifier.fillMaxSize().padding(insets).imePadding()) {
             if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
             NavHost(nav, startDestination = "photos", modifier = Modifier.weight(1f)) {
-                composable("photos") { PhotosScreen(vm, files, auth, onConnect = { settings() }, onCloudFile = { detail = it }) }
+                composable("photos") { PhotosScreen(vm, files, auth, onConnect = { settings() }, onCloudFile = { detail = it }, selectionModeRequested = requestPhotosSelectionMode, onSelectionModeHandled = { requestPhotosSelectionMode = false }) }
                 composable("files") { DriveScreen(files, managedFolders, destination, auth, vm, onConnect = { settings() }, onFile = { file ->
                     onDriveFileSelected(file, showMedia = { detail = null; driveViewerFile = it }, showDetails = { detail = it })
                 }) }
@@ -180,6 +185,7 @@ fun TeleVaultApp(vm: VaultViewModel, prefs: Preferences) {
     DriveMediaViewerLayer(driveViewerFile, files, vm,
         onDismiss = { driveViewerFile = null },
         onDownload = { selected -> driveViewerFile = null; detail = selected })
+    AccountPanelOverlay(visible = showAccountPanel, onDismiss = { showAccountPanel = false }, vm = vm, onNavigateToPhotosAndSelect = { showAccountPanel = false; nav.navigate("photos") { popUpTo(nav.graph.startDestinationId) { saveState = true }; restoreState = true; launchSingleTop = true }; requestPhotosSelectionMode = true }, onNavigateToBackupSettings = { showAccountPanel = false; nav.navigate("backup") { popUpTo(nav.graph.startDestinationId) { saveState = true }; restoreState = true; launchSingleTop = true } })
 }
 
 internal fun onDriveFileSelected(file: CloudFileEntity, showMedia: (CloudFileEntity) -> Unit, showDetails: (CloudFileEntity) -> Unit) {
@@ -250,7 +256,7 @@ private data class GallerySnapshot(
 
 @Composable
 @SuppressLint("NewApi")
-private fun PhotosScreen(vm: VaultViewModel, files: List<CloudFileEntity>, auth: AuthState, onConnect: () -> Unit, onCloudFile: (CloudFileEntity) -> Unit) {
+private fun PhotosScreen(vm: VaultViewModel, files: List<CloudFileEntity>, auth: AuthState, onConnect: () -> Unit, onCloudFile: (CloudFileEntity) -> Unit, selectionModeRequested: Boolean = false, onSelectionModeHandled: () -> Unit = {}) {
     val device by vm.devicePhotos.collectAsStateWithLifecycle()
     val contentMatches by vm.galleryContentMatches.collectAsStateWithLifecycle()
     val indexedTransfers by vm.galleryTransfers.collectAsStateWithLifecycle()
@@ -259,6 +265,7 @@ private fun PhotosScreen(vm: VaultViewModel, files: List<CloudFileEntity>, auth:
     var source by rememberSaveable { mutableStateOf("All") }
     var viewer by remember { mutableStateOf<GalleryItem?>(null) }
     var selectionMode by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(selectionModeRequested) { if (selectionModeRequested) { selectionMode = true; onSelectionModeHandled() } }
     val selection = remember { GallerySelectionModel() }
     var showFreeSpaceReview by remember { mutableStateOf(false) }
     LaunchedEffect(auth.accountId) { viewer = null; vm.closeMedia() }
@@ -374,7 +381,7 @@ private fun PhotosScreen(vm: VaultViewModel, files: List<CloudFileEntity>, auth:
                                     selection.toggle(uri)
                                 } else viewer = item
                             },
-                            onLongClick = { item.deviceUri?.let { uri -> selectionMode = true; if (!selected) selection.toggle(uri) } }
+                            onLongClick = { item.deviceUri?.let { uri -> selectionMode = true; selection.toggle(uri) } }
                         )) {
                             val image = item.deviceUri ?: thumbnail.path
                             val thumbnailError = thumbnail.error
@@ -432,8 +439,8 @@ private fun GallerySelectionToolbar(selection: GallerySelectionModel, onCancel: 
     val summary by selection.summary.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
     Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-        TextButton(onClick = { scope.launch { selection.toggleAll() } }) {
-            Text(if (summary.allSelected) "Deselect all" else "Select all device items")
+        TextButton(onClick = { scope.launch { if (summary.selectedCount > 0) selection.deselectAll() else selection.selectAll() } }) {
+            Text(if (summary.selectedCount > 0) "Deselect all" else "Select all device items")
         }
         Text("${if (summary.selectedCount == 0) "No device items selected" else if (summary.allSelected) "All device items selected" else "Some device items selected"} · ${summary.selectedCount}/${summary.totalCount} · ${humanSize(summary.selectedBytes)}",
             Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)

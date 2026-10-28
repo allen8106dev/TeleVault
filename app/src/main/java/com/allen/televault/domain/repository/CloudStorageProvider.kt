@@ -1,11 +1,13 @@
 package com.allen.televault.domain.repository
 
 import com.allen.televault.domain.model.*
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import java.io.File
 
 interface AuthenticationRepository {
     val auth: StateFlow<AuthState>
+    val accountInfo: StateFlow<AccountInfo?> get() = MutableStateFlow(null)
     fun start()
     suspend fun submit(value: String)
     suspend fun logout()
