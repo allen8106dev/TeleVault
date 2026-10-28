@@ -88,14 +88,19 @@ import com.allen.televault.feature.home.supportsInAppMediaViewer
 import com.allen.televault.feature.home.VaultViewModel
 import com.allen.televault.feature.account.AccountProfileButton
 import com.allen.televault.feature.account.AccountPanelOverlay
+import com.allen.televault.feature.collections.CollectionsScreen
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-private data class Tab(val route: String, val label: String, val icon: ImageVector)
-private val tabs = listOf(Tab("photos", "Photos", Icons.Default.PhotoLibrary), Tab("files", "Files", Icons.Default.Folder),
-    Tab("backup", "Backup", Icons.Default.Backup), Tab("settings", "Settings", Icons.Default.Settings))
+private data class DrawerTab(val route: String, val label: String, val icon: ImageVector)
+private val drawerTabs = listOf(
+    DrawerTab("photos", "Photos", Icons.Default.PhotoLibrary),
+    DrawerTab("files", "Files", Icons.Default.Folder),
+    DrawerTab("backup", "Backup", Icons.Default.Backup),
+    DrawerTab("settings", "Settings", Icons.Default.Settings),
+)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -118,12 +123,18 @@ fun TeleVaultApp(vm: VaultViewModel, prefs: Preferences) {
     var detail by remember { mutableStateOf<CloudFileEntity?>(null) }
     var driveViewerFile by remember { mutableStateOf<CloudFileEntity?>(null) }
     var saving by remember { mutableStateOf<CloudFileEntity?>(null) }
+    val drawerState = rememberDrawerState(DrawerValue.Closed)
+    val scope = rememberCoroutineScope()
     LaunchedEffect(auth.accountId, destination?.id) { driveViewerFile = null }
     val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
         val file = saving; saving = null
         if (uri != null && file != null) vm.export(file, uri)
     }
-    fun settings() { nav.navigate("settings") { launchSingleTop = true } }
+    fun navigateDrawer(tabRoute: String) {
+        scope.launch { drawerState.close() }
+        nav.navigate(tabRoute) { popUpTo(nav.graph.startDestinationId) { saveState = true }; restoreState = true; launchSingleTop = true }
+    }
+    fun settings() { navigateDrawer("settings") }
     fun uploadAllowed(): Boolean {
         if (auth.step != AuthStep.READY || destination == null) {
             vm.message.value = "Connect Telegram and choose your private storage in Settings first."
@@ -134,59 +145,71 @@ fun TeleVaultApp(vm: VaultViewModel, prefs: Preferences) {
     val documents = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { vm.upload(it) }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(50)) { vm.upload(it) }
     LaunchedEffect(message) { message?.let { snackbar.showSnackbar(it, duration = SnackbarDuration.Long); vm.message.value = null } }
-    Scaffold(
-        snackbarHost = { SnackbarHost(snackbar) },
-        topBar = { TopAppBar(title = { Text("TeleVault", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold) }, actions = { AccountProfileButton(accountInfo = accountInfo, onClick = { showAccountPanel = true }, modifier = Modifier.padding(end = 8.dp)) }) },
-        bottomBar = { NavigationBar {
-            tabs.forEach { tab -> NavigationBarItem(selected = route == tab.route, onClick = {
-                nav.navigate(tab.route) { popUpTo(nav.graph.startDestinationId) { saveState = true }; restoreState = true; launchSingleTop = true }
-            }, icon = { Icon(tab.icon, tab.label) }, label = { Text(tab.label) }) }
-        } },
-        floatingActionButton = {
-            if (route == "files") ExtendedFloatingActionButton(onClick = {
-                if (uploadAllowed()) documents.launch(arrayOf("*/*"))
-            }, icon = { Icon(Icons.Default.Add, null) }, text = { Text("Upload files") })
-        },
-    ) { insets ->
-        Column(Modifier.fillMaxSize().padding(insets).imePadding()) {
-            if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-            NavHost(nav, startDestination = "photos", modifier = Modifier.weight(1f)) {
-                composable("photos") { PhotosScreen(vm, files, auth, onConnect = { settings() }, onCloudFile = { detail = it }, selectionModeRequested = requestPhotosSelectionMode, onSelectionModeHandled = { requestPhotosSelectionMode = false }) }
-                composable("files") { DriveScreen(files, managedFolders, destination, auth, vm, onConnect = { settings() }, onFile = { file ->
-                    onDriveFileSelected(file, showMedia = { detail = null; driveViewerFile = it }, showDetails = { detail = it })
-                }) }
-                composable("backup") {
-                    val indexedTransfers by vm.transfers.collectAsStateWithLifecycle()
-                    val transfers = remember(indexedTransfers, auth.accountId) { indexedTransfers.filter { it.accountId == auth.accountId } }
-                    BackupScreen(transfers, vm, auth, destination, busy)
+    BackHandler(enabled = drawerState.isOpen) { scope.launch { drawerState.close() } }
+    ModalNavigationDrawer(
+        drawerState = drawerState,
+        drawerContent = {
+            ModalDrawerSheet(modifier = Modifier.widthIn(max = 300.dp).safeDrawingPadding()) {
+                Spacer(Modifier.height(16.dp))
+                Row(modifier = Modifier.padding(horizontal = 24.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("TeleVault", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                    Spacer(Modifier.width(8.dp))
+                    Surface(color = MaterialTheme.colorScheme.primaryContainer, shape = RoundedCornerShape(8.dp)) {
+                        Text("v${BuildConfig.VERSION_NAME}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onPrimaryContainer, modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp))
+                    }
                 }
-                composable("settings") { SettingsScreen(vm, prefs, auth, destination, busy) }
+                HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+                drawerTabs.forEach { tab ->
+                    NavigationDrawerItem(label = { Text(tab.label, style = MaterialTheme.typography.labelLarge) }, selected = route == tab.route, onClick = { navigateDrawer(tab.route) }, icon = { Icon(tab.icon, contentDescription = tab.label) }, modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp))
+                }
+                Spacer(Modifier.height(16.dp))
+            }
+        },
+    ) {
+        Scaffold(
+            snackbarHost = { SnackbarHost(snackbar) },
+            topBar = {
+                TopAppBar(
+                    title = { Text("TeleVault", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold) },
+                    navigationIcon = { IconButton(onClick = { scope.launch { drawerState.open() } }, modifier = Modifier.testTag("hamburger_button")) { Icon(Icons.Default.Menu, contentDescription = "Open navigation drawer") } },
+                    actions = { AccountProfileButton(accountInfo = accountInfo, onClick = { showAccountPanel = true }, modifier = Modifier.padding(end = 8.dp)) }
+                )
+            },
+            floatingActionButton = {
+                if (route == "files") ExtendedFloatingActionButton(onClick = { if (uploadAllowed()) documents.launch(arrayOf("*/*")) }, icon = { Icon(Icons.Default.Add, null) }, text = { Text("Upload files") })
+            },
+        ) { insets ->
+            Column(Modifier.fillMaxSize().padding(insets).imePadding()) {
+                if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+                NavHost(nav, startDestination = "photos", modifier = Modifier.weight(1f)) {
+                    composable("photos") { PhotosScreen(vm, files, auth, onConnect = { settings() }, onCloudFile = { detail = it }, selectionModeRequested = requestPhotosSelectionMode, onSelectionModeHandled = { requestPhotosSelectionMode = false }) }
+                    composable("files") { DriveScreen(files, managedFolders, destination, auth, vm, onConnect = { settings() }, onFile = { file -> onDriveFileSelected(file, showMedia = { detail = null; driveViewerFile = it }, showDetails = { detail = it }) }) }
+                    composable("backup") {
+                        val indexedTransfers by vm.transfers.collectAsStateWithLifecycle()
+                        val transfers = remember(indexedTransfers, auth.accountId) { indexedTransfers.filter { it.accountId == auth.accountId } }
+                        BackupScreen(transfers, vm, auth, destination, busy)
+                    }
+                    composable("settings") { SettingsScreen(vm, prefs, auth, destination, busy) }
+                }
             }
         }
-    }
-    detail?.let { file ->
-        val current = files.firstOrNull { it.key == file.key } ?: file
-        AlertDialog(onDismissRequest = { detail = null }, icon = { Icon(fileIcon(current.mimeType), null) },
-            title = { Text(current.name, maxLines = 3, overflow = TextOverflow.Ellipsis) },
-            text = { Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("${humanSize(current.size)} Â· ${current.mimeType}")
-                Text("Stored ${date(current.uploadedAt)}\nPrivate Telegram channel Â· message ${current.messageId}", style = MaterialTheme.typography.bodySmall)
+        detail?.let { file ->
+            val current = files.firstOrNull { it.key == file.key } ?: file
+            AlertDialog(onDismissRequest = { detail = null }, icon = { Icon(fileIcon(current.mimeType), null) }, title = { Text(current.name, maxLines = 3, overflow = TextOverflow.Ellipsis) }, text = { Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text("${humanSize(current.size)} \u00b7 ${current.mimeType}")
+                Text("Stored ${date(current.uploadedAt)}\nPrivate Telegram channel \u00b7 message ${current.messageId}", style = MaterialTheme.typography.bodySmall)
                 Text(if (current.folder.isBlank()) "My Drive" else current.folder, style = MaterialTheme.typography.bodySmall)
                 Text("SHA-256\n${current.sha256 ?: "Unavailable"}", style = MaterialTheme.typography.labelSmall)
-                Button(onClick = { vm.download(current) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
-                    Icon(Icons.Default.Download, null); Spacer(Modifier.width(8.dp)); Text("Download & verify")
-                }
-                if (current.localPath != null) OutlinedButton(onClick = { vm.open(current) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
-                    Icon(Icons.AutoMirrored.Filled.OpenInNew, null); Spacer(Modifier.width(8.dp)); Text("Open verified file")
-                }
-                if (current.localPath != null) OutlinedButton(onClick = { saving = current; export.launch(current.name); detail = null }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Save a verified copyâ€¦") }
+                Button(onClick = { vm.download(current) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Icon(Icons.Default.Download, null); Spacer(Modifier.width(8.dp)); Text("Download & verify") }
+                if (current.localPath != null) OutlinedButton(onClick = { vm.open(current) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Icon(Icons.AutoMirrored.Filled.OpenInNew, null); Spacer(Modifier.width(8.dp)); Text("Open verified file") }
+                if (current.localPath != null) OutlinedButton(onClick = { saving = current; export.launch(current.name); detail = null }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Save a verified copy\u2026") }
             } }, confirmButton = { TextButton(onClick = { detail = null }) { Text("Done") } })
+        }
+        DriveMediaViewerLayer(driveViewerFile, files, vm, onDismiss = { driveViewerFile = null }, onDownload = { selected -> driveViewerFile = null; detail = selected })
+        AccountPanelOverlay(visible = showAccountPanel, onDismiss = { showAccountPanel = false }, vm = vm, onNavigateToPhotosAndSelect = { showAccountPanel = false; nav.navigate("photos") { popUpTo(nav.graph.startDestinationId) { saveState = true }; restoreState = true; launchSingleTop = true }; requestPhotosSelectionMode = true }, onNavigateToBackupSettings = { showAccountPanel = false; nav.navigate("backup") { popUpTo(nav.graph.startDestinationId) { saveState = true }; restoreState = true; launchSingleTop = true } })
     }
-    DriveMediaViewerLayer(driveViewerFile, files, vm,
-        onDismiss = { driveViewerFile = null },
-        onDownload = { selected -> driveViewerFile = null; detail = selected })
-    AccountPanelOverlay(visible = showAccountPanel, onDismiss = { showAccountPanel = false }, vm = vm, onNavigateToPhotosAndSelect = { showAccountPanel = false; nav.navigate("photos") { popUpTo(nav.graph.startDestinationId) { saveState = true }; restoreState = true; launchSingleTop = true }; requestPhotosSelectionMode = true }, onNavigateToBackupSettings = { showAccountPanel = false; nav.navigate("backup") { popUpTo(nav.graph.startDestinationId) { saveState = true }; restoreState = true; launchSingleTop = true } })
 }
+
 
 internal fun onDriveFileSelected(file: CloudFileEntity, showMedia: (CloudFileEntity) -> Unit, showDetails: (CloudFileEntity) -> Unit) {
     if (file.supportsInAppMediaViewer()) showMedia(file) else showDetails(file)
@@ -261,8 +284,12 @@ private fun PhotosScreen(vm: VaultViewModel, files: List<CloudFileEntity>, auth:
     val contentMatches by vm.galleryContentMatches.collectAsStateWithLifecycle()
     val indexedTransfers by vm.galleryTransfers.collectAsStateWithLifecycle()
     val transfers = remember(indexedTransfers, auth.accountId) { indexedTransfers.filter { it.transfer.accountId == auth.accountId } }
+    val albums by vm.albums.collectAsStateWithLifecycle()
     val gridState = rememberLazyGridState()
+    // "source" is now controlled from Collections; Photos tab always shows All
     var source by rememberSaveable { mutableStateOf("All") }
+    // 0 = Photos timeline, 1 = Collections
+    var photosTab by rememberSaveable { mutableIntStateOf(0) }
     var viewer by remember { mutableStateOf<GalleryItem?>(null) }
     var selectionMode by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(selectionModeRequested) { if (selectionModeRequested) { selectionMode = true; onSelectionModeHandled() } }
@@ -270,6 +297,7 @@ private fun PhotosScreen(vm: VaultViewModel, files: List<CloudFileEntity>, auth:
     var showFreeSpaceReview by remember { mutableStateOf(false) }
     LaunchedEffect(auth.accountId) { viewer = null; vm.closeMedia() }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { vm.loadDevicePhotos() }
+    val mediaAccess by vm.mediaAccess.collectAsStateWithLifecycle()
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { vm.loadDevicePhotos() }
     val destinationId = vm.destination.value?.id ?: 0L
     val cloudByKey = remember(files) { files.associateBy { it.key } }
@@ -288,13 +316,10 @@ private fun PhotosScreen(vm: VaultViewModel, files: List<CloudFileEntity>, auth:
         val cloud = if (source == "Device") emptyList() else files.filter { it.mimeType.startsWith("image/") || it.mimeType.startsWith("video/") }.map {
             GalleryItem(it.key, it.name, it.localPath?.let(::File), it.createdAt, it.mimeType.startsWith("video/"), "Stored in cloud", cloud = it)
         }
-        // Build cloud lookup tables once. Transfer history is already queried by the current
-        // MediaStore URIs, independently of the Backup screen's capped transfer feed.
         val cloudByIdentity = files.associateBy { it.id to it.size }
         val uploadsBySourceUri = GalleryReconciliation.indexUploads(auth.accountId, destinationId, transfers)
         val localAssociations = if (source == "Cloud") emptyList() else galleryDevice.map { photo ->
-            val association = GalleryReconciliation.associateIndexed(auth.accountId, destinationId, photo, uploadsBySourceUri, cloudByKey, cloudByIdentity,
-                verifiedContentByUri[photo.uri])
+            val association = GalleryReconciliation.associateIndexed(auth.accountId, destinationId, photo, uploadsBySourceUri, cloudByKey, cloudByIdentity, verifiedContentByUri[photo.uri])
             val transfer = association.transfer
             val confirmed = association.cloud
             association to GalleryItem(photo.uri, photo.name, photo.uri, photo.createdAt, photo.mimeType.startsWith("video/"),
@@ -311,6 +336,10 @@ private fun PhotosScreen(vm: VaultViewModel, files: List<CloudFileEntity>, auth:
     val galleryPositions = gallerySnapshot.positions
     val gallerySections = gallerySnapshot.sections
     val localPhotoByUri = gallerySnapshot.photosByUri
+    // Counts for Collections categories (computed from the "All" snapshot)
+    val allSnapshot = gallerySnapshot
+    val cloudMediaCount = remember(files, auth.accountId, destinationId) { files.count { it.mimeType.startsWith("image/") || it.mimeType.startsWith("video/") } }
+    val deviceMediaCount = remember(galleryDevice) { galleryDevice.size }
     LaunchedEffect(galleryDevice) { selection.updateDataset(galleryDevice, { month(it.createdAt) }) }
     val scope = rememberCoroutineScope()
     LaunchedEffect(gridState, gallery) {
@@ -321,16 +350,15 @@ private fun PhotosScreen(vm: VaultViewModel, files: List<CloudFileEntity>, auth:
                 galleryPositions[key]
             }
             val visibleItems = visibleItemInfos.mapNotNull { info -> (info.key as? String)?.let { key -> gallery.getOrNull(galleryPositions[key] ?: -1) } }
-            val localCandidates = visibleItems.filter { it.deviceUri != null && it.cloud == null }
-                .mapNotNull { it.deviceUri?.let(localPhotoByUri::get) }
+            val localCandidates = visibleItems.filter { it.deviceUri != null && it.cloud == null }.mapNotNull { it.deviceUri?.let(localPhotoByUri::get) }
             val cloudCandidates = visibleItems.filter { it.deviceUri == null }.mapNotNull { it.cloud }
             if (positions.isEmpty()) Triple(emptyList<CloudFileEntity>(), emptySet(), emptyList<DevicePhoto>() to emptyList<CloudFileEntity>()) else {
                 val first = (positions.min() - 6).coerceAtLeast(0)
                 val last = (positions.max() + 6).coerceAtMost(gallery.size - 1)
-                val files = gallery.subList(first, last + 1).asSequence()
+                val thumbnailFiles = gallery.subList(first, last + 1).asSequence()
                     .filter { it.deviceUri == null }.mapNotNull { it.cloud }.distinctBy { it.key }.toList()
                 val visible = gridState.layoutInfo.visibleItemsInfo.mapNotNull { it.key as? String }.toSet()
-                Triple(files, visible, localCandidates to cloudCandidates)
+                Triple(thumbnailFiles, visible, localCandidates to cloudCandidates)
             }
         }.distinctUntilChanged().collect { (thumbnailFiles, visible, candidates) ->
             vm.thumbnailWindow(thumbnailFiles, visible)
@@ -338,101 +366,171 @@ private fun PhotosScreen(vm: VaultViewModel, files: List<CloudFileEntity>, auth:
         }
     }
     DisposableEffect(Unit) { onDispose { vm.thumbnailWindow(emptyList(), emptySet()) } }
-    Column(Modifier.fillMaxSize()) {
-        if (selectionMode) {
-            GallerySelectionToolbar(selection) { selection.clear(); selectionMode = false }
-        }
-        Row(Modifier.padding(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        listOf("All", "Cloud", "Device").forEach { value -> FilterChip(selected = source == value, onClick = { source = value }, label = { Text(value) }) }
-        }
-        TextButton(onClick = {
-            permission.launch(when {
-                Build.VERSION.SDK_INT >= 34 -> arrayOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
-                Build.VERSION.SDK_INT >= 33 -> arrayOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO)
-                else -> arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
-            })
-        }, modifier = Modifier.padding(horizontal = 12.dp)) { Icon(Icons.Default.PhotoLibrary, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text("Choose device library access") }
-        if (gallery.isEmpty()) {
-            EmptyState(Icons.Default.PhotoLibrary, "No photos to show", "Choose device library access or select photos to back up.", Modifier.weight(1f), action = {
-                if (auth.step != AuthStep.READY) OutlinedButton(onClick = onConnect) { Text("Connect Telegram") }
-            })
+
+    Box(Modifier.fillMaxSize()) {
+        // Main content area – either timeline or collections
+        if (photosTab == 1) {
+            // Collections tab
+            CollectionsScreen(
+                vm = vm,
+                albums = albums,
+                totalMediaCount = allSnapshot.items.size,
+                cloudMediaCount = cloudMediaCount,
+                deviceMediaCount = deviceMediaCount,
+                galleryItems = allSnapshot.items,
+                onSelectCategory = { category ->
+                    source = category
+                    photosTab = 0
+                },
+                onOpenViewer = { viewer = it },
+                modifier = Modifier.fillMaxSize().padding(bottom = 80.dp),
+            )
         } else {
-            Row(Modifier.weight(1f)) {
-            LazyVerticalGrid(state = gridState, modifier = Modifier.weight(1f), columns = GridCells.Adaptive(110.dp), contentPadding = PaddingValues(start = 3.dp, end = 3.dp, bottom = 96.dp), horizontalArrangement = Arrangement.spacedBy(3.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                gallerySections.forEach { (month, items) ->
-                    item(span = { GridItemSpan(maxLineSpan) }, key = "month:$month") {
-                        val monthSelection by selection.groupState(month).collectAsStateWithLifecycle()
-                        Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 12.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Text(month, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-                            if (selectionMode && monthSelection.totalCount > 0) TextButton(onClick = {
-                                scope.launch { selection.toggleGroup(month) }
-                            }) { Text(if (monthSelection.allSelected) "Deselect all" else "Select all${if (monthSelection.selectedCount > 0) " · ${monthSelection.selectedCount}/${monthSelection.totalCount}" else ""}") }
+            // Photos timeline
+            Column(Modifier.fillMaxSize()) {
+                if (selectionMode) {
+                    GallerySelectionToolbar(selection) { selection.clear(); selectionMode = false }
+                }
+                // Permission prompt only shown when no access at all
+                if (!mediaAccess.any) {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                    ) {
+                        Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Icon(Icons.Default.PhotoLibrary, null, Modifier.size(20.dp))
+                            Text("Grant library access to see device photos.", style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                            TextButton(onClick = {
+                                permission.launch(when {
+                                    Build.VERSION.SDK_INT >= 34 -> arrayOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
+                                    Build.VERSION.SDK_INT >= 33 -> arrayOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO)
+                                    else -> arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+                                })
+                            }) { Text("Allow access") }
                         }
                     }
-                    items(items, key = { it.key }) { item ->
-                        DisposableEffect(item.deviceUri) { onDispose { item.deviceUri?.let(selection::releaseItemState) } }
-                        val selectedFlow = remember(item.deviceUri) { item.deviceUri?.let(selection::itemState) }
-                        val selected by (selectedFlow?.collectAsStateWithLifecycle() ?: remember { mutableStateOf(false) })
-                        val thumbnailFlow = remember(item.cloud?.key) { item.cloud?.let { vm.thumbnailState(it.key) } }
-                        val thumbnail by (thumbnailFlow?.collectAsStateWithLifecycle() ?: remember { mutableStateOf(VaultViewModel.ThumbnailUiState()) })
-                        Box(Modifier.aspectRatio(1f).background(MaterialTheme.colorScheme.surfaceContainer).combinedClickable(
-                            onClick = {
-                                if (selectionMode) item.deviceUri?.let { uri ->
-                                    selection.toggle(uri)
-                                } else viewer = item
-                            },
-                            onLongClick = { item.deviceUri?.let { uri -> selectionMode = true; selection.toggle(uri) } }
-                        )) {
-                            val image = item.deviceUri ?: thumbnail.path
-                            val thumbnailError = thumbnail.error
-                            val painter = image?.let { rememberAsyncImagePainter(it) }
-                            val imageState = if (painter != null) painter.state.collectAsState().value else null
-                            if (painter != null) Image(painter, item.name, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-                            else Icon(if (item.isVideo) Icons.Default.Videocam else Icons.Default.Image, null, Modifier.align(Alignment.Center).size(32.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                            if (thumbnailError != null || imageState is AsyncImagePainter.State.Error) {
-                                Surface(Modifier.align(Alignment.TopEnd).padding(4.dp), color = MaterialTheme.colorScheme.errorContainer.copy(alpha = .96f), shape = RoundedCornerShape(6.dp)) {
-                                    Row(Modifier.padding(start = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                                        Icon(Icons.Default.BrokenImage, "Preview unavailable", Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onErrorContainer)
-                                        Text("Preview error", Modifier.padding(start = 3.dp).widthIn(max = 52.dp), style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onErrorContainer, maxLines = 1)
-                                        IconButton(onClick = { item.cloud?.let(vm::retryThumbnail) ?: vm.loadDevicePhotos() }, modifier = Modifier.size(32.dp)) {
-                                            Icon(Icons.Default.Refresh, "Retry preview", Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onErrorContainer)
+                }
+                if (gallery.isEmpty()) {
+                    EmptyState(Icons.Default.PhotoLibrary, "No photos to show",
+                        if (!mediaAccess.any) "Allow photo library access to see your device photos." else "No photos or videos found.",
+                        Modifier.weight(1f), action = {
+                        if (auth.step != AuthStep.READY) OutlinedButton(onClick = onConnect) { Text("Connect Telegram") }
+                    })
+                } else {
+                    Row(Modifier.weight(1f)) {
+                        LazyVerticalGrid(state = gridState, modifier = Modifier.weight(1f), columns = GridCells.Adaptive(110.dp), contentPadding = PaddingValues(start = 3.dp, end = 3.dp, bottom = 96.dp), horizontalArrangement = Arrangement.spacedBy(3.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            gallerySections.forEach { (month, items) ->
+                                item(span = { GridItemSpan(maxLineSpan) }, key = "month:$month") {
+                                    val monthSelection by selection.groupState(month).collectAsStateWithLifecycle()
+                                    Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 12.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                                        Text(month, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                                        if (selectionMode && monthSelection.totalCount > 0) TextButton(onClick = { scope.launch { selection.toggleGroup(month) } }) { Text(if (monthSelection.allSelected) "Deselect all" else "Select all${if (monthSelection.selectedCount > 0) " · ${monthSelection.selectedCount}/${monthSelection.totalCount}" else ""}") }
+                                    }
+                                }
+                                items(items, key = { it.key }) { item ->
+                                    DisposableEffect(item.deviceUri) { onDispose { item.deviceUri?.let(selection::releaseItemState) } }
+                                    val selectedFlow = remember(item.deviceUri) { item.deviceUri?.let(selection::itemState) }
+                                    val selected by (selectedFlow?.collectAsStateWithLifecycle() ?: remember { mutableStateOf(false) })
+                                    val thumbnailFlow = remember(item.cloud?.key) { item.cloud?.let { vm.thumbnailState(it.key) } }
+                                    val thumbnail by (thumbnailFlow?.collectAsStateWithLifecycle() ?: remember { mutableStateOf(VaultViewModel.ThumbnailUiState()) })
+                                    Box(Modifier.aspectRatio(1f).background(MaterialTheme.colorScheme.surfaceContainer).combinedClickable(
+                                        onClick = {
+                                            if (selectionMode) item.deviceUri?.let { uri -> selection.toggle(uri) }
+                                            else viewer = item
+                                        },
+                                        onLongClick = { item.deviceUri?.let { uri -> selectionMode = true; selection.toggle(uri) } }
+                                    )) {
+                                        val image = item.deviceUri ?: thumbnail.path
+                                        val thumbnailError = thumbnail.error
+                                        val painter = image?.let { rememberAsyncImagePainter(it) }
+                                        val imageState = if (painter != null) painter.state.collectAsState().value else null
+                                        if (painter != null) Image(painter, item.name, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                                        else Icon(if (item.isVideo) Icons.Default.Videocam else Icons.Default.Image, null, Modifier.align(Alignment.Center).size(32.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        if (thumbnailError != null || imageState is AsyncImagePainter.State.Error) {
+                                            Surface(Modifier.align(Alignment.TopEnd).padding(4.dp), color = MaterialTheme.colorScheme.errorContainer.copy(alpha = .96f), shape = RoundedCornerShape(6.dp)) {
+                                                Row(Modifier.padding(start = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                                    Icon(Icons.Default.BrokenImage, "Preview unavailable", Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onErrorContainer)
+                                                    Text("Preview error", Modifier.padding(start = 3.dp).widthIn(max = 52.dp), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onErrorContainer, maxLines = 1)
+                                                    IconButton(onClick = { item.cloud?.let(vm::retryThumbnail) ?: vm.loadDevicePhotos() }, modifier = Modifier.size(32.dp)) { Icon(Icons.Default.Refresh, "Retry preview", Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onErrorContainer) }
+                                                }
+                                            }
+                                        }
+                                        Surface(Modifier.align(Alignment.BottomStart).padding(4.dp), color = MaterialTheme.colorScheme.surface.copy(alpha = .94f), shape = RoundedCornerShape(4.dp)) {
+                                            Row(Modifier.padding(4.dp), horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically) {
+                                                if (item.deviceUri != null) Icon(Icons.Default.PhoneAndroid, if (item.cloud != null) "On device" else item.status, Modifier.size(14.dp))
+                                                if (item.cloud != null) Icon(Icons.Default.CloudDone, if (item.deviceUri != null) "Verified cloud backup" else "Stored in cloud", Modifier.size(14.dp))
+                                                if (item.isVideo) Icon(Icons.Default.PlayArrow, "Video", Modifier.size(14.dp))
+                                            }
+                                        }
+                                        if (selected) {
+                                            Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.primary.copy(alpha = .22f)))
+                                            Surface(Modifier.align(Alignment.TopEnd).padding(7.dp), shape = RoundedCornerShape(50), color = MaterialTheme.colorScheme.primary) { Icon(Icons.Default.Check, "Selected", Modifier.padding(4.dp).size(18.dp), tint = MaterialTheme.colorScheme.onPrimary) }
                                         }
                                     }
                                 }
                             }
-                            Surface(Modifier.align(Alignment.BottomStart).padding(4.dp), color = MaterialTheme.colorScheme.surface.copy(alpha = .94f), shape = RoundedCornerShape(4.dp)) {
-                                Row(Modifier.padding(4.dp), horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically) {
-                                    if (item.deviceUri != null) Icon(Icons.Default.PhoneAndroid,
-                                        if (item.cloud != null) "On device" else item.status, Modifier.size(14.dp))
-                                    if (item.cloud != null) Icon(Icons.Default.CloudDone,
-                                        if (item.deviceUri != null) "Verified cloud backup" else "Stored in cloud", Modifier.size(14.dp))
-                                    if (item.isVideo) Icon(Icons.Default.PlayArrow, "Video", Modifier.size(14.dp))
-                                }
-                            }
-                            if (selected) {
-                                Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.primary.copy(alpha = .22f)))
-                                Surface(Modifier.align(Alignment.TopEnd).padding(7.dp), shape = RoundedCornerShape(50), color = MaterialTheme.colorScheme.primary) {
-                                    Icon(Icons.Default.Check, "Selected", Modifier.padding(4.dp).size(18.dp), tint = MaterialTheme.colorScheme.onPrimary)
+                        }
+                        GalleryScrollbar(gridState, Modifier.fillMaxHeight().width(16.dp).padding(vertical = 4.dp))
+                    }
+                }
+                if (selectionMode) GalleryFreeSpaceButton(selection, vm.freeSpace) {
+                    scope.launch { vm.scanFreeUpSpace(selection.selectedPhotos()); showFreeSpaceReview = true }
+                }
+            }
+        }
+
+        // Floating Photos/Collections navigation bar
+        if (!selectionMode) {
+            val navBarInsets = WindowInsets.navigationBars.asPaddingValues()
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = maxOf(navBarInsets.calculateBottomPadding(), 8.dp) + 8.dp, start = 16.dp, end = 16.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    tonalElevation = 8.dp,
+                    shadowElevation = 6.dp,
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        listOf("Photos" to Icons.Default.PhotoLibrary, "Collections" to Icons.Default.FolderSpecial).forEachIndexed { index, (label, icon) ->
+                            val selected = photosTab == index
+                            Surface(
+                                onClick = { photosTab = index },
+                                shape = RoundedCornerShape(50),
+                                color = if (selected) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent,
+                                contentColor = if (selected) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.height(40.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Icon(icon, null, Modifier.size(18.dp))
+                                    Text(label, style = MaterialTheme.typography.labelLarge, fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal)
                                 }
                             }
                         }
                     }
                 }
             }
-            GalleryScrollbar(gridState, Modifier.fillMaxHeight().width(16.dp).padding(vertical = 4.dp))
-            }
-        }
-        if (selectionMode) GalleryFreeSpaceButton(selection, vm.freeSpace) {
-            scope.launch { vm.scanFreeUpSpace(selection.selectedPhotos()); showFreeSpaceReview = true }
         }
     }
+
     GalleryFreeSpaceReview(vm, showFreeSpaceReview) { showFreeSpaceReview = false }
     viewer?.let { selected ->
         val initial = gallery.indexOfFirst { it.key == selected.key }.coerceAtLeast(0)
         PhotoViewer(gallery, initial, vm, onDismiss = { viewer = null }, onDownload = { file -> viewer = null; onCloudFile(file) }, onBackup = { uri -> viewer = null; vm.upload(listOf(uri.toUri())) })
     }
 }
+
 
 @Composable
 private fun GallerySelectionToolbar(selection: GallerySelectionModel, onCancel: () -> Unit) {

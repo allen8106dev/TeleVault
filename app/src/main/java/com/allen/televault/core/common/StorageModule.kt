@@ -17,7 +17,7 @@ import javax.inject.Singleton
 object StorageModule {
     @Provides @Singleton fun database(@ApplicationContext context: Context): VaultDatabase =
         Room.databaseBuilder(context, VaultDatabase::class.java, "televault.db")
-            .addMigrations(VaultDatabase.MIGRATION_1_2, VaultDatabase.MIGRATION_2_3, VaultDatabase.MIGRATION_3_4, VaultDatabase.MIGRATION_4_5, VaultDatabase.MIGRATION_5_6).build()
+            .addMigrations(VaultDatabase.MIGRATION_1_2, VaultDatabase.MIGRATION_2_3, VaultDatabase.MIGRATION_3_4, VaultDatabase.MIGRATION_4_5, VaultDatabase.MIGRATION_5_6, VaultDatabase.MIGRATION_6_7).build()
     @Provides fun dao(database: VaultDatabase): VaultDao = database.dao()
     @Provides @Singleton fun provider(real: TelegramStorageProvider): CloudStorageProvider = real
 }

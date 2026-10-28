@@ -2,6 +2,23 @@
 
 Updated: 2026-10-28, Asia/Calcutta.
 
+## Release version update (2026-10-28): app versionName is **1.3** and versionCode is **4**
+
+## Navigation and Photos Collections Upgrade (2026-10-28)
+
+- **Navigation Drawer**: Replaced bottom navigation bar with a smooth left-sliding ModalNavigationDrawer triggered by a hamburger button in the top-left corner of the main app bar. Drawer contains destinations: Photos, Files, Backup, and Settings.
+- **Account Profile Button**: Preserved the Telegram profile photo / account initials button in the top-right corner intact.
+- **Floating Navigation Bar**: Added a rounded, compact floating pill navigation bar near the bottom of the Photos screen (accounting for navigation bar insets) to toggle between **Photos** (timeline gallery) and **Collections**.
+- **Collections Screen**: Moved All, Cloud, and Device filter access into Collections cards, preserving exact filtering semantics. Added full album management grid.
+- **Fully Functional Albums**:
+  - Room Database upgraded from version 6 to version 7 (MIGRATION_6_7) with AlbumEntity and AlbumItemEntity tables.
+  - Full CRUD operations: Create album, rename album, delete album, add items (from gallery or within album), remove individual items.
+  - Safe deletion rules: Deleting an album or removing an item never deletes local files, Telegram messages, or Room cloud file index records.
+  - Album cover image dynamically tracks the first item or designated cover key.
+- **Device-Library Access Button**: Replaced permanent button on Photos screen with a contextual banner that displays only when access permissions have not yet been granted (!mediaAccess.any), preserving permission request flow without cluttering configured libraries.
+- **Scrolling Smoothness**: Removed dynamic top chips and permanent permission button that caused layout shifts during gallery scrolling.
+- **Verification**: :app:assembleDebug, :app:testDebugUnitTest (including new AlbumTest), and schema export (version 7) passed successfully. Debug APK built at pp/build/outputs/apk/debug/app-debug.apk.
+
 ## Account panel implementation (2026-10-28)
 
 - Implemented Google Photos-inspired circular profile button in the top-right corner of the Photos screen top bar, loading the authenticated Telegram profile photo or falling back gracefully to account initials or default account icon.

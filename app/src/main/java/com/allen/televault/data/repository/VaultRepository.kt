@@ -236,6 +236,53 @@ class VaultRepository @Inject constructor(
     fun storageStats(account: Long, chat: Long): Flow<CloudStorageStats> = if (account == 0L || chat == 0L) flowOf(CloudStorageStats(0, 0L)) else dao.observeStorageStats(account, chat)
     fun folders(account: Long, chat: Long) = dao.observeFolders(account, chat)
     fun transfers(account: Long) = dao.observeTransfers(account)
+
+    // --- Albums ---
+    fun albumsWithCount(account: Long): Flow<List<AlbumWithCount>> =
+        if (account == 0L) flowOf(emptyList()) else dao.observeAlbumsWithCount(account)
+
+    fun albumItems(albumId: String): Flow<List<AlbumItemEntity>> =
+        dao.observeAlbumItems(albumId)
+
+    suspend fun createAlbum(account: Long, rawName: String, initialItems: List<AlbumItemEntity> = emptyList()): String = withContext(Dispatchers.IO) {
+        val name = rawName.trim().takeIf { it.isNotBlank() } ?: "Untitled Album"
+        val albumId = UUID.randomUUID().toString()
+        val now = System.currentTimeMillis()
+        val coverKey = initialItems.firstOrNull()?.mediaKey
+        dao.insertAlbum(AlbumEntity(albumId, account, name, now, coverKey))
+        if (initialItems.isNotEmpty()) {
+            dao.insertAlbumItems(initialItems.map { it.copy(albumId = albumId) })
+        }
+        albumId
+    }
+
+    suspend fun renameAlbum(account: Long, albumId: String, rawName: String) = withContext(Dispatchers.IO) {
+        val name = rawName.trim().takeIf { it.isNotBlank() } ?: "Untitled Album"
+        dao.renameAlbum(account, albumId, name)
+    }
+
+    suspend fun deleteAlbum(account: Long, albumId: String) = withContext(Dispatchers.IO) {
+        dao.deleteAlbum(account, albumId)
+    }
+
+    suspend fun addItemsToAlbum(account: Long, albumId: String, items: List<AlbumItemEntity>) = withContext(Dispatchers.IO) {
+        if (items.isEmpty()) return@withContext
+        dao.insertAlbumItems(items.map { it.copy(albumId = albumId) })
+        val album = dao.album(account, albumId)
+        if (album != null && album.coverMediaKey == null) {
+            dao.updateAlbumCover(account, albumId, items.first().mediaKey)
+        }
+    }
+
+    suspend fun removeItemsFromAlbum(account: Long, albumId: String, mediaKeys: List<String>) = withContext(Dispatchers.IO) {
+        if (mediaKeys.isEmpty()) return@withContext
+        dao.removeAlbumItems(albumId, mediaKeys)
+        val album = dao.album(account, albumId)
+        if (album != null && album.coverMediaKey in mediaKeys) {
+            val remaining = dao.albumItems(albumId)
+            dao.updateAlbumCover(account, albumId, remaining.firstOrNull()?.mediaKey)
+        }
+    }
     fun galleryTransfers(account: Long, chat: Long, sourceUris: List<String>): Flow<List<GalleryTransferRecord>> =
         if (account == 0L || chat == 0L || sourceUris.isEmpty()) flowOf(emptyList())
         else dao.observeGalleryTransfers(account, chat, sourceUris.distinct().take(500))

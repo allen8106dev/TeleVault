@@ -60,6 +60,37 @@ data class BackupRecordEntity(@PrimaryKey val id: String, val accountId: Long, v
 @Entity(tableName = "app_metadata")
 data class AppMetadataEntity(@PrimaryKey val key: String, val value: String)
 
+@Entity(tableName = "albums", indices = [Index("accountId"), Index(value = ["accountId", "name"])])
+data class AlbumEntity(
+    @PrimaryKey val id: String,
+    val accountId: Long,
+    val name: String,
+    val createdAt: Long,
+    val coverMediaKey: String? = null,
+)
+
+@Entity(
+    tableName = "album_items",
+    indices = [
+        Index("albumId"),
+        Index(value = ["albumId", "mediaKey"], unique = true),
+        Index("mediaKey"),
+    ]
+)
+data class AlbumItemEntity(
+    @PrimaryKey val id: String,
+    val albumId: String,
+    val mediaKey: String,
+    val deviceUri: String? = null,
+    val cloudKey: String? = null,
+    val addedAt: Long = System.currentTimeMillis(),
+)
+
+data class AlbumWithCount(
+    @Embedded val album: AlbumEntity,
+    @ColumnInfo(name = "itemCount") val itemCount: Int,
+)
+
 @Dao
 interface VaultDao {
     @Insert(onConflict = OnConflictStrategy.IGNORE) suspend fun insertCandidate(candidate: BackupCandidateEntity): Long
@@ -187,9 +218,55 @@ interface VaultDao {
         file.sha256?.let { backup(BackupRecordEntity(entity.key, file.accountId, file.chatId, it, entity.key, System.currentTimeMillis())) }
         completeUpload(transferId, entity.key)
     }
+
+    // --- Albums ---
+    @Query("SELECT a.*, (SELECT COUNT(*) FROM album_items i WHERE i.albumId = a.id) AS itemCount FROM albums a WHERE a.accountId = :account ORDER BY a.createdAt DESC")
+    fun observeAlbumsWithCount(account: Long): Flow<List<AlbumWithCount>>
+
+    @Query("SELECT * FROM albums WHERE accountId = :account ORDER BY createdAt DESC")
+    fun observeAlbums(account: Long): Flow<List<AlbumEntity>>
+
+    @Query("SELECT * FROM albums WHERE id = :id AND accountId = :account")
+    suspend fun album(account: Long, id: String): AlbumEntity?
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertAlbum(album: AlbumEntity)
+
+    @Upsert
+    suspend fun upsertAlbum(album: AlbumEntity)
+
+    @Query("UPDATE albums SET name = :name WHERE id = :id AND accountId = :account")
+    suspend fun renameAlbum(account: Long, id: String, name: String)
+
+    @Query("UPDATE albums SET coverMediaKey = :coverKey WHERE id = :id AND accountId = :account")
+    suspend fun updateAlbumCover(account: Long, id: String, coverKey: String?)
+
+    @Query("DELETE FROM album_items WHERE albumId = :id")
+    suspend fun deleteAlbumItemsForAlbum(id: String)
+
+    @Query("DELETE FROM albums WHERE id = :id AND accountId = :account")
+    suspend fun deleteAlbumRecord(account: Long, id: String)
+
+    @Transaction
+    suspend fun deleteAlbum(account: Long, id: String) {
+        deleteAlbumItemsForAlbum(id)
+        deleteAlbumRecord(account, id)
+    }
+
+    @Query("SELECT * FROM album_items WHERE albumId = :albumId ORDER BY addedAt DESC")
+    fun observeAlbumItems(albumId: String): Flow<List<AlbumItemEntity>>
+
+    @Query("SELECT * FROM album_items WHERE albumId = :albumId ORDER BY addedAt DESC")
+    suspend fun albumItems(albumId: String): List<AlbumItemEntity>
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertAlbumItems(items: List<AlbumItemEntity>): List<Long>
+
+    @Query("DELETE FROM album_items WHERE albumId = :albumId AND mediaKey IN (:mediaKeys)")
+    suspend fun removeAlbumItems(albumId: String, mediaKeys: List<String>)
 }
 
-@Database(entities = [CloudFileEntity::class, FolderEntity::class, ManagedFolderEntity::class, TransferEntity::class, BackupRecordEntity::class, AppMetadataEntity::class, BackupCandidateEntity::class], version = 6, exportSchema = true)
+@Database(entities = [CloudFileEntity::class, FolderEntity::class, ManagedFolderEntity::class, TransferEntity::class, BackupRecordEntity::class, AppMetadataEntity::class, BackupCandidateEntity::class, AlbumEntity::class, AlbumItemEntity::class], version = 7, exportSchema = true)
 abstract class VaultDatabase : RoomDatabase() {
     abstract fun dao(): VaultDao
     companion object {
@@ -225,6 +302,18 @@ abstract class VaultDatabase : RoomDatabase() {
             override fun migrate(db: SupportSQLiteDatabase) {
                 // Targeted gallery association lookup is indexed by account, destination and local URI.
                 db.execSQL("CREATE INDEX IF NOT EXISTS index_transfers_accountId_chatId_sourceUri ON transfers (accountId, chatId, sourceUri)")
+            }
+        }
+        val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("CREATE TABLE IF NOT EXISTS albums (id TEXT NOT NULL PRIMARY KEY, accountId INTEGER NOT NULL, name TEXT NOT NULL, createdAt INTEGER NOT NULL, coverMediaKey TEXT)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_albums_accountId ON albums (accountId)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_albums_accountId_name ON albums (accountId, name)")
+
+                db.execSQL("CREATE TABLE IF NOT EXISTS album_items (id TEXT NOT NULL PRIMARY KEY, albumId TEXT NOT NULL, mediaKey TEXT NOT NULL, deviceUri TEXT, cloudKey TEXT, addedAt INTEGER NOT NULL)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_album_items_albumId ON album_items (albumId)")
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS index_album_items_albumId_mediaKey ON album_items (albumId, mediaKey)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_album_items_mediaKey ON album_items (mediaKey)")
             }
         }
     }

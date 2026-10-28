@@ -37,6 +37,8 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
     val transfers = auth.map { it.accountId }.distinctUntilChanged().flatMapLatest { repository.transfers(it) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+    val albums = auth.map { it.accountId }.distinctUntilChanged().flatMapLatest { repository.albumsWithCount(it) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
     val devicePhotos = MutableStateFlow<List<DevicePhoto>>(emptyList())
     data class FreeSpaceItem(val photo: DevicePhoto, val cloud: CloudFileEntity, val sha256: String)
     data class FreeSpaceState(
@@ -169,6 +171,12 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
     fun delete(file: CloudFileEntity) = action("Deleted from your Telegram storage.") { repository.delete(file) }
     fun createFolder(parentId: String?, name: String) = action("Folder created.") { repository.createFolder(parentId, name) }
     fun renameFolder(id: String, name: String) = action("Folder renamed.") { repository.renameFolder(id, name) }
+    fun albumItems(albumId: String): Flow<List<AlbumItemEntity>> = repository.albumItems(albumId)
+    fun createAlbum(name: String, items: List<AlbumItemEntity> = emptyList()) = action("Album created.") { repository.createAlbum(auth.value.accountId, name, items) }
+    fun renameAlbum(albumId: String, name: String) = action("Album renamed.") { repository.renameAlbum(auth.value.accountId, albumId, name) }
+    fun deleteAlbum(albumId: String) = action("Album deleted.") { repository.deleteAlbum(auth.value.accountId, albumId) }
+    fun addItemsToAlbum(albumId: String, items: List<AlbumItemEntity>) = action("Added to album.") { repository.addItemsToAlbum(auth.value.accountId, albumId, items) }
+    fun removeItemsFromAlbum(albumId: String, mediaKeys: List<String>) = action("Removed from album.") { repository.removeItemsFromAlbum(auth.value.accountId, albumId, mediaKeys) }
     fun moveFile(file: CloudFileEntity, folderId: String?) = action("File moved without uploading it again.") { repository.moveFile(file, folderId) }
     fun rebuild() = action("Cloud index rebuilt from verified message metadata.") { repository.rebuildIndex() }
     fun export(file: CloudFileEntity, uri: Uri) = action("Verified copy saved to your chosen location.") { repository.export(file, uri) }
