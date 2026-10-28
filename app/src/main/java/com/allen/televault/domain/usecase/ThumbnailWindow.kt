@@ -8,4 +8,8 @@ object ThumbnailWindow {
         val end = (lastVisible + radius.coerceAtLeast(0) + 1).coerceAtMost(keys.size)
         return keys.subList(start, end).distinct()
     }
+
+    /** Independent Photos/Albums consumers share one loader; an empty Photos window must not drop album keys. */
+    fun mergeConsumers(windows: Map<String, Collection<String>>): Set<String> =
+        windows.values.flatten().toSet()
 }

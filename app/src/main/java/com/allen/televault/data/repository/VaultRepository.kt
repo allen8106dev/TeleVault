@@ -265,13 +265,15 @@ class VaultRepository @Inject constructor(
         dao.deleteAlbum(account, albumId)
     }
 
-    suspend fun addItemsToAlbum(account: Long, albumId: String, items: List<AlbumItemEntity>) = withContext(Dispatchers.IO) {
-        if (items.isEmpty()) return@withContext
-        dao.insertAlbumItems(items.map { it.copy(albumId = albumId) })
+    suspend fun addItemsToAlbum(account: Long, albumId: String, items: List<AlbumItemEntity>): AlbumMembershipResult = withContext(Dispatchers.IO) {
+        if (items.isEmpty()) return@withContext AlbumMembershipResult(0, 0)
+        val inserted = dao.insertAlbumItems(items.map { it.copy(albumId = albumId) })
+        val added = inserted.count { it != -1L }
         val album = dao.album(account, albumId)
         if (album != null && album.coverMediaKey == null) {
             dao.updateAlbumCover(account, albumId, items.first().mediaKey)
         }
+        AlbumMembershipResult(added, items.size - added)
     }
 
     suspend fun removeItemsFromAlbum(account: Long, albumId: String, mediaKeys: List<String>) = withContext(Dispatchers.IO) {
@@ -283,6 +285,100 @@ class VaultRepository @Inject constructor(
             dao.updateAlbumCover(account, albumId, remaining.firstOrNull()?.mediaKey)
         }
     }
+
+    fun binnedMedia(account: Long): Flow<List<BinnedMediaEntity>> =
+        if (account == 0L) flowOf(emptyList()) else dao.observeBinnedMedia(account)
+
+    suspend fun moveToBin(account: Long, chat: Long, items: List<BinnedMediaEntity>): BinMoveResult = withContext(Dispatchers.IO) {
+        if (account == 0L || items.isEmpty()) return@withContext BinMoveResult(0, 0)
+        val scoped = items.map { it.copy(accountId = account, chatId = chat) }.distinctBy { it.mediaKey }
+        val inserted = dao.insertBinnedMedia(scoped)
+        val moved = inserted.count { it != -1L }
+        BinMoveResult(moved, scoped.size - moved)
+    }
+
+    suspend fun restoreFromBin(account: Long, mediaKeys: List<String>): BinRestoreResult = withContext(Dispatchers.IO) {
+        if (account == 0L || mediaKeys.isEmpty()) return@withContext BinRestoreResult(0, 0, 0)
+        val existing = dao.binnedMedia(account).filter { it.mediaKey in mediaKeys.toSet() }
+        mediaKeys.chunked(400).forEach { dao.deleteBinnedMedia(account, it) }
+        var missingLocal = 0
+        var missingCloud = 0
+        existing.forEach { item ->
+            if (item.deviceUri != null) {
+                val stillThere = runCatching {
+                    context.contentResolver.query(item.deviceUri.toUri(), arrayOf(MediaStore.MediaColumns._ID), null, null, null)?.use { it.moveToFirst() } == true
+                }.getOrDefault(false)
+                if (!stillThere) missingLocal++
+            }
+            if (item.cloudKey != null && dao.file(item.cloudKey) == null) missingCloud++
+        }
+        BinRestoreResult(existing.size, missingLocal, missingCloud)
+    }
+
+    suspend fun planPermanentDelete(
+        account: Long,
+        mediaKeys: List<String>,
+    ): PermanentDeleteResult = withContext(Dispatchers.IO) {
+        val wanted = mediaKeys.toSet()
+        val items = dao.binnedMedia(account).filter { it.mediaKey in wanted }
+
+        val albumCloudRefCounts = mutableMapOf<String, Int>()
+        val binnedCloudRefCounts = mutableMapOf<Pair<String, String>, Int>()
+
+        items.mapNotNull { it.cloudKey }
+            .distinct()
+            .forEach { cloudKey ->
+                albumCloudRefCounts[cloudKey] =
+                    dao.albumMediaKeysForCloud(cloudKey).count { it !in wanted }
+
+                items.filter { it.cloudKey == cloudKey }.forEach { item ->
+                    binnedCloudRefCounts[cloudKey to item.mediaKey] =
+                        dao.binnedMediaKeysForCloud(account, cloudKey)
+                            .count { it != item.mediaKey && it !in wanted }
+                }
+            }
+
+        val plan = BinPolicy.planPermanentDelete(
+            items = items,
+            albumCloudRefCounts = albumCloudRefCounts,
+            binnedCloudRefCounts = binnedCloudRefCounts,
+        )
+
+        val cloudFiles = plan.deleteCloudKeys.mapNotNull { dao.file(it) }
+
+        PermanentDeleteResult(
+            localUris = plan.deleteLocalUris,
+            cloudFiles = cloudFiles,
+            preservedCloud = plan.preserveCloudKeys.size,
+            mediaKeys = plan.mediaKeys,
+        )
+    }
+
+    suspend fun finishPermanentDelete(account: Long, result: PermanentDeleteResult, deleteCloud: Boolean) = operationGate.withPermit {
+        result.mediaKeys.chunked(400).forEach { keys ->
+            dao.removeAlbumItemsByMediaKeys(keys)
+            dao.deleteBinnedMedia(account, keys)
+        }
+        if (deleteCloud) {
+            for (file in result.cloudFiles) {
+                if (provider.currentAccountId() != file.accountId) continue
+                if (dao.binnedMediaKeysForCloud(account, file.key).isNotEmpty()) continue
+                if (dao.albumMediaKeysForCloud(file.key).isNotEmpty()) continue
+                provider.delete(file.model())
+                dao.deleteFile(file.key)
+            }
+        }
+    }
+
+    suspend fun queueDownloads(files: List<CloudFileEntity>): Int {
+        var queued = 0
+        files.distinctBy { it.key }.forEach {
+            queueDownload(it)
+            queued++
+        }
+        return queued
+    }
+
     fun galleryTransfers(account: Long, chat: Long, sourceUris: List<String>): Flow<List<GalleryTransferRecord>> =
         if (account == 0L || chat == 0L || sourceUris.isEmpty()) flowOf(emptyList())
         else dao.observeGalleryTransfers(account, chat, sourceUris.distinct().take(500))

@@ -161,7 +161,7 @@ class VaultDatabaseTest {
             close()
         }
         val migrated = Room.databaseBuilder(InstrumentationRegistry.getInstrumentation().targetContext, VaultDatabase::class.java, name)
-            .addMigrations(VaultDatabase.MIGRATION_2_3, VaultDatabase.MIGRATION_3_4, VaultDatabase.MIGRATION_4_5, VaultDatabase.MIGRATION_5_6).build()
+            .addMigrations(VaultDatabase.MIGRATION_2_3, VaultDatabase.MIGRATION_3_4, VaultDatabase.MIGRATION_4_5, VaultDatabase.MIGRATION_5_6, VaultDatabase.MIGRATION_6_7, VaultDatabase.MIGRATION_7_8).build()
         try {
             val record = migrated.dao().observeFiles(7, -100).first().single()
             assertEquals("legacy-id", record.id)
@@ -184,7 +184,7 @@ class VaultDatabaseTest {
             close()
         }
         val migrated = Room.databaseBuilder(InstrumentationRegistry.getInstrumentation().targetContext, VaultDatabase::class.java, name)
-            .addMigrations(VaultDatabase.MIGRATION_1_2, VaultDatabase.MIGRATION_2_3, VaultDatabase.MIGRATION_3_4, VaultDatabase.MIGRATION_4_5, VaultDatabase.MIGRATION_5_6).build()
+            .addMigrations(VaultDatabase.MIGRATION_1_2, VaultDatabase.MIGRATION_2_3, VaultDatabase.MIGRATION_3_4, VaultDatabase.MIGRATION_4_5, VaultDatabase.MIGRATION_5_6, VaultDatabase.MIGRATION_6_7, VaultDatabase.MIGRATION_7_8).build()
         try {
             assertEquals("COMPLETED", migrated.dao().transfer("legacy-candidate")?.state)
             assertEquals(0L, migrated.dao().candidate("legacy-candidate")?.generationModified)
@@ -193,6 +193,32 @@ class VaultDatabaseTest {
             records.use { assertTrue(it.moveToFirst()); assertEquals(1, it.getInt(0)) }
             val index = migrated.openHelper.readableDatabase.query("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'index_backup_candidates_accountId_chatId_sourceUri'")
             index.use { assertTrue(it.moveToFirst()) }
+        } finally {
+            migrated.close()
+            InstrumentationRegistry.getInstrumentation().targetContext.deleteDatabase(name)
+        }
+    }
+
+    @Test fun binMigrationPreservesAlbumsAndDoesNotExpireEntries() = runBlocking {
+        val name = "vault-bin-migration-${UUID.randomUUID()}"
+        val helper = MigrationTestHelper(InstrumentationRegistry.getInstrumentation(), VaultDatabase::class.java)
+        helper.createDatabase(name, 7).apply {
+            execSQL("INSERT INTO albums (id, accountId, name, createdAt, coverMediaKey) VALUES ('album-1', 7, 'Trip', 100, 'media-1')")
+            execSQL("INSERT INTO album_items (id, albumId, mediaKey, deviceUri, cloudKey, addedAt) VALUES ('item-1', 'album-1', 'media-1', 'content://media/1', '7:-100:123', 100)")
+            execSQL("""INSERT INTO cloud_files (`key`, id, accountId, chatId, messageId, telegramFileId, name, mimeType, size, createdAt, uploadedAt, sha256, folder, localPath, indexGeneration) VALUES ('7:-100:123', 'file-1', 7, -100, 123, 9, 'Photo.jpg', 'image/jpeg', 42, 100, 200, NULL, '', NULL, 'old')""")
+            close()
+        }
+        val migrated = Room.databaseBuilder(InstrumentationRegistry.getInstrumentation().targetContext, VaultDatabase::class.java, name)
+            .addMigrations(VaultDatabase.MIGRATION_7_8).build()
+        try {
+            assertEquals("Trip", migrated.dao().album(7, "album-1")?.name)
+            assertEquals(1, migrated.dao().albumItems("album-1").size)
+            assertEquals("file-1", migrated.dao().observeFiles(7, -100).first().single().id)
+            assertTrue(migrated.dao().binnedMedia(7).isEmpty())
+            migrated.dao().insertBinnedMedia(listOf(BinnedMediaEntity("bin-1", 7, -100, "media-1", "content://media/1", "7:-100:123", "Photo.jpg", "image/jpeg", 42, 100, false, 200)))
+            assertEquals(1, migrated.dao().binnedMedia(7).size)
+            migrated.dao().pruneGeneration(7, -100, "new")
+            assertEquals(1, migrated.dao().binnedMedia(7).size)
         } finally {
             migrated.close()
             InstrumentationRegistry.getInstrumentation().targetContext.deleteDatabase(name)

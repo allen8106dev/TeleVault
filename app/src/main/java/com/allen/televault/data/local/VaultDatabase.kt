@@ -91,6 +91,30 @@ data class AlbumWithCount(
     @ColumnInfo(name = "itemCount") val itemCount: Int,
 )
 
+@Entity(
+    tableName = "binned_media",
+    indices = [
+        Index("accountId"),
+        Index(value = ["accountId", "mediaKey"], unique = true),
+        Index("cloudKey"),
+        Index("deviceUri"),
+    ]
+)
+data class BinnedMediaEntity(
+    @PrimaryKey val id: String,
+    val accountId: Long,
+    val chatId: Long,
+    val mediaKey: String,
+    val deviceUri: String? = null,
+    val cloudKey: String? = null,
+    val name: String,
+    val mimeType: String,
+    val size: Long,
+    val createdAt: Long,
+    val isVideo: Boolean,
+    val binnedAt: Long = System.currentTimeMillis(),
+)
+
 @Dao
 interface VaultDao {
     @Insert(onConflict = OnConflictStrategy.IGNORE) suspend fun insertCandidate(candidate: BackupCandidateEntity): Long
@@ -264,9 +288,34 @@ interface VaultDao {
 
     @Query("DELETE FROM album_items WHERE albumId = :albumId AND mediaKey IN (:mediaKeys)")
     suspend fun removeAlbumItems(albumId: String, mediaKeys: List<String>)
+
+    @Query("DELETE FROM album_items WHERE mediaKey IN (:mediaKeys)")
+    suspend fun removeAlbumItemsByMediaKeys(mediaKeys: List<String>)
+
+    @Query("SELECT mediaKey FROM album_items WHERE cloudKey = :cloudKey")
+    suspend fun albumMediaKeysForCloud(cloudKey: String): List<String>
+
+    // --- Bin ---
+    @Query("SELECT * FROM binned_media WHERE accountId = :account ORDER BY binnedAt DESC")
+    fun observeBinnedMedia(account: Long): Flow<List<BinnedMediaEntity>>
+
+    @Query("SELECT * FROM binned_media WHERE accountId = :account ORDER BY binnedAt DESC")
+    suspend fun binnedMedia(account: Long): List<BinnedMediaEntity>
+
+    @Query("SELECT * FROM binned_media WHERE accountId = :account AND mediaKey = :mediaKey LIMIT 1")
+    suspend fun binnedItem(account: Long, mediaKey: String): BinnedMediaEntity?
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertBinnedMedia(items: List<BinnedMediaEntity>): List<Long>
+
+    @Query("DELETE FROM binned_media WHERE accountId = :account AND mediaKey IN (:mediaKeys)")
+    suspend fun deleteBinnedMedia(account: Long, mediaKeys: List<String>)
+
+    @Query("SELECT mediaKey FROM binned_media WHERE accountId = :account AND cloudKey = :cloudKey")
+    suspend fun binnedMediaKeysForCloud(account: Long, cloudKey: String): List<String>
 }
 
-@Database(entities = [CloudFileEntity::class, FolderEntity::class, ManagedFolderEntity::class, TransferEntity::class, BackupRecordEntity::class, AppMetadataEntity::class, BackupCandidateEntity::class, AlbumEntity::class, AlbumItemEntity::class], version = 7, exportSchema = true)
+@Database(entities = [CloudFileEntity::class, FolderEntity::class, ManagedFolderEntity::class, TransferEntity::class, BackupRecordEntity::class, AppMetadataEntity::class, BackupCandidateEntity::class, AlbumEntity::class, AlbumItemEntity::class, BinnedMediaEntity::class], version = 8, exportSchema = true)
 abstract class VaultDatabase : RoomDatabase() {
     abstract fun dao(): VaultDao
     companion object {
@@ -314,6 +363,15 @@ abstract class VaultDatabase : RoomDatabase() {
                 db.execSQL("CREATE INDEX IF NOT EXISTS index_album_items_albumId ON album_items (albumId)")
                 db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS index_album_items_albumId_mediaKey ON album_items (albumId, mediaKey)")
                 db.execSQL("CREATE INDEX IF NOT EXISTS index_album_items_mediaKey ON album_items (mediaKey)")
+            }
+        }
+        val MIGRATION_7_8 = object : Migration(7, 8) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("CREATE TABLE IF NOT EXISTS binned_media (id TEXT NOT NULL PRIMARY KEY, accountId INTEGER NOT NULL, chatId INTEGER NOT NULL, mediaKey TEXT NOT NULL, deviceUri TEXT, cloudKey TEXT, name TEXT NOT NULL, mimeType TEXT NOT NULL, size INTEGER NOT NULL, createdAt INTEGER NOT NULL, isVideo INTEGER NOT NULL, binnedAt INTEGER NOT NULL)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_binned_media_accountId ON binned_media (accountId)")
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS index_binned_media_accountId_mediaKey ON binned_media (accountId, mediaKey)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_binned_media_cloudKey ON binned_media (cloudKey)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_binned_media_deviceUri ON binned_media (deviceUri)")
             }
         }
     }

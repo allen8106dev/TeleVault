@@ -39,6 +39,10 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
     val albums = auth.map { it.accountId }.distinctUntilChanged().flatMapLatest { repository.albumsWithCount(it) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+    val binnedMedia = auth.map { it.accountId }.distinctUntilChanged().flatMapLatest { repository.binnedMedia(it) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+    enum class MediaAction { AddToAlbum, FreeUpSpace, Bin, Download }
+    val highlightedMediaAction = MutableStateFlow<MediaAction?>(null)
     val devicePhotos = MutableStateFlow<List<DevicePhoto>>(emptyList())
     data class FreeSpaceItem(val photo: DevicePhoto, val cloud: CloudFileEntity, val sha256: String)
     data class FreeSpaceState(
@@ -99,6 +103,7 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
     private var mediaChangeRegistration: AutoCloseable? = null
     private val thumbnailJobs = mutableMapOf<String, Job>()
     private val thumbnailFallbackJobs = mutableSetOf<String>()
+    private val thumbnailWindows = mutableMapOf<String, Pair<List<CloudFileEntity>, Set<String>>>()
 
     init {
         mediaChangeRegistration = runCatching { media.observeChanges { mediaChangeVersion.incrementAndGet() } }.getOrNull()
@@ -175,7 +180,57 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
     fun createAlbum(name: String, items: List<AlbumItemEntity> = emptyList()) = action("Album created.") { repository.createAlbum(auth.value.accountId, name, items) }
     fun renameAlbum(albumId: String, name: String) = action("Album renamed.") { repository.renameAlbum(auth.value.accountId, albumId, name) }
     fun deleteAlbum(albumId: String) = action("Album deleted.") { repository.deleteAlbum(auth.value.accountId, albumId) }
-    fun addItemsToAlbum(albumId: String, items: List<AlbumItemEntity>) = action("Added to album.") { repository.addItemsToAlbum(auth.value.accountId, albumId, items) }
+    fun addItemsToAlbum(albumId: String, items: List<AlbumItemEntity>) = action {
+        val result = repository.addItemsToAlbum(auth.value.accountId, albumId, items)
+        message.value = when {
+            result.added == 0 && result.duplicates > 0 -> "Those items are already in the album."
+            result.duplicates > 0 -> "Added ${result.added} ${if (result.added == 1) "item" else "items"}. ${result.duplicates} already in the album were skipped."
+            result.added == 1 -> "Added 1 item to the album."
+            else -> "Added ${result.added} items to the album."
+        }
+    }
+    fun moveToBin(items: List<BinnedMediaEntity>) = action {
+        val result = repository.moveToBin(auth.value.accountId, destination.value?.id ?: 0L, items)
+        message.value = when {
+            result.moved == 0 -> "Those items are already in the Bin."
+            result.duplicates > 0 -> "Moved ${result.moved} to the Bin. ${result.duplicates} were already there."
+            result.moved == 1 -> "Moved 1 item to the Bin. It stays until you restore or permanently delete it."
+            else -> "Moved ${result.moved} items to the Bin. They stay until you restore or permanently delete them."
+        }
+    }
+    fun restoreFromBin(mediaKeys: List<String>) = action {
+        val result = repository.restoreFromBin(auth.value.accountId, mediaKeys)
+        val notes = buildList {
+            if (result.missingLocal > 0) add("${result.missingLocal} no longer have a local file")
+            if (result.missingCloud > 0) add("${result.missingCloud} no longer have a cloud record")
+        }
+        message.value = buildString {
+            append("Restored ${result.restored} ${if (result.restored == 1) "item" else "items"} to your library.")
+            if (notes.isNotEmpty()) append(" ${notes.joinToString("; ")}. Download or recover from Telegram if needed.")
+        }
+    }
+    suspend fun planPermanentDelete(mediaKeys: List<String>) = repository.planPermanentDelete(auth.value.accountId, mediaKeys)
+    fun finishPermanentDelete(result: PermanentDeleteResult, deleteCloud: Boolean, localApproved: Boolean) = action {
+        if (!localApproved && result.localUris.isNotEmpty()) {
+            message.value = "Android deletion was cancelled. Bin items were left unchanged."
+            return@action
+        }
+        repository.finishPermanentDelete(auth.value.accountId, result, deleteCloud)
+        loadDevicePhotos()
+        val cloudNote = when {
+            !deleteCloud -> "Telegram copies were kept."
+            result.preservedCloud > 0 && result.cloudFiles.isNotEmpty() -> "Deleted ${result.cloudFiles.size} Telegram ${if (result.cloudFiles.size == 1) "copy" else "copies"}; ${result.preservedCloud} shared cloud ${if (result.preservedCloud == 1) "copy was" else "copies were"} kept."
+            result.preservedCloud > 0 -> "${result.preservedCloud} shared Telegram ${if (result.preservedCloud == 1) "copy was" else "copies were"} kept."
+            result.cloudFiles.isNotEmpty() -> "Deleted ${result.cloudFiles.size} Telegram ${if (result.cloudFiles.size == 1) "copy" else "copies"}."
+            else -> "No Telegram copies were deleted."
+        }
+        message.value = "Permanently deleted ${result.mediaKeys.size} ${if (result.mediaKeys.size == 1) "item" else "items"}. $cloudNote"
+    }
+    fun downloadAll(files: List<CloudFileEntity>) = action {
+        val queued = repository.queueDownloads(files)
+        message.value = if (queued == 0) "Nothing new to download. Local copies are already available or queued."
+        else "$queued ${if (queued == 1) "download" else "downloads"} queued. Progress is shown in Files and Backup."
+    }
     fun removeItemsFromAlbum(albumId: String, mediaKeys: List<String>) = action("Removed from album.") { repository.removeItemsFromAlbum(auth.value.accountId, albumId, mediaKeys) }
     fun moveFile(file: CloudFileEntity, folderId: String?) = action("File moved without uploading it again.") { repository.moveFile(file, folderId) }
     fun rebuild() = action("Cloud index rebuilt from verified message metadata.") { repository.rebuildIndex() }
@@ -186,11 +241,18 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
     fun charging(value: Boolean) = action { preferences.charging(value) }
     fun refreshCache() { viewModelScope.launch { cacheBytes.value = repository.cacheBytes() } }
     fun thumbnailWindow(files: List<CloudFileEntity>, visibleKeys: Set<String> = emptySet()) {
-        val wanted = files.associateBy { it.key }
+        thumbnailWindow("photos", files, visibleKeys)
+    }
+
+    fun thumbnailWindow(consumer: String, files: List<CloudFileEntity>, visibleKeys: Set<String> = emptySet()) {
+        if (files.isEmpty()) thumbnailWindows.remove(consumer)
+        else thumbnailWindows[consumer] = files.distinctBy { it.key } to visibleKeys
+        val wanted = thumbnailWindows.values.flatMap { it.first }.associateBy { it.key }
+        val mergedVisible = thumbnailWindows.values.flatMap { it.second }.toSet()
         thumbnailJobs.keys.filter { it !in wanted }.forEach { key -> thumbnailJobs.remove(key)?.cancel(); thumbnailFallbackJobs.remove(key) }
         synchronized(thumbnailStates) { thumbnailStates.keys.retainAll(wanted.keys) }
         wanted.forEach { (key, file) ->
-            val wantsFallback = key in visibleKeys
+            val wantsFallback = key in mergedVisible
             if (key in thumbnailJobs && wantsFallback != (key in thumbnailFallbackJobs)) {
                 thumbnailJobs.remove(key)?.cancel()
                 thumbnailFallbackJobs.remove(key)
@@ -258,7 +320,7 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
     }
 
     fun scanFreeUpSpace(selectedItems: List<DevicePhoto>? = null) {
-        if (freeSpaceJob?.isActive == true) return
+        freeSpaceJob?.cancel()
         freeSpace.value = FreeSpaceState(scanning = true)
         freeSpaceJob = viewModelScope.launch {
             try {
@@ -328,10 +390,14 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
                     eligible = eligible.toList(), skipped = reasons.values.sum(), skipReasons = reasons.toMap(),
                     selectedUris = eligible.mapTo(linkedSetOf()) { it.photo.uri }, result = "Analysis complete.")
             } catch (cancelled: CancellationException) {
-                freeSpace.value = FreeSpaceState(result = "Scan cancelled. No files were changed.")
+                if (freeSpaceJob == coroutineContext[Job]) {
+                    freeSpace.value = FreeSpaceState(result = "Scan cancelled. No files were changed.")
+                }
                 throw cancelled
             } catch (error: Exception) {
-                freeSpace.value = FreeSpaceState(result = "Scan stopped safely: ${VaultRepository.friendlyError(error)}")
+                if (freeSpaceJob == coroutineContext[Job]) {
+                    freeSpace.value = FreeSpaceState(result = "Scan stopped safely: ${VaultRepository.friendlyError(error)}")
+                }
             }
         }
     }

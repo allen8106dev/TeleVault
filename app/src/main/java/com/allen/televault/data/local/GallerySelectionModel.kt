@@ -16,9 +16,22 @@ data class GalleryGroupSelection(val selectedCount: Int = 0, val totalCount: Int
     val allSelected: Boolean get() = totalCount > 0 && selectedCount == totalCount
 }
 
+/** Stable gallery selection identity. Keys are GalleryItem keys, never grid positions. */
+data class GallerySelectable(
+    val key: String,
+    val size: Long,
+    val createdAt: Long = 0,
+    val isVideo: Boolean = false,
+    val deviceUri: String? = null,
+    val cloudKey: String? = null,
+    val name: String = "",
+    val mimeType: String = "",
+)
+
 /** O(1) item selection with aggregate byte/count tracking; bulk operations touch only cached UI flows. */
 class GallerySelectionModel {
     private val lock = Any()
+    private var itemsByKey = emptyMap<String, GallerySelectable>()
     private var photosByUri = emptyMap<String, DevicePhoto>()
     private var groupByUri = emptyMap<String, String>()
     private var groupUris = emptyMap<String, Set<String>>()
@@ -41,43 +54,70 @@ class GallerySelectionModel {
     }
 
     suspend fun updateDataset(photos: List<DevicePhoto>, groupOf: (DevicePhoto) -> String) = withContext(Dispatchers.Default) {
+        val items = photos.map { photo ->
+            GallerySelectable(photo.uri, photo.size, photo.createdAt, photo.mimeType.startsWith("video/"), photo.uri, null, photo.name, photo.mimeType)
+        }
+        val photoMap = photos.associateBy { it.uri }
+        replaceDataset(items, photoMap) { selectable ->
+            photoMap[selectable.key]?.let(groupOf) ?: ""
+        }
+    }
+
+    suspend fun updateMedia(
+        items: List<GallerySelectable>,
+        photos: Map<String, DevicePhoto>,
+        groupOf: (GallerySelectable) -> String,
+    ) = withContext(Dispatchers.Default) {
+        replaceDataset(items, photos, groupOf)
+    }
+
+    private suspend fun replaceDataset(
+        items: List<GallerySelectable>,
+        photos: Map<String, DevicePhoto>,
+        groupOf: (GallerySelectable) -> String,
+    ) {
         val context = currentCoroutineContext()
         synchronized(lock) {
-            val items = photos.mapIndexed { index, photo ->
-                if (index % 256 == 0) context.ensureActive()
-                groupOf(photo) to photo
+            if (items.isEmpty() && selected.isNotEmpty() && itemsByKey.isNotEmpty()) {
+                // A transient empty snapshot must not wipe an active selection.
+                return
             }
-            photosByUri = items.associate { it.second.uri to it.second }
-            groupUris = items.groupBy({ it.first }, { it.second.uri }).mapValues { (_, uris) -> uris.toSet() }
-            groupByUri = items.associate { it.second.uri to it.first }
-            selected.retainAll(photosByUri.keys)
+            val grouped = items.mapIndexed { index, item ->
+                if (index % 256 == 0) context.ensureActive()
+                groupOf(item) to item
+            }
+            itemsByKey = grouped.associate { it.second.key to it.second }
+            photosByUri = photos
+            groupUris = grouped.groupBy({ it.first }, { it.second.key }).mapValues { (_, keys) -> keys.toSet() }
+            groupByUri = grouped.associate { it.second.key to it.first }
+            selected.retainAll(itemsByKey.keys)
             selectedByGroup = HashMap()
             selectedBytes = 0
-            selected.forEachIndexed { index, uri ->
-                if (index % 256 == 0) context.ensureActive()
-                photosByUri[uri]?.let { photo ->
-                    selectedBytes += photo.size.coerceAtLeast(0)
-                    val group = groupByUri[uri]
+            selected.forEachIndexed { index, key ->
+                if (index % 256 == 0) context?.ensureActive()
+                itemsByKey[key]?.let { item ->
+                    selectedBytes += item.size.coerceAtLeast(0)
+                    val group = groupByUri[key]
                     if (group != null) selectedByGroup[group] = (selectedByGroup[group] ?: 0) + 1
                 }
             }
-            itemFlows.keys.retainAll(photosByUri.keys)
+            itemFlows.keys.retainAll(itemsByKey.keys)
             groupFlows.keys.retainAll(groupUris.keys)
-            itemFlows.forEach { (uri, flow) -> flow.value = uri in selected }
+            itemFlows.forEach { (key, flow) -> flow.value = key in selected }
             groupFlows.forEach { (group, flow) -> flow.value = groupSnapshot(group) }
             publishSummary()
         }
     }
 
     fun toggle(uri: String) = synchronized(lock) {
-        val photo = photosByUri[uri] ?: return@synchronized
+        val item = itemsByKey[uri] ?: return@synchronized
         val group = groupByUri[uri]
         if (selected.add(uri)) {
-            selectedBytes += photo.size.coerceAtLeast(0)
+            selectedBytes += item.size.coerceAtLeast(0)
             if (group != null) selectedByGroup[group] = (selectedByGroup[group] ?: 0) + 1
         } else {
             selected.remove(uri)
-            selectedBytes = (selectedBytes - photo.size.coerceAtLeast(0)).coerceAtLeast(0)
+            selectedBytes = (selectedBytes - item.size.coerceAtLeast(0)).coerceAtLeast(0)
             if (group != null) selectedByGroup[group] = ((selectedByGroup[group] ?: 1) - 1).coerceAtLeast(0)
         }
         itemFlows[uri]?.value = uri in selected
@@ -93,10 +133,10 @@ class GallerySelectionModel {
             var count = selectedByGroup[group] ?: 0
             uris.forEachIndexed { index, uri ->
                 if (index % 256 == 0) context.ensureActive()
-                val photo = photosByUri[uri] ?: return@forEachIndexed
+                val item = itemsByKey[uri] ?: return@forEachIndexed
                 if (all) {
-                    if (selected.remove(uri)) { selectedBytes = (selectedBytes - photo.size.coerceAtLeast(0)).coerceAtLeast(0); count-- }
-                } else if (selected.add(uri)) { selectedBytes += photo.size.coerceAtLeast(0); count++ }
+                    if (selected.remove(uri)) { selectedBytes = (selectedBytes - item.size.coerceAtLeast(0)).coerceAtLeast(0); count-- }
+                } else if (selected.add(uri)) { selectedBytes += item.size.coerceAtLeast(0); count++ }
                 itemFlows[uri]?.value = uri in selected
             }
             selectedByGroup[group] = count
@@ -111,10 +151,10 @@ class GallerySelectionModel {
             if (_summary.value.allSelected) {
                 selected.clear(); selectedByGroup.clear(); selectedBytes = 0
             } else {
-                selected = HashSet(photosByUri.keys)
-                selectedBytes = photosByUri.values.withIndex().sumOf { (index, photo) ->
+                selected = HashSet(itemsByKey.keys)
+                selectedBytes = itemsByKey.values.withIndex().sumOf { (index, item) ->
                     if (index % 256 == 0) context.ensureActive()
-                    photo.size.coerceAtLeast(0)
+                    item.size.coerceAtLeast(0)
                 }
                 selectedByGroup = groupUris.mapValuesTo(HashMap()) { it.value.size }
             }
@@ -127,12 +167,31 @@ class GallerySelectionModel {
     suspend fun selectAll() = withContext(Dispatchers.Default) {
         val context = currentCoroutineContext()
         synchronized(lock) {
-            selected = HashSet(photosByUri.keys)
-            selectedBytes = photosByUri.values.withIndex().sumOf { (index, photo) ->
+            selected = HashSet(itemsByKey.keys)
+            selectedBytes = itemsByKey.values.withIndex().sumOf { (index, item) ->
                 if (index % 256 == 0) context.ensureActive()
-                photo.size.coerceAtLeast(0)
+                item.size.coerceAtLeast(0)
             }
             selectedByGroup = groupUris.mapValuesTo(HashMap()) { it.value.size }
+            itemFlows.forEach { (uri, flow) -> flow.value = uri in selected }
+            groupFlows.forEach { (group, flow) -> flow.value = groupSnapshot(group) }
+            publishSummary()
+        }
+    }
+
+    suspend fun selectKeys(keys: Collection<String>) = withContext(Dispatchers.Default) {
+        val context = currentCoroutineContext()
+        synchronized(lock) {
+            selected.clear(); selectedByGroup.clear(); selectedBytes = 0
+            keys.forEachIndexed { index, key ->
+                if (index % 256 == 0) context.ensureActive()
+                val item = itemsByKey[key] ?: return@forEachIndexed
+                if (selected.add(key)) {
+                    selectedBytes += item.size.coerceAtLeast(0)
+                    val group = groupByUri[key]
+                    if (group != null) selectedByGroup[group] = (selectedByGroup[group] ?: 0) + 1
+                }
+            }
             itemFlows.forEach { (uri, flow) -> flow.value = uri in selected }
             groupFlows.forEach { (group, flow) -> flow.value = groupSnapshot(group) }
             publishSummary()
@@ -158,9 +217,20 @@ class GallerySelectionModel {
     }
 
     suspend fun selectedPhotos(): List<DevicePhoto> = withContext(Dispatchers.Default) {
-        synchronized(lock) { selected.mapNotNull(photosByUri::get) }
+        synchronized(lock) {
+            selected.mapNotNull { key ->
+                val uri = itemsByKey[key]?.deviceUri ?: key
+                photosByUri[uri]
+            }
+        }
     }
 
+    suspend fun selectedItems(): List<GallerySelectable> = withContext(Dispatchers.Default) {
+        synchronized(lock) { selected.mapNotNull(itemsByKey::get) }
+    }
+
+    fun snapshotKeys(): Set<String> = synchronized(lock) { selected.toSet() }
+
     private fun groupSnapshot(group: String) = GalleryGroupSelection(selectedByGroup[group] ?: 0, groupUris[group]?.size ?: 0)
-    private fun publishSummary() { _summary.value = GallerySelectionSummary(selected.size, photosByUri.size, selectedBytes) }
+    private fun publishSummary() { _summary.value = GallerySelectionSummary(selected.size, itemsByKey.size, selectedBytes) }
 }

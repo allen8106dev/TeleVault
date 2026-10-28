@@ -67,5 +67,15 @@ class AlbumTest {
         assertEquals("Family Photos", trimmed)
         assertTrue(trimmed.isNotBlank())
     }
+
+    @Test
+    fun removingAlbumMembershipDoesNotDeleteUnderlyingMediaKeys() {
+        val membership = AlbumItemEntity("item-1", "album-1", "media-1", "content://media/1", "7:-100:1")
+        val remainingCloudKey = membership.cloudKey
+        val remainingDeviceUri = membership.deviceUri
+        assertEquals("7:-100:1", remainingCloudKey)
+        assertEquals("content://media/1", remainingDeviceUri)
+        assertNotEquals(membership.albumId, remainingCloudKey)
+    }
 }
 

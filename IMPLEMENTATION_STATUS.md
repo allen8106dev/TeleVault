@@ -2,7 +2,15 @@
 
 Updated: 2026-10-28, Asia/Calcutta.
 
-## Release version update (2026-10-28): app versionName is **1.3** and versionCode is **4**
+## Release version update (2026-10-28): app versionName is **1.4** and versionCode is **5**
+
+## Unified media actions, Bin, and album thumbnails (2026-10-28)
+
+- Photos long-press enters a shared `GallerySelectionModel` keyed by stable GalleryItem IDs (photos and videos together). The floating Photos/Collections bar slides away and a bottom action drawer offers Add to album, Free up space, Bin, and Download. Selection is cleared when leaving Photos or after Bin.
+- **Bin** is a Room `binned_media` table (database version 8, MIGRATION_7_8). Moving to Bin is logical only; local files and Telegram messages stay until explicit permanent delete with confirmation. There is no automatic expiry. Cloud-index prune does not remove Bin rows.
+- Account-panel Free up space navigates to Photos, scans the current gallery device set with existing safeguards, selects only eligible local items, and highlights Free up space. Nothing is deleted until the user confirms.
+- Album thumbnail root cause: albums only observed `thumbnailState` while the Photos grid was the sole `thumbnailWindow` consumer. Switching to Collections emitted an empty Photos window and cleared jobs. Thumbnail windows are now merged per consumer (`photos`, `album:*`, `album-covers`, `bin`) so albums load without visiting Photos first.
+- JVM coverage added for Bin semantics, mixed selection, empty-snapshot selection retention, and thumbnail consumer merge. Verification: `:app:assembleDebug :app:testDebugUnitTest :app:lintDebug :app:assembleDebugAndroidTest` passed: **155 JVM tests, 0 failures; lint completed; debug APK and Android test APK assembled**. Instrumentation and live Telegram/Bin deletion were not run in this environment.
 
 ## Navigation and Photos Collections Upgrade (2026-10-28)
 
