@@ -1,7 +1,7 @@
 package com.allen.televault
 
 import com.allen.televault.data.local.TransferEntity
-import com.allen.televault.domain.usecase.GalleryTransferSnapshot
+import com.allen.televault.data.local.GalleryTransferSnapshot
 import org.junit.Assert.assertEquals
 import org.junit.Test
 

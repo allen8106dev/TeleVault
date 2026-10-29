@@ -1,10 +1,28 @@
-package com.allen.televault.feature.home
+package com.allen.televault.feature.backup
 
-import com.allen.televault.data.local.TransferEntity
 import com.allen.televault.data.repository.BackupCooldown
 import com.allen.televault.domain.model.TransferState
 
 enum class BackupControlAction { PAUSE, RESUME }
+
+data class BackupTransferItem(
+    val id: String,
+    val accountId: Long,
+    val chatId: Long,
+    val direction: String,
+    val state: String,
+    val name: String,
+    val sourceUri: String,
+    val mimeType: String,
+    val totalBytes: Long,
+    val transferredBytes: Long,
+    val cloudKey: String?,
+    val sha256: String?,
+    val pendingMessageId: Long?,
+    val createdAt: Long,
+    val error: String?,
+    val originalCreatedAt: Long,
+)
 
 /** Pure presentation rules shared by the Backup screen and regression tests. */
 object BackupPresentation {
@@ -38,7 +56,7 @@ object BackupPresentation {
         }
     }
 
-    fun currentUpload(transfers: List<TransferEntity>): TransferEntity? = transfers.firstOrNull {
+    fun currentUpload(transfers: List<BackupTransferItem>): BackupTransferItem? = transfers.firstOrNull {
         it.direction == "UPLOAD" && it.state in setOf(
             TransferState.PREPARING.name,
             TransferState.UPLOADING.name,
@@ -46,13 +64,13 @@ object BackupPresentation {
         )
     }
 
-    fun currentFileLabel(transfer: TransferEntity): String = when (transfer.state) {
+    fun currentFileLabel(transfer: BackupTransferItem): String = when (transfer.state) {
         TransferState.PREPARING.name -> "Preparing: ${transfer.name}"
         TransferState.VERIFYING.name -> "Verifying: ${transfer.name}"
         else -> "Backing up: ${transfer.name}"
     }
 
-    fun currentFileProgress(transfer: TransferEntity): Float? =
+    fun currentFileProgress(transfer: BackupTransferItem): Float? =
         if (transfer.state == TransferState.UPLOADING.name && transfer.totalBytes > 0)
             (transfer.transferredBytes.toFloat() / transfer.totalBytes).coerceIn(0f, 1f)
         else null

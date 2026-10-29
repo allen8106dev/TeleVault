@@ -8,9 +8,11 @@ import com.allen.televault.data.local.*
 import com.allen.televault.data.preferences.*
 import com.allen.televault.data.repository.VaultRepository
 import com.allen.televault.data.repository.BackupRepository
+import com.allen.televault.data.repository.CollectionsRepository
 import com.allen.televault.data.repository.BackupPreview
+import com.allen.televault.feature.backup.BackupFeatureState
+import com.allen.televault.feature.photos.PhotosThumbnailState
 import com.allen.televault.domain.model.*
-import com.allen.televault.domain.usecase.GalleryTransferSnapshot
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.withPermit
@@ -22,8 +24,7 @@ import javax.inject.Inject
 @OptIn(ExperimentalCoroutinesApi::class)
 @HiltViewModel
 class VaultViewModel @Inject constructor(val repository: VaultRepository, private val preferences: VaultPreferences, private val media: DeviceMediaRepository,
-    private val backup: BackupRepository, private val savedStateHandle: SavedStateHandle) : ViewModel() {
-    data class AccountCooldownSnapshot(val accountId: Long, val raw: String?)
+    private val backup: BackupRepository, private val collections: CollectionsRepository, private val savedStateHandle: SavedStateHandle) : ViewModel() {
     val auth = repository.provider.auth
     val accountInfo = repository.provider.accountInfo
     val prefs = preferences.values.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
@@ -37,9 +38,9 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
     val transfers = auth.map { it.accountId }.distinctUntilChanged().flatMapLatest { repository.transfers(it) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
-    val albums = auth.map { it.accountId }.distinctUntilChanged().flatMapLatest { repository.albumsWithCount(it) }
+    val albums = auth.map { it.accountId }.distinctUntilChanged().flatMapLatest { collections.albumsWithCount(it) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
-    val binnedMedia = auth.map { it.accountId }.distinctUntilChanged().flatMapLatest { repository.binnedMedia(it) }
+    val binnedMedia = auth.map { it.accountId }.distinctUntilChanged().flatMapLatest { collections.binnedMedia(it) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
     enum class MediaAction { AddToAlbum, FreeUpSpace, Bin, Download }
     val highlightedMediaAction = MutableStateFlow<MediaAction?>(null)
@@ -73,26 +74,21 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
     val message = MutableStateFlow<String?>(null)
     val candidates = MutableStateFlow<List<Destination>>(emptyList())
     val cacheBytes = MutableStateFlow(0L)
-    val backupPrefs = backup.settings.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), BackupPreferences())
-    val backupCooldown = auth.map { it.accountId }.distinctUntilChanged().flatMapLatest { account ->
-        (if (account == 0L) flowOf(null) else backup.cooldown(account)).map { AccountCooldownSnapshot(account, it) }
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), AccountCooldownSnapshot(0L, null))
-    private val storageScope = combine(auth, destination) { a, d -> a.accountId to (d?.id ?: 0) }
-    val backupCounts = storageScope.flatMapLatest { (a, d) -> backup.counts(a, d) }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), BackupCounts())
-    val backupCandidates = storageScope.flatMapLatest { (a, d) -> backup.candidates(a, d) }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
-    val ambiguousBackupTransfers = storageScope.flatMapLatest { (a, d) -> backup.ambiguousTransfers(a, d) }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
-    val backupActivity = storageScope.flatMapLatest { (a, d) -> backup.activity(a, d) }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), "No backup scan yet")
-    val backupThroughput = backup.throughput.asStateFlow()
-    fun cooldownRemainingMillis(raw: String?) = backup.cooldownRemainingMillis(raw)
-    val lastIndex = storageScope.flatMapLatest { (a, d) -> backup.indexStatus(a, d) }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
-    val backupPreview = MutableStateFlow<BackupPreview?>(null)
+    private val backupFeature = BackupFeatureState(viewModelScope, auth, destination, backup, transfers)
+    val backupPrefs get() = backupFeature.preferences
+    val backupCooldown get() = backupFeature.cooldown
+    val backupCounts get() = backupFeature.counts
+    val ambiguousBackupTransfers get() = backupFeature.ambiguousTransfers
+    val backupTransfers get() = backupFeature.transferHistory
+    val backupActivity get() = backupFeature.activity
+    val backupThroughput get() = backupFeature.throughput
+    fun cooldownRemainingMillis(raw: String?) = backupFeature.cooldownRemainingMillis(raw)
+    val lastIndex get() = backupFeature.lastIndex
+    val backupPreview get() = backupFeature.preview
     val mediaAccess = MutableStateFlow(media.access())
     val viewing = MutableStateFlow(MediaViewState())
-    data class ThumbnailUiState(val path: String? = null, val error: String? = null)
-    private val thumbnailStates = mutableMapOf<String, MutableStateFlow<ThumbnailUiState>>()
-    fun thumbnailState(key: String): MutableStateFlow<ThumbnailUiState> = synchronized(thumbnailStates) {
-        thumbnailStates.getOrPut(key) { MutableStateFlow(ThumbnailUiState()) }
-    }
+    private val photosThumbnails = PhotosThumbnailState(viewModelScope, repository::thumbnail, VaultRepository::friendlyError)
+    fun thumbnailState(key: String) = photosThumbnails.state(key)
     private var viewerJob: Job? = null
     private var devicePhotosJob: Job? = null
     private var galleryIndexCheckpoint: MediaGenerationCheckpoint? = null
@@ -101,9 +97,6 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
     private val mediaChangeVersion = AtomicLong(0)
     private var indexedMediaChangeVersion: Long? = null
     private var mediaChangeRegistration: AutoCloseable? = null
-    private val thumbnailJobs = mutableMapOf<String, Job>()
-    private val thumbnailFallbackJobs = mutableSetOf<String>()
-    private val thumbnailWindows = mutableMapOf<String, Pair<List<CloudFileEntity>, Set<String>>>()
 
     init {
         mediaChangeRegistration = runCatching { media.observeChanges { mediaChangeVersion.incrementAndGet() } }.getOrNull()
@@ -183,12 +176,12 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
     fun delete(file: CloudFileEntity) = action("Deleted from your Telegram storage.") { repository.delete(file) }
     fun createFolder(parentId: String?, name: String) = action("Folder created.") { repository.createFolder(parentId, name) }
     fun renameFolder(id: String, name: String) = action("Folder renamed.") { repository.renameFolder(id, name) }
-    fun albumItems(albumId: String): Flow<List<AlbumItemEntity>> = repository.albumItems(albumId)
-    fun createAlbum(name: String, items: List<AlbumItemEntity> = emptyList()) = action("Album created.") { repository.createAlbum(auth.value.accountId, name, items) }
-    fun renameAlbum(albumId: String, name: String) = action("Album renamed.") { repository.renameAlbum(auth.value.accountId, albumId, name) }
-    fun deleteAlbum(albumId: String) = action("Album deleted.") { repository.deleteAlbum(auth.value.accountId, albumId) }
+    fun albumItems(albumId: String): Flow<List<AlbumItemEntity>> = collections.albumItems(albumId)
+    fun createAlbum(name: String, items: List<AlbumItemEntity> = emptyList()) = action("Album created.") { collections.createAlbum(auth.value.accountId, name, items) }
+    fun renameAlbum(albumId: String, name: String) = action("Album renamed.") { collections.renameAlbum(auth.value.accountId, albumId, name) }
+    fun deleteAlbum(albumId: String) = action("Album deleted.") { collections.deleteAlbum(auth.value.accountId, albumId) }
     fun addItemsToAlbum(albumId: String, items: List<AlbumItemEntity>) = action {
-        val result = repository.addItemsToAlbum(auth.value.accountId, albumId, items)
+        val result = collections.addItemsToAlbum(auth.value.accountId, albumId, items)
         message.value = when {
             result.added == 0 && result.duplicates > 0 -> "Those items are already in the album."
             result.duplicates > 0 -> "Added ${result.added} ${if (result.added == 1) "item" else "items"}. ${result.duplicates} already in the album were skipped."
@@ -197,7 +190,7 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
         }
     }
     fun moveToBin(items: List<BinnedMediaEntity>) = action {
-        val result = repository.moveToBin(auth.value.accountId, destination.value?.id ?: 0L, items)
+        val result = collections.moveToBin(auth.value.accountId, destination.value?.id ?: 0L, items)
         message.value = when {
             result.moved == 0 -> "Those items are already in the Bin."
             result.duplicates > 0 -> "Moved ${result.moved} to the Bin. ${result.duplicates} were already there."
@@ -206,7 +199,7 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
         }
     }
     fun restoreFromBin(mediaKeys: List<String>) = action {
-        val result = repository.restoreFromBin(auth.value.accountId, mediaKeys)
+        val result = collections.restoreFromBin(auth.value.accountId, mediaKeys)
         val notes = buildList {
             if (result.missingLocal > 0) add("${result.missingLocal} no longer have a local file")
             if (result.missingCloud > 0) add("${result.missingCloud} no longer have a cloud record")
@@ -216,7 +209,7 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
             if (notes.isNotEmpty()) append(" ${notes.joinToString("; ")}. Download or recover from Telegram if needed.")
         }
     }
-    suspend fun planPermanentDelete(mediaKeys: List<String>) = repository.planPermanentDelete(auth.value.accountId, mediaKeys)
+    suspend fun planPermanentDelete(mediaKeys: List<String>) = collections.planPermanentDelete(auth.value.accountId, mediaKeys)
     fun finishPermanentDelete(result: PermanentDeleteResult, deleteCloud: Boolean, localApproved: Boolean) = action {
         if (!localApproved && result.localUris.isNotEmpty()) {
             message.value = "Android deletion was cancelled. Bin items were left unchanged."
@@ -238,7 +231,7 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
         message.value = if (queued == 0) "Selected items are already downloaded and available on this device."
         else "$queued ${if (queued == 1) "download" else "downloads"} queued. Media will be saved to device storage."
     }
-    fun removeItemsFromAlbum(albumId: String, mediaKeys: List<String>) = action("Removed from album.") { repository.removeItemsFromAlbum(auth.value.accountId, albumId, mediaKeys) }
+    fun removeItemsFromAlbum(albumId: String, mediaKeys: List<String>) = action("Removed from album.") { collections.removeItemsFromAlbum(auth.value.accountId, albumId, mediaKeys) }
     fun moveFile(file: CloudFileEntity, folderId: String?) = action("File moved without uploading it again.") { repository.moveFile(file, folderId) }
     fun rebuild() = action("Cloud index rebuilt from verified message metadata.") { repository.rebuildIndex() }
     fun export(file: CloudFileEntity, uri: Uri) = action("Verified copy saved to your chosen location.") { repository.export(file, uri) }
@@ -247,50 +240,14 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
     fun wifi(value: Boolean) = action { preferences.wifi(value) }
     fun charging(value: Boolean) = action { preferences.charging(value) }
     fun refreshCache() { viewModelScope.launch { cacheBytes.value = repository.cacheBytes() } }
-    fun thumbnailWindow(files: List<CloudFileEntity>, visibleKeys: Set<String> = emptySet()) {
-        thumbnailWindow("photos", files, visibleKeys)
+    fun thumbnailWindow(files: List<CloudFileEntity>, visibleKeys: Set<String> = emptySet()) = photosThumbnails.window(files, visibleKeys)
+    fun thumbnailWindow(consumer: String, files: List<CloudFileEntity>, visibleKeys: Set<String> = emptySet()) = photosThumbnails.window(consumer, files, visibleKeys)
+    fun retryThumbnail(file: CloudFileEntity) = photosThumbnails.retry(file)
+    fun clearCache() = action("Preview cache cleared.") {
+        photosThumbnails.cancelAndReset()
+        repository.clearCache()
+        cacheBytes.value = repository.cacheBytes()
     }
-
-    fun thumbnailWindow(consumer: String, files: List<CloudFileEntity>, visibleKeys: Set<String> = emptySet()) {
-        if (files.isEmpty()) thumbnailWindows.remove(consumer)
-        else thumbnailWindows[consumer] = files.distinctBy { it.key } to visibleKeys
-        val wanted = thumbnailWindows.values.flatMap { it.first }.associateBy { it.key }
-        val mergedVisible = thumbnailWindows.values.flatMap { it.second }.toSet()
-        thumbnailJobs.keys.filter { it !in wanted }.forEach { key -> thumbnailJobs.remove(key)?.cancel(); thumbnailFallbackJobs.remove(key) }
-        synchronized(thumbnailStates) { thumbnailStates.keys.retainAll(wanted.keys) }
-        wanted.forEach { (key, file) ->
-            val wantsFallback = key in mergedVisible
-            if (key in thumbnailJobs && wantsFallback != (key in thumbnailFallbackJobs)) {
-                thumbnailJobs.remove(key)?.cancel()
-                thumbnailFallbackJobs.remove(key)
-            }
-            val current = thumbnailState(key).value
-            if (current.path != null || key in thumbnailJobs || current.error != null) return@forEach
-            queueThumbnail(file, wantsFallback)
-        }
-    }
-    private fun queueThumbnail(file: CloudFileEntity, allowFallback: Boolean) {
-        val key = file.key
-        if (allowFallback) thumbnailFallbackJobs.add(key) else thumbnailFallbackJobs.remove(key)
-        val job = viewModelScope.launch {
-            try {
-                val path = repository.thumbnail(file, allowFullFallback = allowFallback)
-                if (path != null) {
-                    thumbnailState(key).value = ThumbnailUiState(path = path.path)
-                }
-            } catch (cancelled: CancellationException) { throw cancelled }
-            catch (error: Exception) { thumbnailState(key).value = ThumbnailUiState(error = VaultRepository.friendlyError(error)) }
-            finally { if (thumbnailJobs[key] == coroutineContext[Job]) { thumbnailJobs.remove(key); thumbnailFallbackJobs.remove(key) } }
-        }
-        thumbnailJobs[key] = job
-    }
-    fun retryThumbnail(file: CloudFileEntity) {
-        thumbnailState(file.key).value = ThumbnailUiState()
-        thumbnailJobs.remove(file.key)?.cancel()
-        thumbnailFallbackJobs.remove(file.key)
-        queueThumbnail(file, allowFallback = true)
-    }
-    fun clearCache() = action("Preview cache cleared.") { thumbnailJobs.values.forEach(Job::cancel); thumbnailJobs.clear(); thumbnailFallbackJobs.clear(); synchronized(thumbnailStates) { thumbnailStates.values.forEach { it.value = ThumbnailUiState() }; thumbnailStates.clear() }; repository.clearCache(); cacheBytes.value = repository.cacheBytes() }
     fun loadDevicePhotos() {
         // Activity resume and the permission callback can arrive together. Keep one MediaStore
         // cursor traversal alive instead of launching duplicate scans of the same library.

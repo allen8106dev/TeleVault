@@ -2,8 +2,9 @@ package com.allen.televault
 
 import com.allen.televault.data.local.TransferEntity
 import com.allen.televault.data.repository.BackupCooldown
-import com.allen.televault.feature.home.BackupControlAction
-import com.allen.televault.feature.home.BackupPresentation
+import com.allen.televault.feature.backup.BackupControlAction
+import com.allen.televault.feature.backup.BackupPresentation
+import com.allen.televault.feature.backup.BackupTransferItem
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -58,8 +59,9 @@ class BackupPresentationTest {
         assertNull(BackupPresentation.currentFileProgress(upload("UPLOADING", transferred = 50, total = 0)))
     }
 
-    private fun upload(state: String, transferred: Long = 0, total: Long = 0) = TransferEntity(
+    private fun upload(state: String, transferred: Long = 0, total: Long = 0) = BackupTransferItem(
         id = state, accountId = 7, chatId = -100, direction = "UPLOAD", state = state, name = "IMG_42.jpg",
-        transferredBytes = transferred, totalBytes = total,
+        sourceUri = "", mimeType = "image/jpeg", transferredBytes = transferred, totalBytes = total,
+        cloudKey = null, sha256 = null, pendingMessageId = null, createdAt = 0, error = null, originalCreatedAt = 0,
     )
 }

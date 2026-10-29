@@ -4,22 +4,25 @@
 
 A calm Photos and Files experience backed by the user's own Telegram account, with separate Backup and Settings destinations. Intended for personal/family usability, with future provider extensibility. Free private-use Phase 1: no advertisements, analytics, payments, hosted service, bot backend, or automatic sharing. Independent from Telegram; its limits and terms apply.
 
-Primary navigation is Photos, Files, Backup, and Settings. Files is the cloud document browser with search, name/date/size sort, nested logical folders, SAF upload, transfer progress/retry, verified download, secure open, and verified export. Cloud images and videos open through the shared Photos viewer/player, which downloads and verifies the full original into the bounded temporary viewing cache before display/playback. A verified retained download can be reused; viewing alone does not create a permanent offline copy. Other document types retain the existing download/open/export workflow. Users can create folders, rename them, navigate the hierarchy, and move uploaded files without re-uploading. Cloud deletion and bulk operations remain unavailable. Explicitly downloaded originals stay in app-private storage; export creates a user-selected copy.
+Primary navigation is Photos, Files, Backup, and Settings. Files is the cloud document browser with search, name/date/size sort, nested logical folders, SAF upload, transfer progress/retry, verified download, secure open, and verified export. Cloud images and videos open through the shared Photos viewer/player, which downloads and verifies the full original into the bounded temporary viewing cache before display/playback. A verified retained download can be reused; viewing alone does not create a permanent offline copy. Explicit device downloads are saved through MediaStore on Android 10+ directly from the verified source and checked before completion, including a read-back of the published state; on API 26–28 the verified retained copy remains app-private and can be exported through SAF. Cache-backed saves keep the cache item leased until writing finishes. Download I/O errors identify the failing stage. The download save follow-up passes build, unit test, lint, and Android test APK assembly checks; phone behavior still requires retesting. Users can create folders, rename them, navigate the hierarchy, and move uploaded files without re-uploading. Cloud deletion and bulk operations remain unavailable.
 
 ## Current architecture
 
 Single Android app module; Kotlin, Compose Material 3, MVVM/StateFlow, Hilt, Room, DataStore, Navigation Compose, Coil, MediaStore/Photo Picker/SAF, and WorkManager.
 
-- `core/navigation`: app graph and current screen composables; move screen implementations into their feature packages as they grow.
+- `core/navigation`: app graph, onboarding, and app-wide empty state; feature screens live in their owning feature packages.
 - `core/common`: DI module; `core/security`: Android Keystore-wrapped TDLib database key.
-- `feature/home`: ViewModel and UI action/state coordination.
+- `feature/home`: compatibility ViewModel for app-wide destination/account state and cross-feature action serialization; feature state has been extracted where ownership can remain explicit.
+- `feature/backup`: backup screen, transfer-row presentation model, pure presentation rules, and account/destination-scoped `BackupFeatureState`.
+- `feature/photos`: shared thumbnail request windows, retry state, and photo-specific presentation.
+- `feature/photos`, `feature/files`, `feature/settings`: feature-owned screen implementations.
 - `feature/account`: Account panel overlay, profile button, backup controls, Room-backed storage statistics, and safe logout.
 - `domain/model`: provider-neutral cloud/auth/transfer models, transfer transition rules, validated versioned file captions.
 - `domain/repository`: `CloudStorageProvider` and `AuthenticationRepository` boundaries.
 - `domain/usecase`: recovery algorithm isolated for credential-free testing.
 - `data/local`: Room files, logical folder foundation, transfers, backup confirmations, application metadata, and bounded opt-in MediaStore loading.
 - `data/preferences`: DataStore onboarding, appearance, transfer constraints, per-account destination and creation intent.
-- `data/repository`: queue/staging/hash/duplicate/recovery orchestration and a WorkManager worker using Hilt entry points.
+- `data/repository`: cohesive cloud transfer queue/staging/hash/duplicate/recovery orchestration, plus `CloudDestinationRepository`, `CloudCatalogRepository`, `CloudFolderRepository`, `CloudIndexRepository`, `CollectionsRepository`, and `CloudMediaRepository`. These collaborators share the existing state, operation gate, and verified cache where needed.
 - `telegram/client`: official JNI JSON binding adapter, one update receiver, request correlation, auth state mapping, version/commit guard, and sanitized errors.
 - `telegram/storage`: private-channel validation, actual document sends, server acknowledgement, durable reference resolution, downloads, scan, and deletion.
 
@@ -46,6 +49,8 @@ Cloud media opens in the viewer and downloads to a private LRU cache before disp
 The Photos grid resolves Telegram document thumbnail metadata from each selected cloud message on demand, so thumbnail references remain recoverable after reinstall without Room schema changes. New image and video uploads attach a locally generated thumbnail using TDLib `inputThumbnail` (maximum 256 KiB); the gallery downloads Telegram thumbnail files up to 2 MiB. Visible items and six nearby entries are requested, with at most two in flight. The account-scoped thumbnail LRU is capped at 96 MiB and is cleared independently of original local media and Telegram cloud files. A missing/invalid image thumbnail can use an already cached, size/SHA-256 verified local original. For legacy visible images only, a verified full-file fallback is capped at 8 MiB per item and 16 MiB per process. Absent video thumbnails show a placeholder without downloading the original video.
 
 Cloud-only cells do not use persisted original paths as previews unless the bytes have passed size/SHA-256 verification. Transient thumbnail reads retry at most three times; Telegram flood waits use the existing account cooldown. When cached cloud metadata is stale, the app resolves the durable chat/message reference and updates that Room row in place, preserving backup history and retaining a local path only when its hash still matches. Photos exposes retryable preview and device-media load errors. Viewer and transfer-list download retries remain available; completion still requires verified bytes. Deleted/inaccessible Telegram messages and removed or permission-revoked local media need manual recovery. No individual existing phone error images have been diagnosed because no phone inspection was performed.
+
+The feature screen implementations are separated from the route host, local collection persistence is isolated in `CollectionsRepository`, backup screen state is grouped in `BackupFeatureState`, and thumbnail request state is grouped in `PhotosThumbnailState`. `CloudDestinationRepository`, `CloudCatalogRepository`, `CloudFolderRepository`, `CloudIndexRepository`, and `CloudMediaRepository` split destination lifecycle and cloud data responsibilities from `VaultRepository` while sharing its state, operation gate, and verified caches. `VaultViewModel` remains the compatibility facade for app-wide account/destination state and action serialization. The cohesive transfer lifecycle remains in `VaultRepository` because its staging, durable send marker, cancellation, reconciliation, verification, and scheduling must preserve one serialized path. Some screens still use Room entity models and are a gradual follow-up. The latest full check results are recorded under validation below. Instrumentation is packaged but not run without a device.
 
 ## Security and privacy requirements
 
@@ -91,4 +96,4 @@ Validation on 2026-10-29: debug assembly, all **163 JVM tests**, debug lint (**0
 
 ### Version 1.5 release state (2026-10-29)
 
-The Android package uses `versionName` 1.5 and `versionCode` 6. Settings > About renders `BuildConfig.VERSION_NAME`. Per the user's phone report, the recent media-viewer, device-count, album-thumbnail, and Free up space fixes are working. Download is a known open defect with the message “a file could not be read or written; check free space and try again”; diagnose and fix it before treating downloads as verified.
+The Android package uses `versionName` 1.5 and `versionCode` 6. Settings > About renders `BuildConfig.VERSION_NAME`. The user reports that the current app has been verified on device and is working as expected, including the previously reported download flow. This is user-reported device verification; the architecture refactor run packaged but did not execute connected instrumentation.

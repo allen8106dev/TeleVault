@@ -5,7 +5,7 @@ import com.allen.televault.feature.home.MediaViewPhase
 import com.allen.televault.feature.home.MediaViewState
 import com.allen.televault.feature.home.mediaViewProgressText
 import com.allen.televault.feature.home.supportsInAppMediaViewer
-import com.allen.televault.core.navigation.onDriveFileSelected
+import com.allen.televault.feature.files.onDriveFileSelected
 import org.junit.Assert.*
 import org.junit.Test
 

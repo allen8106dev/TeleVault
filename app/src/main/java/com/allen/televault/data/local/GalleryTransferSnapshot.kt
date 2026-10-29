@@ -1,7 +1,4 @@
-package com.allen.televault.domain.usecase
-
-import com.allen.televault.data.local.TransferEntity
-import com.allen.televault.data.local.GalleryTransferRecord
+package com.allen.televault.data.local
 
 /** Transfer fields that affect gallery badges, excluding high frequency byte progress. */
 object GalleryTransferSnapshot {

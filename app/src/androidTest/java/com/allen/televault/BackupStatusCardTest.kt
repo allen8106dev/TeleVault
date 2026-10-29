@@ -11,9 +11,9 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.foundation.layout.Column
-import com.allen.televault.core.navigation.BackupPauseResumeControl
-import com.allen.televault.core.navigation.BackupStatusSurface
-import com.allen.televault.feature.home.BackupControlAction
+import com.allen.televault.feature.backup.BackupPauseResumeControl
+import com.allen.televault.feature.backup.BackupStatusSurface
+import com.allen.televault.feature.backup.BackupControlAction
 import org.junit.Rule
 import org.junit.Test
 
