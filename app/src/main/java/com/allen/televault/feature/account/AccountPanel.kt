@@ -491,10 +491,8 @@ private fun BackupControlCard(
     cooldownRaw: String?,
     onNavigateToBackupSettings: () -> Unit,
 ) {
-    val isConfiguredForCurrentDestination = destinationId != null &&
-        auth.accountId != 0L &&
-        backupPrefs.account == auth.accountId &&
-        backupPrefs.chat == destinationId
+    val isConfiguredForCurrentDestination = BackupPresentation.configuredForCurrentStorage(backupPrefs, auth.accountId, destinationId)
+    val isEnabledForCurrentDestination = BackupPresentation.enabledForCurrentStorage(backupPrefs, auth.accountId, destinationId)
 
     val cooldownRemaining = vm.cooldownRemainingMillis(cooldownRaw)
     val isCooldownActive = BackupPresentation.cooldownVisible(
@@ -510,7 +508,8 @@ private fun BackupControlCard(
     }.joinToString(" and ")
 
     val statusText = when {
-        !backupPrefs.enabled -> "Off"
+        !isConfiguredForCurrentDestination -> "Set up for this storage"
+        !isEnabledForCurrentDestination -> "Off"
         backupPrefs.paused -> "Paused"
         isCooldownActive -> "Waiting for Telegram"
         counts.failed > 0 -> "Needs attention"
@@ -551,11 +550,15 @@ private fun BackupControlCard(
                 }
 
                 Switch(
-                    checked = backupPrefs.enabled,
+                    checked = isEnabledForCurrentDestination,
                     onCheckedChange = { enable ->
-                        if (!enable) {
+                        if (auth.step != com.allen.televault.domain.model.AuthStep.READY) {
+                            vm.message.value = "Connect Telegram before setting up automatic backup."
+                        } else if (destinationId == null) {
+                            vm.message.value = "Choose your private storage destination before setting up automatic backup."
+                        } else if (!enable && isEnabledForCurrentDestination) {
                             vm.disableBackup()
-                        } else {
+                        } else if (enable) {
                             if (isConfiguredForCurrentDestination) {
                                 vm.enableExistingBackup()
                             } else {
@@ -563,7 +566,7 @@ private fun BackupControlCard(
                             }
                         }
                     },
-                    enabled = !busy && auth.step == AuthStep.READY && destinationId != null,
+                    enabled = !busy,
                     modifier = Modifier.testTag("account_backup_switch"),
                 )
             }

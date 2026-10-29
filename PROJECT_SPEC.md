@@ -18,6 +18,10 @@ Single Android app module; Kotlin, Compose Material 3, MVVM/StateFlow, Hilt, Roo
 - `feature/photos`, `feature/files`, `feature/settings`: feature-owned screen implementations.
 - `feature/account`: Account panel overlay, profile button, backup controls, Room-backed storage statistics, and safe logout.
 - `domain/model`: provider-neutral cloud/auth/transfer models, transfer transition rules, validated versioned file captions.
+
+Telegram API credentials are entered on each installation in Settings > Account and encrypted at rest with Android Keystore. They are not APK build fields and are excluded from Android backup/device transfer.
+
+Automatic backup setup is scoped to the active Telegram account and selected destination. It requires cloud-index recovery and photo access; a blocked enable action reports the prerequisite and provides a recovery action where available. Background reliability and Telegram uploads require real-device validation.
 - `domain/repository`: `CloudStorageProvider` and `AuthenticationRepository` boundaries.
 - `domain/usecase`: recovery algorithm isolated for credential-free testing.
 - `data/local`: Room files, logical folder foundation, transfers, backup confirmations, application metadata, and bounded opt-in MediaStore loading.
@@ -94,6 +98,6 @@ Only MediaStore content URIs count as device-gallery copies. App-private retaine
 
 Validation on 2026-10-29: debug assembly, all **163 JVM tests**, debug lint (**0 errors, 26 warnings**), Android test APK assembly, and `verifyTdlibSources` passed. Instrumentation was packaged but not run.
 
-### Version 1.5 release state (2026-10-29)
+### Version 1.6 release state (2026-10-29)
 
-The Android package uses `versionName` 1.5 and `versionCode` 6. Settings > About renders `BuildConfig.VERSION_NAME`. The user reports that the current app has been verified on device and is working as expected, including the previously reported download flow. This is user-reported device verification; the architecture refactor run packaged but did not execute connected instrumentation.
+The Android package uses `versionName` 1.6 and `versionCode` 7. Settings > About and the navigation drawer render `BuildConfig.VERSION_NAME`. Per-install Telegram API setup and automatic-backup prerequisite feedback are implemented. Build, unit tests, lint, and Android-test APK packaging passed; these changes have not been verified through live Telegram or automatic-backup operation on a device.

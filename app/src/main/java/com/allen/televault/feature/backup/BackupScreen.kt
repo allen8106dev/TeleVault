@@ -52,7 +52,7 @@ import java.util.Locale
 internal fun BackupScreen(transfers: List<BackupTransferItem>, vm: VaultViewModel, auth: AuthState, destination: Destination?, busy: Boolean) {
     var failuresOnly by rememberSaveable { mutableStateOf(false) }
     val backup by vm.backupPrefs.collectAsStateWithLifecycle()
-    val automaticBackupIsCurrent = backup.enabled && backup.account == auth.accountId && backup.chat == destination?.id
+    val automaticBackupIsCurrent = BackupPresentation.enabledForCurrentStorage(backup, auth.accountId, destination?.id)
     LazyColumn(contentPadding = PaddingValues(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         item { BackupStatus(vm, transfers, busy) }
         if (automaticBackupIsCurrent) item {
@@ -110,7 +110,15 @@ private fun BackupControls(
     val notifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
     val notificationsAllowed = Build.VERSION.SDK_INT < 33 || ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
     val permissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
-        vm.loadDevicePhotos(); vm.previewBackup(videos, emptySet())
+        val imagePermission = if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_IMAGES else Manifest.permission.READ_EXTERNAL_STORAGE
+        val hasImageAccess = ContextCompat.checkSelfPermission(context, imagePermission) == PackageManager.PERMISSION_GRANTED ||
+            (Build.VERSION.SDK_INT >= 34 && ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) == PackageManager.PERMISSION_GRANTED)
+        if (!hasImageAccess) {
+            vm.message.value = "Allow photo access to review the initial automatic backup. You can choose selected photos in Android's permission dialog."
+        } else {
+            vm.loadDevicePhotos()
+            vm.previewBackup(videos, emptySet())
+        }
     }
     if (enabled) {
         ListItem(headlineContent = { Text("Automatic backup") }, supportingContent = { Text(if (backup.paused) "Paused" else "On") },
@@ -120,8 +128,22 @@ private fun BackupControls(
         }
     } else {
         ListItem(headlineContent = { Text("Automatic backup") }, supportingContent = { Text("Off") },
-            trailingContent = { Switch(checked = false, onCheckedChange = { setup = true }, enabled = !busy && auth.step == AuthStep.READY && destination != null && index != null) })
-        if (index == null) Text("Choose storage and finish cloud recovery before setup.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            trailingContent = { Switch(checked = false, onCheckedChange = {
+                when {
+                    auth.step != AuthStep.READY -> vm.message.value = "Connect Telegram before setting up automatic backup."
+                    destination == null -> vm.message.value = "Choose your private storage destination before setting up automatic backup."
+                    index == null -> vm.message.value = "Finish cloud recovery before setting up automatic backup. Use Rebuild cloud index below."
+                    else -> setup = true
+                }
+            }, enabled = !busy) })
+        if (index == null) {
+            Text("Choose storage and finish cloud recovery before setup.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (auth.step == AuthStep.READY && destination != null) {
+                OutlinedButton(onClick = vm::rebuild, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
+                    Icon(Icons.Default.Sync, null); Spacer(Modifier.width(8.dp)); Text("Rebuild cloud index")
+                }
+            }
+        }
     }
     if (Build.VERSION.SDK_INT >= 33 && !notificationsAllowed) {
         Text("Transfer notifications are off.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -199,7 +221,7 @@ private fun BackupStatus(vm: VaultViewModel, transfers: List<BackupTransferItem>
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var confirmAbsentTransfer by remember { mutableStateOf<BackupTransferItem?>(null) }
     var remainingMillis by remember(cooldown.accountId, cooldownRaw) { mutableStateOf(vm.cooldownRemainingMillis(cooldownRaw)) }
-    val enabled = backup.enabled && backup.account == auth.accountId && backup.chat == destination?.id
+    val enabled = BackupPresentation.enabledForCurrentStorage(backup, auth.accountId, destination?.id)
     val discovered = counts.eligible
     val completed = counts.completed.coerceAtMost(discovered)
     val progress = if (discovered > 0) completed.toFloat() / discovered else 0f

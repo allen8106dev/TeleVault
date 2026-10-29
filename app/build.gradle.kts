@@ -9,13 +9,7 @@ plugins {
     alias(libs.plugins.hilt)
 }
 
-val telegramProperties = Properties().apply {
-    val file = rootProject.file("telegram.properties")
-    if (file.exists()) file.inputStream().use { load(it) }
-}
 val tdlibProperties = Properties().apply { rootProject.file("docs/tdlib/tdlib.properties").inputStream().use { load(it) } }
-fun secret(name: String) = providers.environmentVariable(name).orNull
-    ?: telegramProperties.getProperty(name, "")
 fun quoted(value: String) = "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
 
 android {
@@ -28,10 +22,8 @@ android {
         applicationId = "com.allen.televault"
         minSdk = 26
         targetSdk = 37
-        versionCode = 6
-        versionName = "1.5"
-        buildConfigField("int", "TELEGRAM_API_ID", secret("TELEGRAM_API_ID").toIntOrNull()?.toString() ?: "0")
-        buildConfigField("String", "TELEGRAM_API_HASH", quoted(secret("TELEGRAM_API_HASH")))
+        versionCode = 7
+        versionName = "1.6"
         buildConfigField("String", "TDLIB_VERSION", quoted(tdlibProperties.getProperty("version")))
         buildConfigField("String", "TDLIB_COMMIT", quoted(tdlibProperties.getProperty("commit")))
 

@@ -10,6 +10,7 @@ import com.allen.televault.data.repository.VaultRepository
 import com.allen.televault.data.repository.BackupRepository
 import com.allen.televault.data.repository.CollectionsRepository
 import com.allen.televault.data.repository.BackupPreview
+import com.allen.televault.core.security.TelegramApiCredentialsStore
 import com.allen.televault.feature.backup.BackupFeatureState
 import com.allen.televault.feature.photos.PhotosThumbnailState
 import com.allen.televault.domain.model.*
@@ -24,7 +25,8 @@ import javax.inject.Inject
 @OptIn(ExperimentalCoroutinesApi::class)
 @HiltViewModel
 class VaultViewModel @Inject constructor(val repository: VaultRepository, private val preferences: VaultPreferences, private val media: DeviceMediaRepository,
-    private val backup: BackupRepository, private val collections: CollectionsRepository, private val savedStateHandle: SavedStateHandle) : ViewModel() {
+    private val backup: BackupRepository, private val collections: CollectionsRepository, private val savedStateHandle: SavedStateHandle,
+    private val telegramApiCredentials: TelegramApiCredentialsStore) : ViewModel() {
     val auth = repository.provider.auth
     val accountInfo = repository.provider.accountInfo
     val prefs = preferences.values.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
@@ -138,6 +140,17 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
     }
     fun completeOnboarding() = action { preferences.completeOnboarding() }
     fun connect() { repository.provider.start() }
+    fun configureTelegramApi(apiId: String, apiHash: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                telegramApiCredentials.save(apiId, apiHash)
+                repository.provider.start()
+                message.value = "Telegram API credentials saved securely on this device."
+            } catch (_: Exception) {
+                message.value = "Could not save these credentials. Check the API ID and 32-character hash and try again."
+            }
+        }
+    }
     fun authenticate(value: String) = action { repository.provider.submit(value) }
     fun cancelLogin() = action { repository.provider.cancelLogin() }
     fun logout() = action("Signed out. Your cloud files remain in Telegram.") { repository.logout() }

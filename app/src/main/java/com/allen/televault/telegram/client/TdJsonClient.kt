@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Build
 import com.allen.televault.BuildConfig
 import com.allen.televault.core.security.DatabaseKeyStore
+import com.allen.televault.core.security.TelegramApiCredentialsStore
 import com.allen.televault.domain.model.*
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.*
@@ -28,7 +29,8 @@ class TelegramException(val code: Int, retryAfterSeconds: Long? = null) : CloudO
 }, transient = code == 429 || code >= 500, retryAfterSeconds = retryAfterSeconds, rateLimited = code == 429)
 
 @Singleton
-class TdJsonClient @Inject constructor(@param:ApplicationContext private val context: Context, private val keys: DatabaseKeyStore) {
+class TdJsonClient @Inject constructor(@param:ApplicationContext private val context: Context, private val keys: DatabaseKeyStore,
+    private val apiCredentials: TelegramApiCredentialsStore) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val requests = ConcurrentHashMap<String, CompletableDeferred<JSONObject>>()
     private val sequence = AtomicLong()
@@ -38,6 +40,7 @@ class TdJsonClient @Inject constructor(@param:ApplicationContext private val con
     val accountInfo = mutableAccountInfo.asStateFlow()
     @Volatile private var profilePhotoFileId: Int = 0
     private var clientId = 0
+    @Volatile private var credentials: TelegramApiCredentialsStore.Credentials? = null
     private var receiveJob: Job? = null
     private val initializing = AtomicBoolean(false)
     val files = ConcurrentHashMap<Int, JSONObject>()
@@ -48,8 +51,9 @@ class TdJsonClient @Inject constructor(@param:ApplicationContext private val con
 
     @Synchronized fun start() {
         if (clientId != 0) return
-        if (BuildConfig.TELEGRAM_API_ID <= 0 || !BuildConfig.TELEGRAM_API_HASH.matches(Regex("[a-fA-F0-9]{32}"))) {
-            mutableAuth.value = AuthState(AuthStep.SETUP_REQUIRED, "Telegram API credentials are missing. Add your API ID and hash to telegram.properties, then rebuild. See README.md. Never paste credentials into chat.")
+        credentials = runCatching { apiCredentials.load() }.getOrNull()
+        if (credentials == null) {
+            mutableAuth.value = AuthState(AuthStep.SETUP_REQUIRED, "Add your Telegram API ID and hash in Settings to connect. Credentials are encrypted on this device and are not included in the app download.")
             return
         }
         try {
@@ -210,7 +214,8 @@ class TdJsonClient @Inject constructor(@param:ApplicationContext private val con
                     "files_directory" to File(context.noBackupFilesDir, "telegram/files").apply { mkdirs() }.path,
                     "database_encryption_key" to keys.key(), "use_file_database" to true,
                     "use_chat_info_database" to true, "use_message_database" to true, "use_secret_chats" to false,
-                    "api_id" to BuildConfig.TELEGRAM_API_ID, "api_hash" to BuildConfig.TELEGRAM_API_HASH,
+                    "api_id" to (credentials ?: error("Telegram API credentials are unavailable.")).apiId,
+                    "api_hash" to (credentials ?: error("Telegram API credentials are unavailable.")).apiHash,
                     "system_language_code" to "en", "device_model" to Build.MODEL,
                     "system_version" to Build.VERSION.RELEASE, "application_version" to BuildConfig.VERSION_NAME))
             } catch (_: Exception) { setupFailure() }
@@ -243,7 +248,7 @@ class TdJsonClient @Inject constructor(@param:ApplicationContext private val con
         }
     }
 
-    private fun setupFailure() { mutableAuth.value = AuthState(AuthStep.SETUP_REQUIRED, "TDLib initialization failed. Check local API configuration and the matching native build. Existing session data has been preserved.") }
+    private fun setupFailure() { mutableAuth.value = AuthState(AuthStep.SETUP_REQUIRED, "TDLib initialization failed. Check the Telegram API credentials in Settings and the matching native build. Existing session data has been preserved.") }
     suspend fun submit(value: String) {
         val request = when (auth.value.step) {
             AuthStep.PHONE -> { require(value.matches(Regex("\\+[1-9][0-9]{6,14}"))) { "Include the country code, beginning with +." }; td("setAuthenticationPhoneNumber", "phone_number" to value, "settings" to td("phoneNumberAuthenticationSettings")) }

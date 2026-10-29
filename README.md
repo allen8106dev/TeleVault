@@ -4,6 +4,8 @@ An independent Android app for browsing and backing up original files through yo
 
 **Current readiness:** the app includes TDLib 1.8.69 JSONJava native libraries built from the pinned official source for `arm64-v8a` and `x86_64`. Both are packaged in the APK. The x86_64 Android emulator loaded JNI successfully and confirmed the reported version and commit. The user reports that current device verification is complete and the app is working as expected, including the previously reported download issue. This is user-reported live verification; the automated instrumentation suite was packaged but not run for this change. There is no production mock backend or demo cloud data.
 
+Automatic backup setup requires Telegram connection, a selected private destination, completed cloud-index recovery, and photo access. If setup is unavailable, Backup explains the missing prerequisite and offers cloud-index rebuild when possible. This setup flow passed build/unit/lint/APK-packaging checks; live automatic backup behavior has not been verified on a device.
+
 Architecture boundaries and feature ownership are documented in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Screen implementations are grouped by feature; route wiring remains in `core/navigation`. Backup state, thumbnail request state, local album/Bin persistence, and cloud destination/catalog/folder/index/media operations now have focused owners. The cloud collaborators share the existing state, caches, and serialized operation gate where needed. `VaultViewModel` remains the compatibility facade for cross-feature actions and account coordination; the transfer pipeline and some UI Room models remain intentionally centralized to preserve their account-scoped recovery and serialization behavior.
 
 Architecture refactor validation on 2026-10-29: debug assembly, all **163 JVM tests**, lint (**0 errors, 26 warnings**), and Android test APK assembly passed. The user reports successful device verification; connected instrumentation was not run as part of this change.
@@ -48,12 +50,9 @@ Install `app/build/outputs/apk/debug/app-debug.apk` or run `app` from Android St
 
 Validation on 2026-10-29: `:app:assembleDebug`, `:app:testDebugUnitTest` (**163 tests, 0 failures**), `:app:lintDebug` (**0 errors, 26 warnings**), `:app:assembleDebugAndroidTest`, `verifyTdlibSources`, and `git diff --check` passed. Android instrumentation was packaged but not run. The user reports that device verification is successful. The debug APK is `app/build/outputs/apk/debug/app-debug.apk`.
 
-## Telegram API configuration — keep this local
+## Telegram API configuration
 
-1. Sign in at **https://my.telegram.org** and open **API development tools** to create your application: https://my.telegram.org/apps. Official instructions: https://core.telegram.org/api/obtaining_api_id.
-2. Copy `telegram.properties.example` to **`telegram.properties` in the project root**.
-3. Set `TELEGRAM_API_ID` and `TELEGRAM_API_HASH` in that local file. Environment variables with the same names override it.
-4. Rebuild the app. Do not paste credentials into chat, put them in Android resources, or commit the local file. API configuration is embedded in the installed app as required by Telegram, so APKs should also be shared thoughtfully; it is not an APK-proof secret store.
+On a fresh install, open **Settings > Account** and enter the Telegram API ID and hash from an application created at [my.telegram.org/apps](https://my.telegram.org/apps). Save securely and connect; no rebuild is needed. The values are encrypted with an Android Keystore key on that phone, excluded from Android backup/device transfer, and never included in the APK. Configure them again on each new phone. Do not paste credentials into chat or source control.
 
 ## TDLib native setup
 
@@ -99,8 +98,8 @@ Private app-retained download paths are no longer classified or counted as devic
 
 Validation on 2026-10-29: `:app:assembleDebug`, `:app:testDebugUnitTest` (**163 tests, 0 failures**), `:app:lintDebug` (**0 errors, 26 warnings**), `:app:assembleDebugAndroidTest`, and `verifyTdlibSources` passed. The user reports successful device verification of the current app; instrumentation was not run during this refactor. The debug APK is `app/build/outputs/apk/debug/app-debug.apk`.
 
-### Version 1.5 status (2026-10-29)
+### Version 1.6 status (2026-10-29)
 
-Android package version is 1.5 (versionCode 6); Settings > About displays `BuildConfig.VERSION_NAME`, so it shows the same version. The user reports that the current version, including the previously failing download flow, works on device. The version is already set to 1.5 in the Android package configuration; no separate UI string is needed.
+Android package version is 1.6 (versionCode 7); Settings > About and the navigation drawer display `BuildConfig.VERSION_NAME`. Per-install Telegram API credentials are entered in Settings > Account and stored encrypted with Android Keystore. Automatic-backup setup now explains missing prerequisites and offers cloud-index recovery when needed. Build, unit tests, lint, and Android-test APK packaging passed for these changes; live Telegram login and automatic backup were not verified on a device.
 
 The optional channel-ID input in Settings survives saved-state restoration. Null or invalid restored text is normalized to empty before it reaches Compose; no preference, database, Telegram session, or cloud data is modified.

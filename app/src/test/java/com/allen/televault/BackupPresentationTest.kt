@@ -9,6 +9,16 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class BackupPresentationTest {
+    @Test fun automaticBackupToggleIsScopedToTheCurrentAccountAndDestination() {
+        val configured = com.allen.televault.data.preferences.BackupPreferences(enabled = true, account = 7, chat = 70)
+        assertTrue(BackupPresentation.enabledForCurrentStorage(configured, 7, 70))
+        assertFalse(BackupPresentation.enabledForCurrentStorage(configured, 8, 70))
+        assertFalse(BackupPresentation.enabledForCurrentStorage(configured, 7, 71))
+        assertFalse(BackupPresentation.enabledForCurrentStorage(configured, 7, null))
+        assertFalse(BackupPresentation.enabledForCurrentStorage(configured.copy(enabled = false), 7, 70))
+        assertFalse(BackupPresentation.configuredForCurrentStorage(configured, 0, 70))
+    }
+
     @Test fun cooldownVisibilityRequiresCurrentAccountAndFuturePersistedDeadline() {
         val active = BackupCooldown.encode(60, wallNow = 1_000, elapsedNow = 5_000, bootCount = 1)
         assertTrue(BackupPresentation.cooldownVisible(7, 7, active, 60_000))

@@ -49,12 +49,7 @@ Both are ELF64 for the expected ABI, have SONAME `libtdjsonjava.so`, depend only
 
 `app/src/androidTest/java/com/allen/televault/TdlibNativeSmokeTest.kt` exercises native loading, checks the reported TDLib version/commit, and creates/closes a JSONJava client without a Telegram account. It passed on the isolated Android API 37 x86_64 emulator: the library loaded and the test reported no `UnsatisfiedLinkError` or JNI compatibility error. The full instrumented suite passed **8/8 tests**. This validates the x86_64 runtime path; the `arm64-v8a` library was verified by ELF inspection and APK packaging, but has not yet been exercised on an ARM device.
 
-To configure local credentials without sharing them:
-
-1. Create an app at [my.telegram.org/apps](https://my.telegram.org/apps) and obtain its API ID and API hash.
-2. Copy `telegram.properties.example` to `telegram.properties` in the project root (the latter is Git-ignored).
-3. Set `TELEGRAM_API_ID` and `TELEGRAM_API_HASH` in that file, or set environment variables with those names. Do not paste either value into chat or commit the local file.
-4. Rebuild/reinstall. The API values are compiled into the app as Telegram requires, so share APKs thoughtfully.
+To configure a fresh installation, create an application at [my.telegram.org/apps](https://my.telegram.org/apps), open **Settings > Account**, enter its API ID and API hash, and choose **Save securely and connect**. The app encrypts both values at rest using an Android Keystore key. They are excluded from Android cloud backup and device transfer, so enter them again on each phone. They are not compiled into the APK and no rebuild is needed. Do not paste either value into chat or commit it to source control.
 
 The user reports that login, upload, and download have succeeded. To validate recovery, use the same existing account, select the discovered private destination, confirm index reconstruction, and compare a downloaded test file's SHA-256 after clearing app data or reinstalling. This end-to-end reinstall check has not been completed. Do not test destructive operations against unrelated conversations or delete any user content.
 

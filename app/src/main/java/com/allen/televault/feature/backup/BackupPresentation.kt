@@ -1,5 +1,6 @@
 package com.allen.televault.feature.backup
 
+import com.allen.televault.data.preferences.BackupPreferences
 import com.allen.televault.data.repository.BackupCooldown
 import com.allen.televault.domain.model.TransferState
 
@@ -26,6 +27,12 @@ data class BackupTransferItem(
 
 /** Pure presentation rules shared by the Backup screen and regression tests. */
 object BackupPresentation {
+    fun configuredForCurrentStorage(backup: BackupPreferences, account: Long, chat: Long?): Boolean =
+        account != 0L && chat != null && backup.account == account && backup.chat == chat
+
+    fun enabledForCurrentStorage(backup: BackupPreferences, account: Long, chat: Long?): Boolean =
+        backup.enabled && configuredForCurrentStorage(backup, account, chat)
+
     fun cooldownVisible(
         stateAccount: Long,
         currentAccount: Long,
