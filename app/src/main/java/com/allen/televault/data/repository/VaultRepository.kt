@@ -41,6 +41,7 @@ class VaultRepository @Inject constructor(
     val provider: CloudStorageProvider,
     private val dao: VaultDao,
     private val preferences: VaultPreferences,
+    private val media: DeviceMediaRepository,
 ) {
     val destination = MutableStateFlow<Destination?>(null)
     private val operationGate = BoundedOperationGate(maxConcurrent = 1)
@@ -148,6 +149,34 @@ class VaultRepository @Inject constructor(
         if (retained != null) {
             check(provider.currentAccountId() == file.accountId)
             ready(retained)
+            return
+        }
+        // If the file was already saved to device storage as a content URI, serve it from there
+        // via the verified media cache instead of re-downloading from Telegram.
+        val savedLocalPath = dao.file(file.key)?.localPath
+        if (savedLocalPath?.startsWith("content://") == true) {
+            val budget = preferences.values.first().cacheMb * 1024L * 1024
+            mediaCache.use(file.model(), budget, fetch = {
+                operationGate.withPermit {
+                    check(provider.currentAccountId() == file.accountId)
+                    val tempFile = File(context.cacheDir, "tvview_${file.accountId}_${file.messageId}.tmp")
+                    verifying()
+                    val copied = runCatching {
+                        context.contentResolver.openInputStream(savedLocalPath.toUri())?.use { input ->
+                            tempFile.outputStream().use { out -> input.copyTo(out, 256 * 1024) }
+                        }
+                        VerifiedMediaCache.valid(tempFile, file.model())
+                    }.getOrDefault(false)
+                    if (copied) tempFile
+                    else {
+                        tempFile.delete()
+                        provider.download(file.model()) { progress(it) }.also { verifying() }
+                    }
+                }
+            }) { cached ->
+                check(provider.currentAccountId() == file.accountId)
+                ready(cached)
+            }
             return
         }
         val budget = preferences.values.first().cacheMb * 1024L * 1024
@@ -373,8 +402,10 @@ class VaultRepository @Inject constructor(
     suspend fun queueDownloads(files: List<CloudFileEntity>): Int {
         var queued = 0
         files.distinctBy { it.key }.forEach {
-            queueDownload(it)
-            queued++
+            if (!isLocallyAvailableAndValid(it)) {
+                queueDownload(it)
+                queued++
+            }
         }
         return queued
     }
@@ -551,7 +582,7 @@ class VaultRepository @Inject constructor(
     suspend fun queueDownload(file: CloudFileEntity) {
         check(provider.currentAccountId() == file.accountId)
         val current = dao.file(file.key) ?: file
-        if (verifiedRetainedDownload(current, current.localPath) != null) return
+        if (isLocallyAvailableAndValid(current)) return
         val existing = dao.downloadForFile(file.accountId, file.chatId, file.key)
         if (existing != null) {
             if (existing.state !in setOf(TransferState.FAILED.name, TransferState.CANCELLED.name, TransferState.COMPLETED.name)) return
@@ -717,6 +748,11 @@ class VaultRepository @Inject constructor(
                     val file = requireNotNull(dao.file(requireNotNull(transfer.cloudKey))) { "Rebuild the cloud index to locate this file." }
                     state(id, TransferState.DOWNLOADING)
                     val budget = preferences.values.first().cacheMb * 1024L * 1024
+                    if (isLocallyAvailableAndValid(file)) {
+                        state(id, TransferState.COMPLETED)
+                        clearUnknownCooldown(transfer.accountId)
+                        return@withContext
+                    }
                     var retained = verifiedRetainedDownload(file, dao.file(file.key)?.localPath)
                     if (retained == null && file.size <= budget) mediaCache.useIfPresent(file.model(), budget) { cached ->
                         retained = retainVerifiedDownload(file, cached)
@@ -733,7 +769,8 @@ class VaultRepository @Inject constructor(
                     ensureNotCancelled(id)
                     val verified = requireNotNull(retained)
                     require(verified.length() == file.size && hash(verified) == file.sha256) { "The retained download failed verification." }
-                    dao.localPath(file.key, verified.path)
+                    val savedUri = saveMediaToDeviceStorage(file, verified)
+                    dao.localPath(file.key, savedUri)
                     state(id, TransferState.COMPLETED)
                     clearUnknownCooldown(transfer.accountId)
                 }
@@ -847,10 +884,189 @@ class VaultRepository @Inject constructor(
         "downloads/${file.accountId}_${file.chatId}_${file.messageId}/${safeName(file.name)}")
 
     private suspend fun verifiedRetainedDownload(file: CloudFileEntity, path: String?): File? {
-        val candidate = path?.let(::File) ?: return null
-        return candidate.takeIf {
-            it.canonicalFile == retainedDownload(file).canonicalFile && VerifiedMediaCache.valid(it, file.model())
+        val candidate = path?.takeIf { !it.startsWith("content://") }?.let(::File)
+        if (candidate != null && candidate.canonicalFile == retainedDownload(file).canonicalFile && VerifiedMediaCache.valid(candidate, file.model())) {
+            return candidate
         }
+        val target = retainedDownload(file)
+        if (target.isFile && VerifiedMediaCache.valid(target, file.model())) {
+            return target
+        }
+        return null
+    }
+
+    fun safeMediaFileName(rawName: String, mimeType: String): String {
+        val baseClean = safeName(rawName)
+        val ext = when {
+            mimeType.equals("image/jpeg", ignoreCase = true) || mimeType.equals("image/jpg", ignoreCase = true) -> "jpg"
+            mimeType.equals("image/png", ignoreCase = true) -> "png"
+            mimeType.equals("image/webp", ignoreCase = true) -> "webp"
+            mimeType.equals("image/gif", ignoreCase = true) -> "gif"
+            mimeType.equals("image/heic", ignoreCase = true) -> "heic"
+            mimeType.equals("video/mp4", ignoreCase = true) -> "mp4"
+            mimeType.equals("video/3gpp", ignoreCase = true) -> "3gp"
+            mimeType.equals("video/webm", ignoreCase = true) -> "webm"
+            mimeType.equals("video/x-matroska", ignoreCase = true) -> "mkv"
+            else -> android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(mimeType)
+        }
+        val hasExt = baseClean.contains(".") && baseClean.substringAfterLast(".").isNotBlank()
+        return if (!hasExt && !ext.isNullOrBlank()) "$baseClean.$ext" else baseClean
+    }
+
+    suspend fun isLocallyAvailableAndValid(file: CloudFileEntity): Boolean = withContext(Dispatchers.IO) {
+        // Local availability is a recovery claim. Size alone cannot prove a durable cloud
+        // download is intact, so historical records without a verified digest are not reused.
+        if (file.sha256.isNullOrBlank()) return@withContext false
+        val path = dao.file(file.key)?.localPath ?: file.localPath
+        if (!path.isNullOrBlank()) {
+            if (path.startsWith("content://")) {
+                val uri = path.toUri()
+                val isValid = runCatching {
+                    context.contentResolver.openInputStream(uri)?.use { stream ->
+                        val digest = MessageDigest.getInstance("SHA-256")
+                        val buf = ByteArray(256 * 1024)
+                        var bytes = 0L
+                        while (true) {
+                            val count = stream.read(buf)
+                            if (count < 0) break
+                            digest.update(buf, 0, count)
+                            bytes += count
+                        }
+                        val hashMatches = digest.digest().joinToString("") { "%02x".format(it) }.equals(file.sha256, ignoreCase = true)
+                        bytes == file.size && hashMatches
+                    } ?: false
+                }.getOrDefault(false)
+                if (isValid) return@withContext true
+            } else {
+                val candidate = if (path.startsWith("file://")) File(Uri.parse(path).path ?: path) else File(path)
+                val hashMatches = hash(candidate).equals(file.sha256, ignoreCase = true)
+                if (candidate.isFile && candidate.length() == file.size && hashMatches) {
+                    return@withContext true
+                }
+            }
+        }
+        if (file.mimeType.startsWith("image/") || file.mimeType.startsWith("video/")) {
+            val match = runCatching {
+                media.findLocalContentMatch(file, GalleryReconciliationBudget(100L * 1024 * 1024))
+            }.getOrNull()
+            if (match != null) {
+                dao.localPath(file.key, match.uri)
+                return@withContext true
+            }
+        }
+        false
+    }
+
+    suspend fun saveMediaToDeviceStorage(file: CloudFileEntity, source: File): String = withContext(Dispatchers.IO) {
+        require(!file.sha256.isNullOrBlank()) { "This file has no trustworthy SHA-256 metadata and cannot be saved as a verified device copy." }
+        val name = safeMediaFileName(file.name, file.mimeType)
+        val isVideo = file.mimeType.startsWith("video/")
+        val isImage = file.mimeType.startsWith("image/")
+
+        val storageDir = context.getExternalFilesDir(null) ?: context.filesDir
+        val availableBytes = runCatching { StatFs(storageDir.path).availableBytes }.getOrDefault(Long.MAX_VALUE)
+        require(availableBytes > file.size + 16 * 1024 * 1024) {
+            "Insufficient device storage to save ${file.name}. Free up space and try again."
+        }
+
+        val savedUri: Uri = if (android.os.Build.VERSION.SDK_INT >= 29) {
+            val collectionUri = when {
+                isVideo -> MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                isImage -> MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                else -> MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            }
+            val relativePath = when {
+                isVideo -> android.os.Environment.DIRECTORY_MOVIES + "/TeleVault"
+                isImage -> android.os.Environment.DIRECTORY_PICTURES + "/TeleVault"
+                else -> android.os.Environment.DIRECTORY_DOWNLOADS + "/TeleVault"
+            }
+            val values = android.content.ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                put(MediaStore.MediaColumns.MIME_TYPE, file.mimeType.ifBlank { if (isVideo) "video/mp4" else "image/jpeg" })
+                put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            val uri = context.contentResolver.insert(collectionUri, values)
+                ?: throw java.io.IOException("Could not create storage entry for $name in $collectionUri")
+            try {
+                context.contentResolver.openOutputStream(uri, "w")?.use { out ->
+                    source.inputStream().use { input ->
+                        input.copyTo(out, 256 * 1024)
+                    }
+                } ?: throw java.io.IOException("Could not write to MediaStore at $uri")
+                values.clear()
+                values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                context.contentResolver.update(uri, values, null, null)
+                // Normalize to EXTERNAL_CONTENT_URI so the URI matches what DeviceMediaRepository
+                // returns from its MediaStore scan (EXTERNAL_CONTENT_URI vs EXTERNAL_PRIMARY).
+                val fileId = android.content.ContentUris.parseId(uri)
+                val canonicalCollection = when {
+                    isVideo -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                    isImage -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                    else -> uri
+                }
+                android.content.ContentUris.withAppendedId(canonicalCollection, fileId)
+            } catch (error: Exception) {
+                runCatching { context.contentResolver.delete(uri, null, null) }
+                throw error
+            }
+        } else {
+            // Before scoped storage, use the app-private durable download directory rather
+            // than requesting broad public-storage write permission. Users can export through SAF.
+            val targetFile = retainedDownload(file)
+            targetFile.parentFile?.let { parent ->
+                if (!parent.exists() && !parent.mkdirs()) throw java.io.IOException("Could not create private download directory.")
+            }
+            val tempFile = File(targetFile.parentFile, "${targetFile.name}.partial_${System.currentTimeMillis()}")
+            try {
+                source.inputStream().use { input ->
+                    java.io.FileOutputStream(tempFile).use { out ->
+                        input.copyTo(out, 256 * 1024)
+                        out.fd.sync()
+                    }
+                }
+                if (!tempFile.renameTo(targetFile)) {
+                    throw java.io.IOException("Could not finish the private device copy.")
+                }
+                Uri.fromFile(targetFile)
+            } catch (error: Exception) {
+                tempFile.delete()
+                throw error
+            }
+        }
+
+        // Verify the saved file's size (always) and SHA-256 (only when the cloud record has one).
+        // Do NOT verify hash when file.sha256 is null — that would always fail and delete the file.
+        val digest = if (!file.sha256.isNullOrBlank()) MessageDigest.getInstance("SHA-256") else null
+        var bytesRead = 0L
+        val buffer = ByteArray(256 * 1024)
+        val stream = if (savedUri.scheme == "content") {
+            context.contentResolver.openInputStream(savedUri)
+        } else {
+            File(savedUri.path!!).inputStream()
+        } ?: throw java.io.IOException("Could not open saved file for verification: $savedUri")
+
+        stream.use { input ->
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                digest?.update(buffer, 0, read)
+                bytesRead += read
+            }
+        }
+        val computedHash = digest?.digest()?.joinToString("") { "%02x".format(it) }
+        val sizeOk = bytesRead == file.size
+        val hashOk = computedHash == null || computedHash.equals(file.sha256, ignoreCase = true)
+        if (!sizeOk || !hashOk) {
+            if (savedUri.scheme == "content") {
+                runCatching { context.contentResolver.delete(savedUri, null, null) }
+            } else {
+                File(savedUri.path!!).delete()
+            }
+            throw java.io.IOException("Verification of saved device copy failed: expected size ${file.size} and SHA-256 ${file.sha256 ?: "(none)"}, got $bytesRead and ${computedHash ?: "(none)"}")
+        }
+
+        if (android.os.Build.VERSION.SDK_INT >= 29) savedUri.toString() else requireNotNull(savedUri.path)
     }
 
     suspend fun rebuildIndex(chatId: Long = requireNotNull(destination.value).id) = operationGate.withPermit {
@@ -884,24 +1100,34 @@ class VaultRepository @Inject constructor(
     }
     suspend fun export(file: CloudFileEntity, uri: Uri) = withContext(Dispatchers.IO) {
         check(provider.currentAccountId() == file.accountId)
-        val path = requireNotNull(dao.file(file.key)?.localPath) { "Download and verify this file before saving a copy." }
-        val local = File(path)
-        check(local.isFile && local.length() == file.size && hash(local) == file.sha256) { "The cached copy is unavailable or changed. Download it again." }
+        val path = dao.file(file.key)?.localPath ?: retainedDownload(file).takeIf { it.isFile }?.path
+        requireNotNull(path) { "Download and verify this file before saving a copy." }
         require(uri.scheme == "content")
         context.contentResolver.openOutputStream(uri, "w").use { out ->
             requireNotNull(out) { "Cannot write to the selected destination." }
-            local.inputStream().use { it.copyTo(out) }
+            if (path.startsWith("content://")) {
+                context.contentResolver.openInputStream(path.toUri())?.use { it.copyTo(out) }
+            } else {
+                val local = File(path)
+                check(local.isFile && local.length() == file.size && hash(local) == file.sha256) { "The cached copy is unavailable or changed. Download it again." }
+                local.inputStream().use { it.copyTo(out) }
+            }
         }
     }
     suspend fun open(file: CloudFileEntity) = withContext(Dispatchers.IO) {
         check(provider.currentAccountId() == file.accountId) { "Reconnect the account that owns this file." }
-        val local = dao.file(file.key)?.localPath?.let(::File)
-        check(local != null && local.isFile && local.length() == file.size && hash(local) == file.sha256) {
-            "Download and verify this file before opening it."
+        val localPath = dao.file(file.key)?.localPath
+        val uri = if (localPath?.startsWith("content://") == true) {
+            localPath.toUri()
+        } else {
+            val local = localPath?.let(::File) ?: retainedDownload(file).takeIf { it.isFile }
+            check(local != null && local.isFile && local.length() == file.size && hash(local) == file.sha256) {
+                "Download and verify this file before opening it."
+            }
+            val retained = retainVerifiedDownload(file, local)
+            dao.localPath(file.key, retained.path)
+            androidx.core.content.FileProvider.getUriForFile(context, "${context.packageName}.files", retained)
         }
-        val retained = retainVerifiedDownload(file, local)
-        dao.localPath(file.key, retained.path)
-        val uri = androidx.core.content.FileProvider.getUriForFile(context, "${context.packageName}.files", retained)
         val intent = Intent(Intent.ACTION_VIEW).setDataAndType(uri, file.mimeType.ifBlank { "application/octet-stream" })
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         try { context.startActivity(Intent.createChooser(intent, "Open ${safeName(file.name)}").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }

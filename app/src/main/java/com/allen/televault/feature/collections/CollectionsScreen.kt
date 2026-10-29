@@ -39,6 +39,8 @@ import com.allen.televault.data.local.CloudFileEntity
 import com.allen.televault.data.local.PermanentDeleteResult
 import com.allen.televault.domain.model.humanSize
 import com.allen.televault.feature.home.VaultViewModel
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.launch
 
 @Composable
@@ -52,6 +54,7 @@ internal fun CollectionsScreen(
     galleryItems: List<GalleryItem>,
     onSelectCategory: (source: String) -> Unit,
     onOpenViewer: (GalleryItem) -> Unit,
+    onBackToPhotos: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var selectedAlbumId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -66,6 +69,10 @@ internal fun CollectionsScreen(
         albums.firstOrNull { it.album.id == selectedAlbumId }
     }
 
+    // System Back closes an open album or Bin detail view, returning to the collections list.
+    androidx.activity.compose.BackHandler(enabled = showBin || selectedAlbumWithCount != null) {
+        if (showBin) showBin = false else selectedAlbumId = null
+    }
     if (showBin) {
         BinDetailView(
             items = binnedMedia,
@@ -106,6 +113,7 @@ internal fun CollectionsScreen(
             onCreateAlbum = { showCreateDialog = true },
             onRenameAlbum = { albumToRename = it.album },
             onDeleteAlbum = { albumToDelete = it },
+            onBackToPhotos = onBackToPhotos,
             modifier = modifier,
         )
     }
@@ -204,17 +212,34 @@ private fun CollectionsHomeView(
     onCreateAlbum: () -> Unit,
     onRenameAlbum: (AlbumWithCount) -> Unit,
     onDeleteAlbum: (AlbumWithCount) -> Unit,
+    onBackToPhotos: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val itemsByKey = remember(galleryItems) { galleryItems.associateBy { it.key } }
     val gridState = rememberLazyGridState()
+    // Eagerly seed all album cover thumbnails so they are visible even before the lazy
+    // grid measures its first frame. Without this, snapshotFlow emits an empty
+    // visible-items list on first composition, which would remove the window and cancel
+    // any in-flight thumbnail jobs inherited from the Photos screen.
+    val allCoverFiles = remember(albums, itemsByKey) {
+        albums.mapNotNull { it.album.coverMediaKey?.let(itemsByKey::get)?.cloud }.distinctBy { it.key }
+    }
+    LaunchedEffect(allCoverFiles) {
+        if (allCoverFiles.isNotEmpty()) {
+            // Seed thumbnail loads, while only visible album cards can request a full-image fallback.
+            vm.thumbnailWindow("album-covers", allCoverFiles, emptySet())
+        }
+    }
     LaunchedEffect(albums, itemsByKey, gridState) {
         snapshotFlow {
             val visibleIds = gridState.layoutInfo.visibleItemsInfo.mapNotNull { it.key as? String }.toSet()
-            albums.filter { it.album.id in visibleIds }.mapNotNull { album ->
+            // Fall back to all covers when the grid has not yet measured (empty visibleIds).
+            val candidates = if (visibleIds.isEmpty()) albums
+            else albums.filter { it.album.id in visibleIds }
+            candidates.mapNotNull { album ->
                 album.album.coverMediaKey?.let(itemsByKey::get)?.cloud
             }.distinctBy { it.key }
-        }.collect { files -> vm.thumbnailWindow("album-covers", files, files.map { it.key }.toSet()) }
+        }.filter { it.isNotEmpty() }.collect { files -> vm.thumbnailWindow("album-covers", files, files.map { it.key }.toSet()) }
     }
     DisposableEffect(Unit) { onDispose { vm.thumbnailWindow("album-covers", emptyList()) } }
 
@@ -226,6 +251,29 @@ private fun CollectionsHomeView(
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        // Header: Collections title with back button
+        item(span = { GridItemSpan(maxLineSpan) }) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(onClick = onBackToPhotos) {
+                    Icon(
+                        Icons.AutoMirrored.Filled.ArrowBack,
+                        contentDescription = "Back to Photos"
+                    )
+                }
+                Spacer(Modifier.width(4.dp))
+                Text(
+                    "Collections",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+        }
+
         // Section: Media categories
         item(span = { GridItemSpan(maxLineSpan) }) {
             Text(
@@ -716,19 +764,26 @@ private fun AlbumDetailView(
                         }
 
                         // Badges
-                        Surface(
-                            modifier = Modifier.align(Alignment.BottomStart).padding(4.dp),
-                            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
-                            shape = RoundedCornerShape(4.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(4.dp),
-                                horizontalArrangement = Arrangement.spacedBy(3.dp),
-                                verticalAlignment = Alignment.CenterVertically
+                        val storageIndicator = com.allen.televault.data.local.MediaStatusPolicy.storageIndicator(
+                            hasLocal = item.deviceUri != null,
+                            hasVerifiedCloud = item.cloud != null
+                        )
+                        if (storageIndicator == com.allen.televault.data.local.MediaStorageIndicator.CLOUD || item.isVideo) {
+                            Surface(
+                                modifier = Modifier.align(Alignment.BottomStart).padding(4.dp),
+                                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
+                                shape = RoundedCornerShape(4.dp)
                             ) {
-                                if (item.deviceUri != null) Icon(Icons.Default.PhoneAndroid, "On device", Modifier.size(14.dp))
-                                if (item.cloud != null) Icon(Icons.Default.CloudDone, "In cloud", Modifier.size(14.dp))
-                                if (item.isVideo) Icon(Icons.Default.PlayArrow, "Video", Modifier.size(14.dp))
+                                Row(
+                                    modifier = Modifier.padding(4.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    if (storageIndicator == com.allen.televault.data.local.MediaStorageIndicator.CLOUD) {
+                                        Icon(Icons.Default.CloudDone, "In cloud", Modifier.size(14.dp))
+                                    }
+                                    if (item.isVideo) Icon(Icons.Default.PlayArrow, "Video", Modifier.size(14.dp))
+                                }
                             }
                         }
 
@@ -926,12 +981,20 @@ private fun ThumbnailWindowEffect(
     gridState: LazyGridState,
     vm: VaultViewModel,
 ) {
+    // Seed the window immediately with all cloud files so thumbnails start loading
+    // before the lazy grid has measured its first frame. Without this, the first
+    // snapshotFlow emission (empty visible-items before layout) would remove the
+    // window and cancel any inherited thumbnail jobs.
+    LaunchedEffect(consumer, items) {
+        val allCloud = items.mapNotNull { it.cloud }.distinctBy { it.key }
+        if (allCloud.isNotEmpty()) vm.thumbnailWindow(consumer, allCloud, emptySet())
+    }
     LaunchedEffect(consumer, items, gridState) {
         snapshotFlow {
             val info = gridState.layoutInfo.visibleItemsInfo
             val byKey = items.withIndex().associate { it.value.key to it.index }
             val positions = info.mapNotNull { vis -> (vis.key as? String)?.let(byKey::get) }
-            if (positions.isEmpty()) emptyList<CloudFileEntity>() to emptySet<String>()
+            if (positions.isEmpty()) null  // not yet measured; keep existing window
             else {
                 val first = (positions.min() - 6).coerceAtLeast(0)
                 val last = (positions.max() + 6).coerceAtMost(items.lastIndex)
@@ -940,7 +1003,7 @@ private fun ThumbnailWindowEffect(
                 val visible = info.mapNotNull { vis -> items.find { it.key == vis.key }?.cloud?.key }.toSet()
                 cloudFiles to visible
             }
-        }.collect { (cloudFiles, visible) -> vm.thumbnailWindow(consumer, cloudFiles, visible) }
+        }.filterNotNull().collect { (cloudFiles, visible) -> vm.thumbnailWindow(consumer, cloudFiles, visible) }
     }
     DisposableEffect(consumer) { onDispose { vm.thumbnailWindow(consumer, emptyList()) } }
 }

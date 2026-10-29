@@ -88,4 +88,14 @@ More architecture and future work: [PROJECT_SPEC.md](PROJECT_SPEC.md). Developme
 
 Photos supports long-press selection of device originals, selection across month sections, and global or per-month select/deselect controls. The selection count and estimated local bytes use MediaStore metadata. The complete accessible MediaStore metadata index is loaded for the gallery so Select All includes off-screen and older items; selecting does not reread MediaStore. Free up space verifies only the selected local items, reports skipped reasons, and requests Android deletion consent in batches of up to 100 after a second identity/hash/cloud-message check. Only local originals are in scope. Cloud-only items cannot be reclaimed, and Telegram copies are never removed. Eligibility requires a completed upload record linked to the exact current URI, its staged SHA-256 and durable cloud key, a matching backup record, and a currently resolvable Telegram message with matching metadata. Automatic-backup version metadata is also enforced when present. Older media without that evidence remain on device. Performance and deletion behavior still need real-device validation.
 
+### Media playback and gallery fixes (2026-10-29)
+
+Private app-retained download paths are no longer classified or counted as device-gallery media; only MediaStore URIs represent device copies. Those retained files remain available to the in-app viewer through FileProvider URIs. Cloud reuse and device saves require a valid SHA-256, and local MediaStore downloads still deduplicate against their cloud item. Album covers register thumbnail work before the album grid is measured, while full-image thumbnail fallbacks are limited to visible covers. The revised free-space flow remains fail-closed and verifies current media identity and bytes before requesting Android consent.
+
+Validation on 2026-10-29: `:app:assembleDebug`, `:app:testDebugUnitTest` (**163 tests, 0 failures**), `:app:lintDebug` (**0 errors, 26 warnings**), `:app:assembleDebugAndroidTest`, and `verifyTdlibSources` passed. Instrumentation and real-device media playback, gallery counts, thumbnails, and deletion consent were not run. The debug APK is `app/build/outputs/apk/debug/app-debug.apk`.
+
+### Version 1.5 status (2026-10-29)
+
+Android package version is 1.5 (versionCode 6); Settings > About displays the package version automatically. The user reports that media playback, gallery counts, album thumbnails, and Free up space now work. Downloads still need a fix: the reported message is “a file could not be read or written; check free space and try again.” Do not treat download as verified functionality until the cause is fixed and retested on the phone.
+
 The optional channel-ID input in Settings survives saved-state restoration. Null or invalid restored text is normalized to empty before it reaches Compose; no preference, database, Telegram session, or cloud data is modified.

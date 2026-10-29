@@ -38,6 +38,22 @@ class CloudMediaViewerRoutingTest {
         }
     }
 
+    @Test fun filesWithGenericOctetStreamMimeTypeResolveByExtension() {
+        val imageByExt = file("application/octet-stream").copy(name = "vacation.jpg")
+        val videoByExt = file("application/octet-stream").copy(name = "recording.mp4")
+        val docByExt = file("application/octet-stream").copy(name = "notes.txt")
+
+        assertTrue("vacation.jpg with octet-stream must support in-app viewer", imageByExt.supportsInAppMediaViewer())
+        assertTrue("recording.mp4 with octet-stream must support in-app viewer", videoByExt.supportsInAppMediaViewer())
+        assertFalse("notes.txt must not support in-app media viewer", docByExt.supportsInAppMediaViewer())
+
+        var openedMedia = false
+        var openedDoc = false
+        onDriveFileSelected(videoByExt, { openedMedia = true }, { openedDoc = true })
+        assertTrue("recording.mp4 should route to media viewer", openedMedia)
+        assertFalse("recording.mp4 should not route to document details", openedDoc)
+    }
+
     @Test fun viewerExplainsPreparationDownloadAndIntegrityVerification() {
         assertEquals("Preparing video for local playback...",
             mediaViewProgressText(true, MediaViewState(phase = MediaViewPhase.PREPARING)))

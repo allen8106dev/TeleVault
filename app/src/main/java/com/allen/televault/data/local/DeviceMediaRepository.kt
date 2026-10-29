@@ -103,6 +103,8 @@ class DeviceMediaRepository @Inject constructor(@param:ApplicationContext privat
             }
             if (Build.VERSION.SDK_INT >= 29) conditions += "${MediaStore.MediaColumns.IS_PENDING} = 0"
             if (Build.VERSION.SDK_INT >= 30) conditions += "${MediaStore.MediaColumns.IS_TRASHED} = 0"
+            // Exclude zero-byte items (thumbnails, incomplete downloads, empty stubs).
+            conditions += "${MediaStore.MediaColumns.SIZE} > 0"
             val columns = mutableListOf(MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME,
                 MediaStore.MediaColumns.MIME_TYPE, MediaStore.MediaColumns.DATE_ADDED, MediaStore.MediaColumns.SIZE,
                 MediaStore.MediaColumns.DATE_MODIFIED, MediaStore.Images.ImageColumns.DATE_TAKEN, MediaStore.Images.ImageColumns.BUCKET_DISPLAY_NAME)

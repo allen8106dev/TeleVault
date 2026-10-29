@@ -170,7 +170,14 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
         val count = repository.queueUpload(uris)
         message.value = if (count == 0) "These files are already queued or uploaded." else "$count ${if (count == 1) "file" else "files"} queued. Progress is shown in Files and Backup."
     } }
-    fun download(file: CloudFileEntity) = action("Download queued. Save a copy after verification finishes.") { repository.queueDownload(file) }
+    fun download(file: CloudFileEntity) = action {
+        if (repository.isLocallyAvailableAndValid(file)) {
+            message.value = "This file is already downloaded and available on your device."
+        } else {
+            repository.queueDownload(file)
+            message.value = "Download queued. Media will be saved to device storage."
+        }
+    }
     fun retry(id: String) = action { repository.retry(id) }
     fun cancel(id: String) = action { repository.cancel(id) }
     fun delete(file: CloudFileEntity) = action("Deleted from your Telegram storage.") { repository.delete(file) }
@@ -228,8 +235,8 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
     }
     fun downloadAll(files: List<CloudFileEntity>) = action {
         val queued = repository.queueDownloads(files)
-        message.value = if (queued == 0) "Nothing new to download. Local copies are already available or queued."
-        else "$queued ${if (queued == 1) "download" else "downloads"} queued. Progress is shown in Files and Backup."
+        message.value = if (queued == 0) "Selected items are already downloaded and available on this device."
+        else "$queued ${if (queued == 1) "download" else "downloads"} queued. Media will be saved to device storage."
     }
     fun removeItemsFromAlbum(albumId: String, mediaKeys: List<String>) = action("Removed from album.") { repository.removeItemsFromAlbum(auth.value.accountId, albumId, mediaKeys) }
     fun moveFile(file: CloudFileEntity, folderId: String?) = action("File moved without uploading it again.") { repository.moveFile(file, folderId) }
@@ -574,8 +581,37 @@ data class MediaViewState(
     val bytes: Long = 0, val total: Long = 0, val phase: MediaViewPhase = MediaViewPhase.PREPARING,
 )
 
-internal fun CloudFileEntity.supportsInAppMediaViewer(): Boolean =
-    mimeType.startsWith("image/") || mimeType.startsWith("video/")
+internal fun CloudFileEntity.resolvedMimeType(): String {
+    val cleanMime = mimeType.trim().lowercase()
+    if (cleanMime.isNotBlank() && cleanMime != "application/octet-stream") {
+        return cleanMime
+    }
+    val ext = name.substringAfterLast('.', "").trim().lowercase()
+    return when (ext) {
+        "jpg", "jpeg" -> "image/jpeg"
+        "png" -> "image/png"
+        "webp" -> "image/webp"
+        "gif" -> "image/gif"
+        "heic", "heif" -> "image/heic"
+        "mp4", "m4v" -> "video/mp4"
+        "mkv" -> "video/x-matroska"
+        "webm" -> "video/webm"
+        "3gp", "3gpp" -> "video/3gpp"
+        "mov" -> "video/quicktime"
+        else -> runCatching { android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)?.lowercase() }.getOrNull() ?: cleanMime
+    }
+}
+
+internal fun CloudFileEntity.isVideo(): Boolean =
+    resolvedMimeType().startsWith("video/")
+
+internal fun CloudFileEntity.isImage(): Boolean =
+    resolvedMimeType().startsWith("image/")
+
+internal fun CloudFileEntity.supportsInAppMediaViewer(): Boolean {
+    val mime = resolvedMimeType()
+    return mime.startsWith("image/") || mime.startsWith("video/")
+}
 
 internal fun mediaViewProgressText(isVideo: Boolean, state: MediaViewState): String = when (state.phase) {
     MediaViewPhase.PREPARING -> if (isVideo) "Preparing video for local playback..." else "Preparing verified image..."

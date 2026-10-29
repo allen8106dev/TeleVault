@@ -12,10 +12,25 @@ class VerifiedMediaCache(private val root: File) {
     private val mutex = Mutex()
     private val leases = mutableMapOf<String, Int>()
 
+    private fun cacheFile(file: CloudFile): File {
+        val rawExt = file.name.substringAfterLast('.', "").lowercase().takeIf { it.isNotBlank() && it.length <= 8 && it.all(Char::isLetterOrDigit) }
+        val ext = rawExt ?: when {
+            file.mimeType.startsWith("video/") -> "mp4"
+            file.mimeType.startsWith("image/") -> "jpg"
+            else -> "media"
+        }
+        val target = File(root, "${file.accountId}_${file.chatId}_${file.messageId}.$ext")
+        val legacy = File(root, "${file.accountId}_${file.chatId}_${file.messageId}.media")
+        if (!target.exists() && legacy.exists()) {
+            legacy.renameTo(target)
+        }
+        return target
+    }
+
     /** Reuses a verified viewing copy while preventing cache eviction during the caller's use. */
     suspend fun <T> useIfPresent(file: CloudFile, budget: Long, ready: suspend (File) -> T): T? = withContext(Dispatchers.IO) {
         val cached = mutex.withLock {
-            val target = File(root, "${file.accountId}_${file.chatId}_${file.messageId}.media")
+            val target = cacheFile(file)
             if (!valid(target, file)) return@withLock null
             target.setLastModified(System.currentTimeMillis())
             leases[target.name] = (leases[target.name] ?: 0) + 1
@@ -32,7 +47,7 @@ class VerifiedMediaCache(private val root: File) {
     suspend fun <T> use(file: CloudFile, budget: Long, fetch: suspend () -> File, ready: suspend (File) -> T): T = withContext(Dispatchers.IO) {
         val cached = mutex.withLock {
             root.mkdirs()
-            val target = File(root, "${file.accountId}_${file.chatId}_${file.messageId}.media")
+            val target = cacheFile(file)
             require(!file.sha256.isNullOrBlank()) { "This historical file has no trustworthy content hash and cannot be verified for viewing." }
             require(file.size <= budget) { "This file exceeds the temporary cache limit. Increase it in Settings or use Download in file details." }
             if (!valid(target, file)) {

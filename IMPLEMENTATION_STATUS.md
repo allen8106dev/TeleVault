@@ -2,7 +2,65 @@
 
 Updated: 2026-10-28, Asia/Calcutta.
 
+## Release 1.5 status (2026-10-29)
+
+The package version is `versionName` 1.5 / `versionCode` 6. The About screen reads `BuildConfig.VERSION_NAME`, so it displays 1.5 automatically. The user reports that the media preview, gallery count, album thumbnails, and Free up space issues work on their phone. Downloads remain broken: the user sees “a file could not be read or written; check free space and try again.” This is the next open fix; this release does not claim downloads work.
+
+The current changes preserve SHA-256 checks and route cloud media through repository verification before display. Private retained copies are not counted as MediaStore gallery items. Android 10+ media saves use MediaStore; API 26–28 use app-private storage and SAF export, without broad storage write permission. The current download failure has not yet been diagnosed.
+
+Validation on 2026-10-29: `:app:assembleDebug`, `:app:testDebugUnitTest` (**163 tests, 0 failures**), `:app:lintDebug` (**0 errors, 26 warnings**), `:app:assembleDebugAndroidTest`, `verifyTdlibSources`, and `git diff --check` passed. Instrumentation was packaged but not run. The user's subsequent phone report confirms the remaining download failure.
+
+## Previous v1.4 fix attempt (2026-10-28; see the v1.5 status above for current behavior)
+
+1. **Downloads Appearance in Device Storage and Gallery**:
+   - Added missing `WRITE_EXTERNAL_STORAGE` permission (maxSdkVersion 28) in `AndroidManifest.xml` for Android 8.0-9.0 compatibility.
+   - Normalized MediaStore insertion URIs from `external_primary` to `EXTERNAL_CONTENT_URI` (`content://media/external/...`) matching `DeviceMediaRepository` queries, ContentObservers, and third-party gallery daemons.
+   - Fixed SHA-256 integrity verification in `saveMediaToDeviceStorage` and `isLocallyAvailableAndValid` to verify SHA-256 only when present on the cloud record, preventing false deletions when `sha256` is null/empty.
+   - Added automatic `MediaScannerConnection.scanFile` trigger on file completion to ensure immediate indexing in Android Gallery and Google Photos.
+   - Wired `deviceUri` and `"Device & cloud"` status in `PhotosScreen`'s cloud items and `DriveMediaViewerLayer` when `localPath` exists, so downloaded items immediately reflect local availability and avoid re-downloading.
+
+2. **Collections, Albums, and Categories Navigation**:
+   - Added visible Collections header with back button returning to the Photos timeline.
+   - Added `BackHandler` for Collections screen (`photosTab = 1`), albums (`selectedAlbumId != null`), and Bin (`showBin`), ensuring system Back gestures return to previous screen instead of exiting the application.
+   - Preserved all drawer navigation, account panel overlays, and Bin functionality.
+
+3. **Photos Category-Filter Experience**:
+   - Added clear, compact category filter indicator (`Photos  [ <Category> × ]`) at the top of the Photos timeline when filtering by Cloud or Device.
+   - Added visible `X` close control that resets filter to "All" immediately.
+   - Added system BackHandler to clear active filter before exiting Photos. Selecting "All" in Collections or clicking the bottom Photos tab resets the filter.
+
+4. **Photo and Video Previews in Drive**:
+   - Supported MIME type resolution fallback using filename extension for files uploaded with generic `application/octet-stream` or empty MIME types, properly routing images and videos to `PhotoViewer` and documents to details.
+   - Preserved media extensions (`.mp4`, `.mkv`, `.jpg`, etc.) in `VerifiedMediaCache` instead of `.media`, resolving Android `MediaPlayer` / `VideoView` playback format errors.
+   - Linked existing `localPath` to `deviceUri` in `DriveMediaViewerLayer` and `PhotoViewer`, preventing redundant downloads of locally available files.
+   - Provided fast-path content resolver streaming in `viewMediaCurrent` when a device copy already exists.
+
+- **Verification**: `:app:assembleDebug :app:testDebugUnitTest :app:lintDebug :app:assembleDebugAndroidTest` passed: **162 JVM tests, 0 failures; lint completed with 0 errors; debug APK and Android test APK assembled**. Physical device verification remains required.
+
 ## Release version update (2026-10-28): app versionName is **1.4** and versionCode is **5**
+
+## Media Download to Device Storage and Accurate Status Indicators (2026-10-28; download follow-up remains open)
+
+The implementation notes below record intended behavior from the earlier pass, not a claim that the current download flow is working. The user has since reported read/write failures during download; investigate that before describing downloads as verified.
+
+- **User-Accessible Local Media Downloads**:
+  - Downloaded media (photos and videos) is saved to the phone's public device storage via Android `MediaStore` (`MediaStore.Images` in `Pictures/TeleVault` and `MediaStore.Video` in `Movies/TeleVault`; `MediaStore.Downloads` on API 29+ or public Downloads for other files).
+  - Saved photos and videos are immediately accessible by device Gallery apps and third-party media players.
+  - Correct MIME types and file extensions are preserved using `safeMediaFileName`.
+  - Integrity verification: the downloaded file is verified by size and SHA-256 before saving, and the written device file is verified via ContentResolver stream before completion. Partial or corrupt files are deleted immediately on failure.
+  - Duplicate prevention: `isLocallyAvailableAndValid` checks existing valid local MediaStore copies and cached files before queueing or downloading, avoiding duplicate local files.
+  - Direct 1-tap download is available from both `PhotoViewer` and the multi-select drawer.
+- **Accurate Media Status Indicators & Phone Logo Removal**:
+  - Phone/device status logo has been removed completely from all media grids (Photos, Collections, Albums).
+  - Centralized in `MediaStatusPolicy`:
+    - Local copy only: **No logo**.
+    - Local copy + verified cloud copy: **Cloud logo only**.
+    - Cloud copy only: **Cloud logo**.
+    - Neither: **No logo**.
+  - Pending, queued, or failed uploads never display a cloud logo.
+  - Cloud status is linked to authoritative cloud index records (`cloud_files`).
+  - Removing a local copy preserves cloud status in the cloud timeline.
+- **Verification**: `:app:assembleDebug :app:testDebugUnitTest :app:lintDebug :app:assembleDebugAndroidTest` passed: **161 JVM tests, 0 failures; lint completed; debug APK and Android test APK assembled**. Instrumentation and live device MediaStore downloads were not run in this desktop test environment.
 
 ## Unified media actions, Bin, and album thumbnails (2026-10-28)
 
@@ -295,3 +353,9 @@ Photos now supports long-press to enter selection, tap to toggle, a count and es
 The previous retained-copy requirement was removed only for the completed-upload evidence path: a current local SHA-256 must match the completed upload's staged hash and size, the completed transfer must point at the current URI and exact cloud key, any automatic-backup candidate size/modified-time/generation must match, a durable backup record must point at that cloud key, and a live Telegram message must resolve with matching account, destination, message identity, size, MIME, hash metadata, and file reference. Manual uploads without a backup-candidate row can qualify through their exact source URI and fresh bytes matching the staged hash. The current local item and its bytes are checked again immediately before deletion consent. Existing records missing that chain remain skipped. Skipped reasons and eligible bytes are shown before deletion. Android consent cancellation is reported as canceled; successful removals are counted by re-querying MediaStore. Deletion affects local originals only.
 
 Added JVM coverage for global/month selection state across a 10,000-item dataset, per-item toggling, pruning inaccessible items, and exact-URI manual uploads without a backup-candidate row. Validation on 2026-10-27: `:app:assembleDebug`, `:app:testDebugUnitTest` (**127 tests, 0 failures**), `:app:lintDebug` and `:app:lintRelease` (**0 errors, 18 warnings each**), `:app:assembleDebugAndroidTest`, `:app:assembleRelease`, `verifyTdlibSources`, and `git diff --check` passed. Android test sources/APK were compiled and packaged; instrumentation did not run. The debug APK is `app/build/outputs/apk/debug/app-debug.apk`. No device, emulator, real media deletion, Telegram request, or app install was performed. The new full MediaStore indexing and Android large-selection consent path require physical-device performance and behavior checks. The previous 500-item association lookup cap still limits some gallery upload-status badges, but does not limit selection or selected-item verification.
+
+## Media playback and gallery reliability (2026-10-29)
+
+Cloud gallery rows now distinguish MediaStore device copies from private app-retained downloads. This prevents cache files from inflating the Device media count while preserving local viewer access. Private video files are supplied to Android through FileProvider content URIs; MediaStore content URIs are passed through directly. Device downloads are reused only after size and SHA-256 verification, and files without trustworthy cloud hashes cannot be marked as verified local copies. Album thumbnail windows are seeded before first layout, and full-image fallback is limited to visible covers. Existing free-space revalidation still checks current identity, bytes, account/destination, cloud record, and Telegram message before Android deletion consent. A regression test covers the distinction between MediaStore content URIs and private/download document paths.
+
+Validation on 2026-10-29: `:app:assembleDebug`, `:app:testDebugUnitTest` (**163 tests, 0 failures**), `:app:lintDebug` (**0 errors, 26 warnings**), `:app:assembleDebugAndroidTest`, and `verifyTdlibSources` passed. Instrumentation and live Telegram/device media flows were not run. The APK is `app/build/outputs/apk/debug/app-debug.apk`; real-device playback, MediaStore item counts, album thumbnails, and deletion-consent behavior remain to be verified.

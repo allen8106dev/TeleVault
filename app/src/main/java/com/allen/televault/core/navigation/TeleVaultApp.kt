@@ -85,6 +85,7 @@ import com.allen.televault.feature.home.BackupControlAction
 import com.allen.televault.feature.home.BackupPresentation
 import com.allen.televault.feature.home.mediaViewProgressText
 import com.allen.televault.feature.home.supportsInAppMediaViewer
+import com.allen.televault.feature.home.isVideo
 import com.allen.televault.feature.home.VaultViewModel
 import com.allen.televault.feature.account.AccountProfileButton
 import com.allen.televault.feature.account.AccountPanelOverlay
@@ -92,6 +93,7 @@ import com.allen.televault.feature.collections.CollectionsScreen
 import com.allen.televault.feature.collections.AddToAlbumSelectionDialog
 import com.allen.televault.feature.collections.CreateOrRenameAlbumDialog
 import com.allen.televault.feature.photos.MediaActionDrawer
+import androidx.core.content.FileProvider
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -227,8 +229,23 @@ internal fun DriveMediaViewerLayer(
 ) {
     file ?: return
     val current = files.firstOrNull { it.key == file.key } ?: file
-    val item = remember(current) {
-        GalleryItem(current.key, current.name, null, current.createdAt, current.mimeType.startsWith("video/"), "Stored in cloud", cloud = current, size = current.size)
+    val isVideo = current.isVideo()
+    val item = remember(current, isVideo) {
+        GalleryItem(
+            current.key,
+            current.name,
+            current.localPath?.let { path ->
+                if (path.startsWith("content://")) path.toUri()
+                else if (path.startsWith("file://")) Uri.parse(path).path?.let(::File)
+                else File(path)
+            },
+            current.createdAt,
+            isVideo,
+            "Stored in cloud",
+            cloud = current,
+            deviceUri = null,
+            size = current.size
+        )
     }
     PhotoViewer(listOf(item), 0, vm, onDismiss, onDownload, onBackup = {})
 }
@@ -328,11 +345,15 @@ private fun PhotosScreen(vm: VaultViewModel, files: List<CloudFileEntity>, auth:
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { vm.loadDevicePhotos() }
     val destinationId = vm.destination.value?.id ?: 0L
     val cloudByKey = remember(files) { files.associateBy { it.key } }
-    val verifiedContentByUri = remember(contentMatches, cloudByKey, auth.accountId, destinationId) {
-        contentMatches.mapNotNull { (key, photo) ->
+    val verifiedContentByUri = remember(contentMatches, files, cloudByKey, auth.accountId, destinationId) {
+        val matchesFromHash = contentMatches.mapNotNull { (key, photo) ->
             cloudByKey[key]?.takeIf { it.accountId == auth.accountId && it.chatId == destinationId }
                 ?.let { photo.uri to it }
-        }.groupBy({ it.first }, { it.second }).mapValues { it.value.first() }
+        }
+        val matchesFromDownloaded = files.filter {
+            it.accountId == auth.accountId && it.chatId == destinationId && GalleryLocalCopyPolicy.isDeviceMediaUri(it.localPath)
+        }.map { it.localPath!! to it }
+        (matchesFromHash + matchesFromDownloaded).groupBy({ it.first }, { it.second }).mapValues { it.value.first() }
     }
     val galleryDevice = remember(device, contentMatches) { (device + contentMatches.values).distinctBy { it.uri } }
     val binnedKeys = remember(binnedMedia) { binnedMedia.map { it.mediaKey }.toSet() }
@@ -345,7 +366,22 @@ private fun PhotosScreen(vm: VaultViewModel, files: List<CloudFileEntity>, auth:
         try {
         fun build(includeCloud: Boolean, includeLocal: Boolean): List<GalleryItem> {
             val cloud = if (!includeCloud) emptyList() else files.filter { it.mimeType.startsWith("image/") || it.mimeType.startsWith("video/") }.map {
-                GalleryItem(it.key, it.name, it.localPath?.let(::File), it.createdAt, it.mimeType.startsWith("video/"), "Stored in cloud", cloud = it, size = it.size)
+                // Only MediaStore content URIs are user-visible device media. Private retained
+                // downloads are valid viewer sources, but must not inflate the device count.
+                val localUri = it.localPath?.takeIf(GalleryLocalCopyPolicy::isDeviceMediaUri)
+                GalleryItem(
+                    it.key,
+                    it.name,
+                    localUri ?: it.localPath?.let { path ->
+                        if (path.startsWith("file://")) Uri.parse(path).path?.let(::File) else File(path)
+                    },
+                    it.createdAt,
+                    it.mimeType.startsWith("video/"),
+                    if (localUri != null) "Device & cloud" else "Stored in cloud",
+                    cloud = it,
+                    deviceUri = null,
+                    size = it.size
+                )
             }
             val cloudByIdentity = files.associateBy { it.id to it.size }
             val uploadsBySourceUri = GalleryReconciliation.indexUploads(auth.accountId, destinationId, transfers)
@@ -461,6 +497,7 @@ private fun PhotosScreen(vm: VaultViewModel, files: List<CloudFileEntity>, auth:
                     photosTab = 0
                 },
                 onOpenViewer = { viewer = it },
+                onBackToPhotos = { photosTab = 0 },
                 modifier = Modifier.fillMaxSize().padding(bottom = 80.dp),
             )
         } else {
@@ -468,6 +505,27 @@ private fun PhotosScreen(vm: VaultViewModel, files: List<CloudFileEntity>, auth:
             Column(Modifier.fillMaxSize()) {
                 if (selectionMode) {
                     GallerySelectionToolbar(selection) { exitSelection() }
+                }
+                // Active category filter chip — only shown when a non-All filter is active
+                if (source != "All") {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            "Photos",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        FilterChip(
+                            selected = true,
+                            onClick = { source = "All" },
+                            label = { Text(source) },
+                            trailingIcon = { Icon(Icons.Default.Close, "Remove filter", Modifier.size(16.dp)) },
+                        )
+                    }
                 }
                 // Permission prompt only shown when no access at all
                 if (!mediaAccess.any) {
@@ -537,11 +595,18 @@ private fun PhotosScreen(vm: VaultViewModel, files: List<CloudFileEntity>, auth:
                                                 }
                                             }
                                         }
-                                        Surface(Modifier.align(Alignment.BottomStart).padding(4.dp), color = MaterialTheme.colorScheme.surface.copy(alpha = .94f), shape = RoundedCornerShape(4.dp)) {
-                                            Row(Modifier.padding(4.dp), horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically) {
-                                                if (item.deviceUri != null) Icon(Icons.Default.PhoneAndroid, if (item.cloud != null) "On device" else item.status, Modifier.size(14.dp))
-                                                if (item.cloud != null) Icon(Icons.Default.CloudDone, if (item.deviceUri != null) "Verified cloud backup" else "Stored in cloud", Modifier.size(14.dp))
-                                                if (item.isVideo) Icon(Icons.Default.PlayArrow, "Video", Modifier.size(14.dp))
+                                        val storageIndicator = MediaStatusPolicy.storageIndicator(
+                                            hasLocal = item.deviceUri != null,
+                                            hasVerifiedCloud = item.cloud != null
+                                        )
+                                        if (storageIndicator == MediaStorageIndicator.CLOUD || item.isVideo) {
+                                            Surface(Modifier.align(Alignment.BottomStart).padding(4.dp), color = MaterialTheme.colorScheme.surface.copy(alpha = .94f), shape = RoundedCornerShape(4.dp)) {
+                                                Row(Modifier.padding(4.dp), horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically) {
+                                                    if (storageIndicator == MediaStorageIndicator.CLOUD) {
+                                                        Icon(Icons.Default.CloudDone, if (item.deviceUri != null) "Verified cloud backup" else "Stored in cloud", Modifier.size(14.dp))
+                                                    }
+                                                    if (item.isVideo) Icon(Icons.Default.PlayArrow, "Video", Modifier.size(14.dp))
+                                                }
                                             }
                                         }
                                         if (selected) {
@@ -639,8 +704,11 @@ private fun PhotosScreen(vm: VaultViewModel, files: List<CloudFileEntity>, auth:
                         val cloud = item.cloudKey?.let { key -> files.firstOrNull { file -> file.key == key } }
                         cloud?.takeIf { item.deviceUri == null }
                     }
-                    if (filesToDownload.isEmpty()) vm.message.value = "Download is for cloud-only items that are not already on this device."
-                    else vm.downloadAll(filesToDownload)
+                    if (filesToDownload.isEmpty()) vm.message.value = "Selected items are already on this device or not stored in cloud."
+                    else {
+                        vm.downloadAll(filesToDownload)
+                        exitSelection()
+                    }
                 }
             },
             onSelectAll = { scope.launch { if (selection.summary.value.allSelected) selection.deselectAll() else selection.selectAll() } },
@@ -648,6 +716,10 @@ private fun PhotosScreen(vm: VaultViewModel, files: List<CloudFileEntity>, auth:
             modifier = Modifier.align(Alignment.BottomCenter),
         )
     }
+    // Back while in Collections tab returns to Photos tab instead of exiting the app.
+    BackHandler(enabled = photosTab == 1) { photosTab = 0 }
+    // Back clears an active category filter before exiting Photos.
+    BackHandler(enabled = photosTab == 0 && source != "All" && !selectionMode) { source = "All" }
     BackHandler(enabled = selectionMode) { exitSelection() }
 
     if (showAddToAlbum) {
@@ -826,6 +898,8 @@ internal fun PhotoViewer(items: List<GalleryItem>, initial: Int, vm: VaultViewMo
     val viewing by vm.viewing.collectAsStateWithLifecycle()
     val selected = items[pager.currentPage.coerceAtMost(items.lastIndex)]
     LaunchedEffect(selected.key) {
+        // Device photos are read directly. Cloud records go through the repository's size/SHA-256
+        // validation even when a previously downloaded MediaStore copy is available.
         if (selected.deviceUri == null && selected.cloud != null) vm.openMedia(selected.cloud) else vm.closeMedia()
     }
     DisposableEffect(Unit) { onDispose { vm.closeMedia() } }
@@ -842,7 +916,8 @@ internal fun PhotoViewer(items: List<GalleryItem>, initial: Int, vm: VaultViewMo
                 }
                 HorizontalPager(pager, userScrollEnabled = zoom <= 1f, modifier = Modifier.weight(1f)) { index ->
                     val item = items[index]
-                    val source = if (item.deviceUri != null) item.deviceUri else viewing.takeIf { it.key == item.cloud?.key }?.path?.let(::File)
+                    val source = item.deviceUri
+                        ?: viewing.takeIf { it.key == item.cloud?.key }?.path?.let(::File)
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         if (source != null && item.isVideo && index == pager.currentPage) VideoPlayer(source.toString(), item.key)
                         else if (source != null && !item.isVideo) {
@@ -889,8 +964,18 @@ internal fun PhotoViewer(items: List<GalleryItem>, initial: Int, vm: VaultViewMo
                 val current = items[pager.currentPage]
                 Row(Modifier.fillMaxWidth().padding(20.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                     Column { Text(current.status); Text(date(current.createdAt), style = MaterialTheme.typography.bodySmall) }
-                    if (current.deviceUri != null) FilledTonalButton(onClick = { onBackup(current.deviceUri) }) { Text("Back up") }
-                    else current.cloud?.let { file -> TextButton(onClick = { onDownload(file) }) { Text("Details") } }
+                    if (current.deviceUri != null) {
+                        if (current.cloud == null) FilledTonalButton(onClick = { onBackup(current.deviceUri) }) { Text("Back up") }
+                    } else current.cloud?.let { file ->
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FilledTonalButton(onClick = { vm.download(file) }) {
+                                Icon(Icons.Default.Download, null, Modifier.size(18.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Download")
+                            }
+                            TextButton(onClick = { onDownload(file) }) { Text("Details") }
+                        }
+                    }
                 }
             }
         }
@@ -905,18 +990,37 @@ private fun VideoPlayer(source: String, key: String) {
     var position by rememberSaveable(key) { mutableIntStateOf(0) }
     var error by remember(source) { mutableStateOf<String?>(null) }
     var prepared by remember(source) { mutableStateOf(false) }
-    val player = remember(source) { VideoView(context).apply {
+    // Resolve the video source to a URI the system media player process can read.
+    // The system-process mediaserver cannot access private app file paths via file://.
+    // Use FileProvider for private files (cacheDir / filesDir) so Android grants
+    // the mediaserver process a temporary read permission via a content URI.
+    val resolvedUri = remember(source) {
+        runCatching {
+            when {
+                source.startsWith("content://") -> source.toUri()
+                source.startsWith("file://") -> FileProvider.getUriForFile(
+                    context, "${context.packageName}.files", File(Uri.parse(source).path ?: source)
+                )
+                else -> FileProvider.getUriForFile(context, "${context.packageName}.files", File(source))
+            }
+        }.getOrNull()
+    }
+    val player = remember(resolvedUri) { resolvedUri?.let { uri -> VideoView(context).apply {
         setMediaController(MediaController(context).also { it.setAnchorView(this) })
-        setVideoURI(if (source.startsWith("content:")) source.toUri() else Uri.fromFile(File(source)))
+        setVideoURI(uri)
         setOnPreparedListener { prepared = true; seekTo(position); start() }
         setOnErrorListener { _, _, _ -> error = "This video could not be played on this device. Save a copy to open it with another player."; true }
-    } }
-    DisposableEffect(player, lifecycle) {
-        val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_PAUSE) { position = player.currentPosition; player.pause() } }
-        lifecycle.addObserver(observer)
-        onDispose { position = player.currentPosition; player.stopPlayback(); lifecycle.removeObserver(observer) }
+    } } }
+    if (player == null) {
+        Text("This video is unavailable to the media player. Download it again or open a saved copy.")
+    } else {
+        DisposableEffect(player, lifecycle) {
+            val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_PAUSE) { position = player.currentPosition; player.pause() } }
+            lifecycle.addObserver(observer)
+            onDispose { position = player.currentPosition; player.stopPlayback(); lifecycle.removeObserver(observer) }
+        }
+        VideoPlayerSurface(player, prepared, error)
     }
-    VideoPlayerSurface(player, prepared, error)
 }
 
 @Composable
