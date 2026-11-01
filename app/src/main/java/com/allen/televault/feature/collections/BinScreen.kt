@@ -62,17 +62,13 @@ internal fun BinDetailView(
     ThumbnailWindowEffect("bin", displayItems, gridState, vm)
     val selectedKeys = remember { mutableStateListOf<String>() }
     var confirmDelete by remember { mutableStateOf(false) }
-    var confirmCloud by remember { mutableStateOf(false) }
     var pendingPlan by remember { mutableStateOf<PermanentDeleteResult?>(null) }
-    var pendingDeleteCloud by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val deleteConsent = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
         val plan = pendingPlan
-        val deleteCloud = pendingDeleteCloud
         pendingPlan = null
-        pendingDeleteCloud = false
-        if (plan != null) vm.finishPermanentDelete(plan, deleteCloud = deleteCloud, localApproved = result.resultCode == Activity.RESULT_OK)
+        if (plan != null) vm.finishPermanentDelete(plan, localActionConfirmed = result.resultCode == Activity.RESULT_OK)
         selectedKeys.clear()
     }
 
@@ -145,23 +141,25 @@ internal fun BinDetailView(
     if (confirmDelete) {
         val selected = items.filter { it.mediaKey in selectedKeys }
         val localCount = selected.count { it.deviceUri != null }
-        val cloudCount = selected.count { !it.cloudKey.isNullOrBlank() }
         AlertDialog(
             onDismissRequest = { confirmDelete = false },
             title = { Text("Permanently delete ${selected.size} ${if (selected.size == 1) "item" else "items"}?") },
-            text = { Text("This removes ${selected.size} from the Bin. Local copies to delete: $localCount. Telegram copies present: $cloudCount. Moving to the Bin did not delete these copies.") },
+            text = { Text(buildString {
+                append("This permanently deletes ${selected.size} ${if (selected.size == 1) "item" else "items"} from the Bin and deletes their Telegram copies when they are not shared with another album or Bin item. ")
+                append("Local copies: $localCount. Android will ask before deleting local copies on Android 11 and newer")
+                if (Build.VERSION.SDK_INT < 30 && localCount > 0) append("; on this Android version, local copies will stay on the device")
+                append(".")
+            }) },
             confirmButton = {
                 TextButton(onClick = {
                     confirmDelete = false
                     scope.launch {
                         val plan = vm.planPermanentDelete(selected.map { it.mediaKey })
                         pendingPlan = plan
-                        if (plan.cloudFiles.isNotEmpty() || plan.preservedCloud > 0) confirmCloud = true
-                        else if (plan.localUris.isNotEmpty() && Build.VERSION.SDK_INT >= 30) {
-                            pendingDeleteCloud = false
+                        if (plan.localUris.isNotEmpty() && Build.VERSION.SDK_INT >= 30) {
                             deleteConsent.launch(IntentSenderRequest.Builder(createMediaDeleteRequest(context, plan.localUris).intentSender).build())
                         } else {
-                            vm.finishPermanentDelete(plan, deleteCloud = false, localApproved = plan.localUris.isEmpty())
+                            vm.finishPermanentDelete(plan, localActionConfirmed = true)
                             pendingPlan = null
                             selectedKeys.clear()
                         }
@@ -170,43 +168,5 @@ internal fun BinDetailView(
             },
             dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Cancel") } },
         )
-    }
-    if (confirmCloud) {
-        val plan = pendingPlan
-        if (plan != null) {
-            AlertDialog(
-                onDismissRequest = { confirmCloud = false; pendingPlan = null },
-                title = { Text("Delete Telegram copies?") },
-                text = {
-                    Text("This can permanently delete ${plan.cloudFiles.size} Telegram ${if (plan.cloudFiles.size == 1) "message" else "messages"} from your private channel. ${if (plan.preservedCloud > 0) "${plan.preservedCloud} shared cloud copies will be kept. " else ""}Local files requested: ${plan.localUris.size}.")
-                },
-                confirmButton = {
-                    TextButton(onClick = {
-                        confirmCloud = false
-                        pendingDeleteCloud = true
-                        if (plan.localUris.isNotEmpty() && Build.VERSION.SDK_INT >= 30) {
-                            deleteConsent.launch(IntentSenderRequest.Builder(createMediaDeleteRequest(context, plan.localUris).intentSender).build())
-                        } else {
-                            pendingPlan = null
-                            vm.finishPermanentDelete(plan, deleteCloud = true, localApproved = plan.localUris.isEmpty())
-                            selectedKeys.clear()
-                        }
-                    }) { Text("Delete Telegram copies") }
-                },
-                dismissButton = {
-                    TextButton(onClick = {
-                        confirmCloud = false
-                        pendingDeleteCloud = false
-                        if (plan.localUris.isNotEmpty() && Build.VERSION.SDK_INT >= 30) {
-                            deleteConsent.launch(IntentSenderRequest.Builder(createMediaDeleteRequest(context, plan.localUris).intentSender).build())
-                        } else {
-                            pendingPlan = null
-                            vm.finishPermanentDelete(plan, deleteCloud = false, localApproved = plan.localUris.isEmpty())
-                            selectedKeys.clear()
-                        }
-                    }) { Text("Keep Telegram copies") }
-                },
-            )
-        }
     }
 }

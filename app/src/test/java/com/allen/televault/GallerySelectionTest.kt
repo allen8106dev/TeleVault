@@ -5,6 +5,11 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class GallerySelectionTest {
+    @Test fun deselectingTheLastItemExitsSelectionMode() {
+        assertEquals(true, GallerySelection.shouldExitAfterDeselect(1))
+        assertEquals(false, GallerySelection.shouldExitAfterDeselect(2))
+    }
+
     @Test fun globalAndMonthSelectionsUseCompleteLightweightDatasets() {
         val all = (1..10_000).map { "media:$it" }
         val september = all.subList(1_000, 2_000)

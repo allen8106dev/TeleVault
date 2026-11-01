@@ -327,7 +327,7 @@ class TelegramStorageProvider @Inject constructor(private val client: TdJsonClie
         require(currentAccountId() == file.accountId)
         verifyDestination(file.chatId)
         return try { map(client.request(td("getMessage", "chat_id" to file.chatId, "message_id" to file.messageId))) }
-        catch (e: TelegramException) { if (e.code == 404) null else throw e }
+        catch (e: TelegramException) { if (e.resourceMissing) null else throw e }
     }
 
     companion object { const val MAX_THUMBNAIL_BYTES = 2 * 1024 * 1024; private const val CLOUD_THUMBNAIL_LIMIT = 256 * 1024 }

@@ -2,6 +2,8 @@ package com.allen.televault.feature.photos
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.ClipData
+import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
@@ -28,9 +30,11 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
@@ -47,8 +51,8 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import androidx.core.net.toUri
 import androidx.navigation.compose.*
+import coil3.compose.AsyncImage
 import coil3.compose.AsyncImagePainter
-import coil3.compose.rememberAsyncImagePainter
 import com.allen.televault.data.local.*
 import com.allen.televault.domain.model.*
 import com.allen.televault.feature.home.isVideo
@@ -71,6 +75,7 @@ internal data class GalleryItem(val key: String, val name: String, val uri: Any?
 private data class GallerySnapshot(
     val items: List<GalleryItem> = emptyList(),
     val library: List<GalleryItem> = emptyList(),
+    val selectables: List<GallerySelectable> = emptyList(),
     val positions: Map<String, Int> = emptyMap(),
     val sections: List<Pair<String, List<GalleryItem>>> = emptyList(),
     val photosByUri: Map<String, DevicePhoto> = emptyMap(),
@@ -92,6 +97,7 @@ internal fun PhotosScreen(vm: VaultViewModel, files: List<CloudFileEntity>, auth
     val highlightedAction by vm.highlightedMediaAction.collectAsStateWithLifecycle()
     val freeSpace by vm.freeSpace.collectAsStateWithLifecycle()
     val gridState = rememberLazyGridState()
+    val context = LocalContext.current
     // "source" is now controlled from Collections; Photos tab always shows All
     var source by rememberSaveable { mutableStateOf("All") }
     // 0 = Photos timeline, 1 = Collections
@@ -106,6 +112,7 @@ internal fun PhotosScreen(vm: VaultViewModel, files: List<CloudFileEntity>, auth
     var showCreateAlbum by remember { mutableStateOf(false) }
     var pendingFreeUpWorkflow by remember { mutableStateOf(false) }
     var freeUpScanStarted by remember { mutableStateOf(false) }
+    var shareInProgress by remember { mutableStateOf(false) }
     fun exitSelection() {
         selection.clear()
         selectionMode = false
@@ -177,19 +184,27 @@ internal fun PhotosScreen(vm: VaultViewModel, files: List<CloudFileEntity>, auth
             else -> library
         }
         val positions = gallery.withIndex().associate { it.value.key to it.index }
-        GallerySnapshot(gallery, library, positions, gallery.groupBy { month(it.createdAt) }.toList(), galleryDevice.associateBy { it.uri })
+        GallerySnapshot(
+            items = gallery,
+            library = library,
+            selectables = gallery.map(GalleryItem::selectable),
+            positions = positions,
+            sections = gallery.groupBy { month(it.createdAt) }.toList(),
+            photosByUri = galleryDevice.associateBy { it.uri },
+        )
         } finally { android.os.Trace.endSection() }
         }
     }
     val gallery = gallerySnapshot.items
     val libraryItems = gallerySnapshot.library
+    val gallerySelectables = gallerySnapshot.selectables
     val galleryPositions = gallerySnapshot.positions
     val gallerySections = gallerySnapshot.sections
     val localPhotoByUri = gallerySnapshot.photosByUri
     val cloudMediaCount = remember(libraryItems) { libraryItems.count { it.cloud != null } }
     val deviceMediaCount = remember(libraryItems) { libraryItems.count { it.deviceUri != null } }
     LaunchedEffect(gallery) {
-        selection.updateMedia(gallery.map { it.selectable() }, localPhotoByUri) { month(it.createdAt) }
+        selection.updateMedia(gallerySelectables, localPhotoByUri) { month(it.createdAt) }
     }
     val scope = rememberCoroutineScope()
     LaunchedEffect(gridState, gallery, photosTab) {
@@ -197,26 +212,37 @@ internal fun PhotosScreen(vm: VaultViewModel, files: List<CloudFileEntity>, auth
             vm.thumbnailWindow("photos", emptyList())
             return@LaunchedEffect
         }
+        var lastThumbnailVisibleKeys: List<String>? = null
         snapshotFlow {
-            val visibleItemInfos = gridState.layoutInfo.visibleItemsInfo
-            val positions = visibleItemInfos.mapNotNull { info ->
-                val key = info.key as? String ?: return@mapNotNull null
-                galleryPositions[key]
+            val visibleItems = gridState.layoutInfo.visibleItemsInfo
+            Triple(visibleItems.firstOrNull()?.key as? String, visibleItems.lastOrNull()?.key as? String, gridState.isScrollInProgress)
+        }.distinctUntilChanged().collectLatest { (_, _, scrolling) ->
+            val visible = gridState.layoutInfo.visibleItemsInfo.mapNotNull { it.key as? String }
+            val positions = visible.mapNotNull(galleryPositions::get)
+            if (positions.isEmpty()) {
+                if (!lastThumbnailVisibleKeys.isNullOrEmpty()) {
+                    vm.thumbnailWindow("photos", emptyList())
+                    lastThumbnailVisibleKeys = emptyList()
+                }
+                return@collectLatest
             }
-            val visibleItems = visibleItemInfos.mapNotNull { info -> (info.key as? String)?.let { key -> gallery.getOrNull(galleryPositions[key] ?: -1) } }
-            val localCandidates = visibleItems.filter { it.deviceUri != null && it.cloud == null }.mapNotNull { it.deviceUri?.let(localPhotoByUri::get) }
-            val cloudCandidates = visibleItems.filter { it.deviceUri == null }.mapNotNull { it.cloud }
-            if (positions.isEmpty()) Triple(emptyList<CloudFileEntity>(), emptySet(), emptyList<DevicePhoto>() to emptyList<CloudFileEntity>()) else {
-                val first = (positions.min() - 6).coerceAtLeast(0)
-                val last = (positions.max() + 6).coerceAtMost(gallery.size - 1)
-                val thumbnailFiles = gallery.subList(first, last + 1).asSequence()
-                    .filter { it.deviceUri == null }.mapNotNull { it.cloud }.distinctBy { it.key }.toList()
-                val visible = gridState.layoutInfo.visibleItemsInfo.mapNotNull { it.key as? String }.toSet()
-                Triple(thumbnailFiles, visible, localCandidates to cloudCandidates)
+            val first = (positions.min() - 6).coerceAtLeast(0)
+            val last = (positions.max() + 6).coerceAtMost(gallery.size - 1)
+            val thumbnailFiles = gallery.subList(first, last + 1).asSequence()
+                .filter { it.deviceUri == null }.mapNotNull { it.cloud }.distinctBy { it.key }.toList()
+            if (lastThumbnailVisibleKeys != visible) {
+                vm.thumbnailWindow("photos", thumbnailFiles, visible.toSet())
+                lastThumbnailVisibleKeys = visible
             }
-        }.distinctUntilChanged().collect { (thumbnailFiles, visible, candidates) ->
-            vm.thumbnailWindow("photos", thumbnailFiles, visible)
-            if (source != "Cloud") vm.reconcileGalleryWindow(candidates.first, candidates.second, files, auth.accountId, destinationId)
+            // Hashing local bytes can compete with visible image decoding. Let scrolling settle;
+            // collector cancellation immediately resumes reconciliation when the window is stable.
+            if (source != "Cloud" && !scrolling) {
+                kotlinx.coroutines.delay(180)
+                val visibleItems = visible.mapNotNull { key -> galleryPositions[key]?.let(gallery::getOrNull) }
+                val localCandidates = visibleItems.filter { it.deviceUri != null && it.cloud == null }.mapNotNull { it.deviceUri?.let(localPhotoByUri::get) }
+                val cloudCandidates = visibleItems.filter { it.deviceUri == null }.mapNotNull { it.cloud }
+                vm.reconcileGalleryWindow(localCandidates, cloudCandidates, files, auth.accountId, destinationId)
+            }
         }
     }
     LaunchedEffect(freeUpWorkflowRequested) {
@@ -276,10 +302,8 @@ internal fun PhotosScreen(vm: VaultViewModel, files: List<CloudFileEntity>, auth
             )
         } else {
             // Photos timeline
-            Column(Modifier.fillMaxSize()) {
-                if (selectionMode) {
-                    GallerySelectionToolbar(selection) { exitSelection() }
-                }
+            Box(Modifier.fillMaxSize()) {
+              Column(Modifier.matchParentSize()) {
                 // Active category filter chip — only shown when a non-All filter is active
                 if (source != "All") {
                     Row(
@@ -331,22 +355,31 @@ internal fun PhotosScreen(vm: VaultViewModel, files: List<CloudFileEntity>, auth
                     Row(Modifier.weight(1f)) {
                         LazyVerticalGrid(state = gridState, modifier = Modifier.weight(1f), columns = GridCells.Adaptive(110.dp), contentPadding = PaddingValues(start = 3.dp, end = 3.dp, bottom = if (selectionMode) 160.dp else 96.dp), horizontalArrangement = Arrangement.spacedBy(3.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                             gallerySections.forEach { (month, items) ->
-                                item(span = { GridItemSpan(maxLineSpan) }, key = "month:$month") {
+                                item(span = { GridItemSpan(maxLineSpan) }, key = "month:$month", contentType = "month-header") {
                                     val monthSelection by selection.groupState(month).collectAsStateWithLifecycle()
-                                    Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 12.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    Row(Modifier.fillMaxWidth().height(64.dp).padding(start = 16.dp, end = 8.dp, top = 12.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                                         Text(month, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-                                        if (selectionMode && monthSelection.totalCount > 0) TextButton(onClick = { scope.launch { selection.toggleGroup(month) } }) { Text(if (monthSelection.allSelected) "Deselect all" else "Select all${if (monthSelection.selectedCount > 0) " · ${monthSelection.selectedCount}/${monthSelection.totalCount}" else ""}") }
+                                        if (selectionMode && monthSelection.totalCount > 0) TextButton(onClick = {
+                                            val totalSelected = selection.summary.value.selectedCount
+                                            if (monthSelection.allSelected && monthSelection.selectedCount == totalSelected && GallerySelection.shouldExitAfterDeselect(totalSelected)) exitSelection()
+                                            else scope.launch { selection.toggleGroup(month) }
+                                        }) { Text(if (monthSelection.allSelected) "Deselect all" else "Select all${if (monthSelection.selectedCount > 0) " · ${monthSelection.selectedCount}/${monthSelection.totalCount}" else ""}") }
                                     }
                                 }
-                                items(items, key = { it.key }) { item ->
+                                items(items, key = { it.key }, contentType = { "media" }) { item ->
                                     DisposableEffect(item.key) { onDispose { selection.releaseItemState(item.key) } }
                                     val selectedFlow = remember(item.key) { selection.itemState(item.key) }
                                     val selected by selectedFlow.collectAsStateWithLifecycle()
                                     val thumbnailFlow = remember(item.cloud?.key) { item.cloud?.let { vm.thumbnailState(it.key) } }
                                     val thumbnail by (thumbnailFlow?.collectAsStateWithLifecycle() ?: remember { mutableStateOf(PhotosThumbnailState.UiState()) })
+                                    val image = item.deviceUri ?: thumbnail.path
+                                    var imageFailed by remember(image) { mutableStateOf(false) }
                                     Box(Modifier.aspectRatio(1f).background(MaterialTheme.colorScheme.surfaceContainer).combinedClickable(
                                         onClick = {
-                                            if (selectionMode) selection.toggle(item.key)
+                                            if (selectionMode) {
+                                                if (selected && GallerySelection.shouldExitAfterDeselect(selection.summary.value.selectedCount)) exitSelection()
+                                                else selection.toggle(item.key)
+                                            }
                                             else viewer = item
                                         },
                                         onLongClick = {
@@ -354,13 +387,16 @@ internal fun PhotosScreen(vm: VaultViewModel, files: List<CloudFileEntity>, auth
                                             if (!selected) selection.toggle(item.key)
                                         }
                                     )) {
-                                        val image = item.deviceUri ?: thumbnail.path
                                         val thumbnailError = thumbnail.error
-                                        val painter = image?.let { rememberAsyncImagePainter(it) }
-                                        val imageState = if (painter != null) painter.state.collectAsState().value else null
-                                        if (painter != null) Image(painter, item.name, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                                        if (image != null) AsyncImage(
+                                            model = image,
+                                            contentDescription = item.name,
+                                            modifier = Modifier.fillMaxSize(),
+                                            contentScale = ContentScale.Crop,
+                                            onState = { imageFailed = it is AsyncImagePainter.State.Error },
+                                        )
                                         else Icon(if (item.isVideo) Icons.Default.Videocam else Icons.Default.Image, null, Modifier.align(Alignment.Center).size(32.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                                        if (thumbnailError != null || imageState is AsyncImagePainter.State.Error) {
+                                        if (thumbnailError != null || imageFailed) {
                                             Surface(Modifier.align(Alignment.TopEnd).padding(4.dp), color = MaterialTheme.colorScheme.errorContainer.copy(alpha = .96f), shape = RoundedCornerShape(6.dp)) {
                                                 Row(Modifier.padding(start = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                                                     Icon(Icons.Default.BrokenImage, "Preview unavailable", Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onErrorContainer)
@@ -393,6 +429,15 @@ internal fun PhotosScreen(vm: VaultViewModel, files: List<CloudFileEntity>, auth
                         }
                         GalleryScrollbar(gridState, Modifier.fillMaxHeight().width(16.dp).padding(vertical = 4.dp))
                     }
+                }
+            }
+                if (selectionMode) {
+                    GallerySelectionToolbar(
+                        selection = selection,
+                        onCancel = { exitSelection() },
+                        onDeselectLast = { exitSelection() },
+                        modifier = Modifier.align(Alignment.TopCenter).zIndex(1f).padding(top = 4.dp),
+                    )
                 }
             }
         }
@@ -450,6 +495,7 @@ internal fun PhotosScreen(vm: VaultViewModel, files: List<CloudFileEntity>, auth
             freeUpEnabled = selectionSummary.selectedCount > 0,
             binEnabled = selectionSummary.selectedCount > 0,
             downloadEnabled = selectionSummary.selectedCount > 0,
+            shareEnabled = selectionSummary.selectedCount > 0 && !shareInProgress,
             onAddToAlbum = { vm.highlightedMediaAction.value = VaultViewModel.MediaAction.AddToAlbum; showAddToAlbum = true },
             onFreeUpSpace = {
                 vm.highlightedMediaAction.value = VaultViewModel.MediaAction.FreeUpSpace
@@ -485,7 +531,43 @@ internal fun PhotosScreen(vm: VaultViewModel, files: List<CloudFileEntity>, auth
                     }
                 }
             },
-            onSelectAll = { scope.launch { if (selection.summary.value.allSelected) selection.deselectAll() else selection.selectAll() } },
+            onShare = {
+                scope.launch {
+                    val selected = selection.selectedItems()
+                    if (selected.isEmpty() || shareInProgress) return@launch
+                    shareInProgress = true
+                    try {
+                        val uris = selected.map { item ->
+                            item.deviceUri?.toUri() ?: item.cloudKey?.let { key ->
+                                val cloud = files.firstOrNull { it.key == key }
+                                    ?: error("A selected cloud item is unavailable. Refresh the cloud index and try again.")
+                                vm.prepareShareUri(cloud)
+                            } ?: error("A selected item is unavailable to share.")
+                        }
+                        val mimeTypes = selected.mapNotNull { it.mimeType.substringBefore('/').takeIf(String::isNotBlank) }.distinct()
+                        val mimeType = if (mimeTypes.size == 1) "${mimeTypes.single()}/*" else "*/*"
+                        val send = Intent(if (uris.size == 1) Intent.ACTION_SEND else Intent.ACTION_SEND_MULTIPLE)
+                            .setType(mimeType)
+                            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        if (uris.size == 1) send.putExtra(Intent.EXTRA_STREAM, uris.single())
+                        else send.putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(uris))
+                        val clip = ClipData.newUri(context.contentResolver, "Shared media", uris.first())
+                        uris.drop(1).forEach { clip.addItem(ClipData.Item(it)) }
+                        send.clipData = clip
+                        context.startActivity(Intent.createChooser(send, "Share"))
+                        exitSelection()
+                    } catch (error: Exception) {
+                        vm.message.value = error.message ?: "Could not prepare the selected items for sharing."
+                    } finally {
+                        shareInProgress = false
+                    }
+                }
+            },
+            onSelectAll = {
+                val summary = selection.summary.value
+                if (summary.allSelected && GallerySelection.shouldExitAfterDeselect(summary.selectedCount)) exitSelection()
+                else scope.launch { if (summary.allSelected) selection.deselectAll() else selection.selectAll() }
+            },
             onCancel = { exitSelection() },
             modifier = Modifier.align(Alignment.BottomCenter),
         )
@@ -538,16 +620,32 @@ internal fun PhotosScreen(vm: VaultViewModel, files: List<CloudFileEntity>, auth
 
 
 @Composable
-private fun GallerySelectionToolbar(selection: GallerySelectionModel, onCancel: () -> Unit) {
+private fun GallerySelectionToolbar(
+    selection: GallerySelectionModel,
+    onCancel: () -> Unit,
+    onDeselectLast: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
     val summary by selection.summary.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
-    Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-        TextButton(onClick = { scope.launch { if (summary.selectedCount > 0) selection.deselectAll() else selection.selectAll() } }) {
-            Text(if (summary.selectedCount > 0) "Deselect all" else "Select all")
+    Surface(
+        modifier = modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+        shape = RoundedCornerShape(24.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = .96f),
+        tonalElevation = 6.dp,
+        shadowElevation = 6.dp,
+    ) {
+        Row(Modifier.padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = {
+                if (summary.selectedCount > 0 && GallerySelection.shouldExitAfterDeselect(summary.selectedCount)) onDeselectLast()
+                else scope.launch { if (summary.selectedCount > 0) selection.deselectAll() else selection.selectAll() }
+            }) {
+                Text(if (summary.selectedCount > 0) "Deselect all" else "Select all")
+            }
+            Text("${if (summary.selectedCount == 0) "None selected" else if (summary.allSelected) "All selected" else "Some selected"} · ${summary.selectedCount}/${summary.totalCount} · ${humanSize(summary.selectedBytes)}",
+                Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            TextButton(onClick = onCancel) { Text("Cancel") }
         }
-        Text("${if (summary.selectedCount == 0) "None selected" else if (summary.allSelected) "All selected" else "Some selected"} · ${summary.selectedCount}/${summary.totalCount} · ${humanSize(summary.selectedBytes)}",
-            Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        TextButton(onClick = onCancel) { Text("Cancel") }
     }
 }
 
@@ -632,38 +730,46 @@ private fun GalleryScrollbar(state: LazyGridState, modifier: Modifier = Modifier
                 }
             }
     }
-    val info = state.layoutInfo
-    val total = info.totalItemsCount
-    val shown = info.visibleItemsInfo.size.coerceAtLeast(1)
-    val fraction = if (total <= shown) 0f else state.firstVisibleItemIndex.toFloat() / (total - shown).coerceAtLeast(1)
-    val thumbFraction = if (total <= 0) 1f else (shown.toFloat() / total).coerceIn(.06f, 1f)
-    val currentThumbFraction by rememberUpdatedState(thumbFraction)
-    val thumbAlpha by animateFloatAsState(if (visible || dragging) 1f else .28f, label = "Gallery scrollbar fade")
-    BoxWithConstraints(modifier = modifier
-        .alpha(thumbAlpha)
-        .pointerInput(total) {
+    val thumbAlpha = animateFloatAsState(if (visible || dragging) 1f else .28f, label = "Gallery scrollbar fade")
+    val trackColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = .7f)
+    val thumbColor = MaterialTheme.colorScheme.primary
+    Canvas(modifier = modifier
+        .pointerInput(state) {
             detectDragGestures(
                 onDragStart = { dragging = true; visible = true },
                 onDragEnd = { dragging = false },
                 onDragCancel = { dragging = false },
                 onDrag = { change, _ ->
                     change.consume()
+                    val info = state.layoutInfo
+                    val total = info.totalItemsCount
+                    val shown = info.visibleItemsInfo.size.coerceAtLeast(1)
                     val track = size.height.toFloat()
-                    val thumb = track * currentThumbFraction
+                    val fraction = if (total <= 0) 1f else (shown.toFloat() / total).coerceIn(.06f, 1f)
+                    val thumb = track * fraction
                     val next = ((change.position.y - thumb / 2) / (track - thumb).coerceAtLeast(1f)).coerceIn(0f, 1f)
                     scope.launch { state.scrollToItem(((total - shown).coerceAtLeast(0) * next).toInt()) }
                 }
             )
-        }, contentAlignment = Alignment.TopCenter) {
-        Box(Modifier.fillMaxHeight().width(3.dp).clip(RoundedCornerShape(2.dp)).background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = .7f)))
-        BoxWithConstraints(Modifier.fillMaxHeight().width(10.dp), contentAlignment = Alignment.TopCenter) {
-            val trackHeight = maxHeight
-            val thumbHeight = (trackHeight * thumbFraction).coerceAtLeast(28.dp).coerceAtMost(trackHeight)
-            Box(Modifier.fillMaxWidth().height(thumbHeight).offset(y = (trackHeight - thumbHeight) * fraction)
-                .clip(RoundedCornerShape(8.dp)).background(MaterialTheme.colorScheme.primary.copy(alpha = if (dragging) .95f else .72f)))
-        }
+        }) {
+        val info = state.layoutInfo
+        val total = info.totalItemsCount
+        val shown = info.visibleItemsInfo.size.coerceAtLeast(1)
+        val fraction = if (total <= shown) 0f else state.firstVisibleItemIndex.toFloat() / (total - shown).coerceAtLeast(1)
+        val thumbFraction = if (total <= 0) 1f else (shown.toFloat() / total).coerceIn(.06f, 1f)
+        val thumbWidth = 10.dp.toPx()
+        val trackWidth = 3.dp.toPx()
+        val thumbHeight = (size.height * thumbFraction).coerceAtLeast(28.dp.toPx()).coerceAtMost(size.height)
+        val thumbTop = (size.height - thumbHeight) * fraction
+        drawRoundRect(trackColor.copy(alpha = trackColor.alpha * thumbAlpha.value), Offset((size.width - trackWidth) / 2, 0f), androidx.compose.ui.geometry.Size(trackWidth, size.height), CornerRadius(trackWidth / 2))
+        drawRoundRect(thumbColor.copy(alpha = (if (dragging) .95f else .72f) * thumbAlpha.value),
+            Offset((size.width - thumbWidth) / 2, thumbTop), androidx.compose.ui.geometry.Size(thumbWidth, thumbHeight), CornerRadius(thumbWidth / 2))
     }
 }
 
 internal fun date(value: Long) = SimpleDateFormat("d MMM yyyy", Locale.getDefault()).format(Date(value))
-private fun month(value: Long) = SimpleDateFormat("MMMM yyyy", Locale.getDefault()).format(Date(value))
+private val monthFormatter = ThreadLocal<SimpleDateFormat>()
+private fun month(value: Long): String {
+    val formatter = monthFormatter.get() ?: SimpleDateFormat("MMMM yyyy", Locale.getDefault()).also(monthFormatter::set)
+    return formatter.format(Date(value))
+}

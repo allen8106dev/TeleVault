@@ -20,13 +20,13 @@ import javax.inject.Singleton
 
 fun td(type: String, vararg fields: Pair<String, Any?>) = JSONObject().put("@type", type).apply { fields.forEach { (key, value) -> put(key, value ?: JSONObject.NULL) } }
 
-class TelegramException(val code: Int, retryAfterSeconds: Long? = null) : CloudOperationException(when {
+class TelegramException(val code: Int, retryAfterSeconds: Long? = null, resourceMissing: Boolean = code == 404) : CloudOperationException(when {
     code == 429 -> "Telegram asked us to wait${retryAfterSeconds?.let { " $it seconds" } ?: ""}. Please retry later."
     code == 401 -> "Your Telegram session has expired. Please connect again."
     code == 400 -> "Telegram could not accept this request. Check your input and try again."
     code == 403 -> "Telegram denied access. Check that you own the private storage channel."
     else -> "Telegram could not finish this request. Please try again."
-}, transient = code == 429 || code >= 500, retryAfterSeconds = retryAfterSeconds, rateLimited = code == 429)
+}, transient = code == 429 || code >= 500, retryAfterSeconds = retryAfterSeconds, rateLimited = code == 429, resourceMissing = resourceMissing)
 
 @Singleton
 class TdJsonClient @Inject constructor(@param:ApplicationContext private val context: Context, private val keys: DatabaseKeyStore,
@@ -101,7 +101,11 @@ class TdJsonClient @Inject constructor(@param:ApplicationContext private val con
     private fun error(value: JSONObject): TelegramException {
         val message = value.optString("message")
         val wait = Regex("(?:FLOOD_WAIT_|retry after )(\\d+)").find(message)?.groupValues?.get(1)?.toLongOrNull()
-        return TelegramException(value.optInt("code"), wait)
+        val missingMessage = value.optInt("code") == 404 ||
+            message.contains("message not found", ignoreCase = true) ||
+            message.contains("message to delete not found", ignoreCase = true) ||
+            message.contains("message_id_invalid", ignoreCase = true)
+        return TelegramException(value.optInt("code"), wait, resourceMissing = missingMessage)
     }
 
     private suspend fun handleUpdate(value: JSONObject) {

@@ -6,6 +6,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.*
 import androidx.compose.foundation.*
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -17,6 +18,8 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
@@ -45,6 +48,8 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 private data class DrawerTab(val route: String, val label: String, val icon: ImageVector)
 private val drawerTabs = listOf(
@@ -97,7 +102,7 @@ fun TeleVaultApp(vm: VaultViewModel, prefs: Preferences) {
     }
     val documents = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { vm.upload(it) }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(50)) { vm.upload(it) }
-    LaunchedEffect(message) { message?.let { snackbar.showSnackbar(it, duration = SnackbarDuration.Long); vm.message.value = null } }
+    LaunchedEffect(message) { message?.let { snackbar.showSnackbar(it, duration = SnackbarDuration.Short); vm.message.value = null } }
     BackHandler(enabled = drawerState.isOpen) { scope.launch { drawerState.close() } }
     ModalNavigationDrawer(
         drawerState = drawerState,
@@ -120,7 +125,37 @@ fun TeleVaultApp(vm: VaultViewModel, prefs: Preferences) {
         },
     ) {
         Scaffold(
-            snackbarHost = { SnackbarHost(snackbar) },
+            snackbarHost = {
+                Box(Modifier.fillMaxSize()) {
+                    SnackbarHost(
+                        hostState = snackbar,
+                        modifier = Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 72.dp),
+                        snackbar = { data ->
+                            var dragX by remember(data) { mutableFloatStateOf(0f) }
+                            Snackbar(
+                                modifier = Modifier
+                                    .offset { IntOffset(dragX.roundToInt(), 0) }
+                                    .pointerInput(data) {
+                                        dragX = 0f
+                                        detectHorizontalDragGestures(
+                                            onHorizontalDrag = { _, amount -> dragX += amount },
+                                            onDragEnd = {
+                                                if (abs(dragX) > size.width * .22f) data.dismiss()
+                                                dragX = 0f
+                                            },
+                                            onDragCancel = { dragX = 0f },
+                                        )
+                                    },
+                                action = data.visuals.actionLabel?.let { label ->
+                                    { TextButton(onClick = data::performAction) { Text(label) } }
+                                },
+                                dismissAction = { IconButton(onClick = data::dismiss) { Icon(Icons.Default.Close, contentDescription = "Dismiss") } },
+                                content = { Text(data.visuals.message) },
+                            )
+                        },
+                    )
+                }
+            },
             topBar = {
                 TopAppBar(
                     title = { Text("TeleVault", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold) },

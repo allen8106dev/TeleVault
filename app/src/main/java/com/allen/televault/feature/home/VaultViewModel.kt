@@ -44,7 +44,7 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
     val binnedMedia = auth.map { it.accountId }.distinctUntilChanged().flatMapLatest { collections.binnedMedia(it) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
-    enum class MediaAction { AddToAlbum, FreeUpSpace, Bin, Download }
+    enum class MediaAction { AddToAlbum, FreeUpSpace, Bin, Download, Share }
     val highlightedMediaAction = MutableStateFlow<MediaAction?>(null)
     val devicePhotos = MutableStateFlow<List<DevicePhoto>>(emptyList())
     data class FreeSpaceItem(val photo: DevicePhoto, val cloud: CloudFileEntity, val sha256: String)
@@ -223,21 +223,21 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
         }
     }
     suspend fun planPermanentDelete(mediaKeys: List<String>) = collections.planPermanentDelete(auth.value.accountId, mediaKeys)
-    fun finishPermanentDelete(result: PermanentDeleteResult, deleteCloud: Boolean, localApproved: Boolean) = action {
-        if (!localApproved && result.localUris.isNotEmpty()) {
+    fun finishPermanentDelete(result: PermanentDeleteResult, localActionConfirmed: Boolean) = action {
+        if (!localActionConfirmed && result.localUris.isNotEmpty()) {
             message.value = "Android deletion was cancelled. Bin items were left unchanged."
             return@action
         }
-        repository.finishPermanentDelete(auth.value.accountId, result, deleteCloud)
+        repository.finishPermanentDelete(auth.value.accountId, result)
         loadDevicePhotos()
         val cloudNote = when {
-            !deleteCloud -> "Telegram copies were kept."
-            result.preservedCloud > 0 && result.cloudFiles.isNotEmpty() -> "Deleted ${result.cloudFiles.size} Telegram ${if (result.cloudFiles.size == 1) "copy" else "copies"}; ${result.preservedCloud} shared cloud ${if (result.preservedCloud == 1) "copy was" else "copies were"} kept."
+            result.preservedCloud > 0 && result.cloudFiles.isNotEmpty() -> "Deleted ${result.cloudFiles.size} Telegram ${if (result.cloudFiles.size == 1) "copy" else "copies"}; ${result.preservedCloud} shared Telegram ${if (result.preservedCloud == 1) "copy was" else "copies were"} kept."
             result.preservedCloud > 0 -> "${result.preservedCloud} shared Telegram ${if (result.preservedCloud == 1) "copy was" else "copies were"} kept."
             result.cloudFiles.isNotEmpty() -> "Deleted ${result.cloudFiles.size} Telegram ${if (result.cloudFiles.size == 1) "copy" else "copies"}."
-            else -> "No Telegram copies were deleted."
+            else -> "No Telegram copies needed deletion."
         }
-        message.value = "Permanently deleted ${result.mediaKeys.size} ${if (result.mediaKeys.size == 1) "item" else "items"}. $cloudNote"
+        val localNote = if (Build.VERSION.SDK_INT < 30 && result.localUris.isNotEmpty()) " Local copies remain on this Android version." else ""
+        message.value = "Permanently removed ${result.mediaKeys.size} ${if (result.mediaKeys.size == 1) "item" else "items"} from the Bin. $cloudNote$localNote"
     }
     fun downloadAll(files: List<CloudFileEntity>) = action {
         val queued = repository.queueDownloads(files)
@@ -248,6 +248,7 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
     fun moveFile(file: CloudFileEntity, folderId: String?) = action("File moved without uploading it again.") { repository.moveFile(file, folderId) }
     fun rebuild() = action("Cloud index rebuilt from verified message metadata.") { repository.rebuildIndex() }
     fun export(file: CloudFileEntity, uri: Uri) = action("Verified copy saved to your chosen location.") { repository.export(file, uri) }
+    suspend fun prepareShareUri(file: CloudFileEntity): Uri = repository.prepareShareUri(file)
     fun open(file: CloudFileEntity) = action { repository.open(file) }
     fun theme(value: String) = action { preferences.theme(value) }
     fun wifi(value: Boolean) = action { preferences.wifi(value) }

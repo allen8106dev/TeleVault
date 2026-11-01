@@ -38,8 +38,24 @@ internal class CloudMediaRepository(
         try { loadThumbnail(current, allowFullFallback) }
         catch (cancelled: CancellationException) { throw cancelled }
         catch (error: Exception) {
-            if (!error.isStaleCloudReference()) throw error
-            val entity = refreshCloudRecord(current) ?: throw error
+            val confirmedMissing = (error as? CloudOperationException)?.resourceMissing == true
+            if (!confirmedMissing && !error.isStaleCloudReference()) throw error
+            val refreshed = try { provider.resolve(current.model()) }
+            catch (cancelled: CancellationException) { throw cancelled }
+            // Resolve failures (for example, offline or access denied) do not prove the
+            // indexed message is gone, so keep the Room row and let the UI expose Retry.
+            if (refreshed == null) {
+                dao.deleteFileIfUnchanged(current.key, current.id, current.messageId)
+                return@withPermit null
+            }
+            if (refreshed.accountId != current.accountId || refreshed.chatId != current.chatId ||
+                refreshed.messageId != current.messageId || refreshed.id != current.id) throw error
+            val entity = CloudFileEntity.from(refreshed).copy(
+                localPath = current.localPath.takeIf { current.sha256 == refreshed.sha256 },
+                indexGeneration = current.indexGeneration,
+                folderId = current.folderId.takeIf { current.folder == refreshed.folder },
+            )
+            dao.upsertFiles(listOf(entity))
             loadThumbnail(entity, allowFullFallback)
         }
     }

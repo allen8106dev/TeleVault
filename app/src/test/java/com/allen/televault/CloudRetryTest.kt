@@ -2,11 +2,17 @@ package com.allen.televault
 
 import com.allen.televault.data.repository.CloudRetry
 import com.allen.televault.domain.model.CloudOperationException
+import com.allen.televault.telegram.client.TelegramException
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
 
 class CloudRetryTest {
+    @Test fun missingTelegramMessageIsMarkedAsAStaleCloudReference() {
+        assertTrue(TelegramException(404).resourceMissing)
+        assertFalse(TelegramException(403).resourceMissing)
+    }
+
     @Test fun recoverableReadRetriesAndReturnsRecoveredValue() = runBlocking {
         var attempts = 0
         val value = CloudRetry.run(pause = {}) {

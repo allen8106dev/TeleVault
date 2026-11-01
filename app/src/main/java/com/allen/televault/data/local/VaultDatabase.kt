@@ -181,6 +181,8 @@ interface VaultDao {
     suspend fun duplicate(accountId: Long, chatId: Long, hash: String): CloudFileEntity?
     @Upsert suspend fun upsertFiles(files: List<CloudFileEntity>)
     @Query("DELETE FROM cloud_files WHERE `key` = :key") suspend fun deleteFile(key: String)
+    @Query("DELETE FROM cloud_files WHERE `key` = :key AND id = :id AND messageId = :messageId")
+    suspend fun deleteFileIfUnchanged(key: String, id: String, messageId: Long): Int
     @Query("DELETE FROM cloud_files WHERE accountId = :accountId AND chatId = :chatId AND messageId NOT IN (:ids)")
     suspend fun pruneIndex(accountId: Long, chatId: Long, ids: List<Long>)
     @Query("DELETE FROM cloud_files WHERE accountId = :accountId AND chatId = :chatId AND indexGeneration != :generation")

@@ -1,6 +1,12 @@
 # Implementation status
 
-Updated: 2026-10-29, Asia/Calcutta.
+Updated: 2026-11-01, Asia/Calcutta.
+
+## Release 1.7 status (2026-11-01)
+
+The package version is `versionName` 1.7 / `versionCode` 8. Settings > About and the navigation drawer read `BuildConfig.VERSION_NAME`. Photos selection controls overlay the timeline; month headers keep a fixed height so per-month selection buttons do not shift media when selection starts.
+
+Validation on 2026-11-01: `:app:assembleDebug`, `:app:testDebugUnitTest` (166 tests, 0 failures), `:app:lintDebug` (0 errors, 25 warnings), `:app:assembleDebugAndroidTest`, `verifyTdlibSources`, and `git diff --check` passed. Instrumentation and live Telegram behavior were not run.
 
 ## Release 1.6 status (2026-10-29)
 
@@ -375,3 +381,19 @@ Removed API ID/hash from Gradle-generated `BuildConfig`. A fresh install now pro
 ## Automatic backup toggle state (2026-10-29)
 
 Scoped the account-panel automatic-backup switch and status to the currently connected Telegram account and selected destination. A saved enablement for another account/channel now appears off for the current storage, and opens the setup flow instead of disabling the stale configuration. The initial library permission callback now reports when photo access was denied rather than proceeding to a failed preview without explanation. After the user reported that tapping the toggle did nothing, the Backup screen's disabled-until-recovery switch was changed to accept a tap, explain the missing account/destination/recovery prerequisite, and offer Rebuild cloud index when a destination is selected. Added coverage for account/destination scoping. Validation: `:app:assembleDebug`, `:app:testDebugUnitTest` (**164 tests, 0 failures**), `:app:lintDebug`, `:app:assembleDebugAndroidTest`, and `git diff --check` passed. Instrumentation and live automatic-backup behavior were not run on a device.
+
+## Photos rendering performance follow-up (2026-10-29)
+
+Photos grid media now uses Coil `AsyncImage`, which resolves requests against the cell's rendered constraints, so large local images and video frames can be decoded near tile size. The lazy grid marks month headers and media cells with stable content types for more effective composition reuse. Existing image errors still expose Retry, and cloud thumbnail windows, selection, status badges, and viewer routing are unchanged. `:app:compileDebugKotlin` passed. No unit/instrumented tests were run for this rendering-only change, and no physical-device frame-time, memory, or scroll comparison against Google Photos has been collected; the smoothness target remains unverified pending device profiling.
+
+## Photos scroll-path performance follow-up (2026-10-29)
+
+The `snapshotFlow` scroll observer now checks only the first and last visible cell keys plus scroll state on each frame. It builds the full visible-key set and thumbnail window only when a cell enters or leaves the viewport, instead of doing those list transformations on every pixel update. The custom scrollbar draws its track and thumb directly from scroll-state snapshots, avoiding layout-node recomposition for thumb movement. The already-visible cloud thumbnail window still updates immediately; local/cloud byte hashing waits until scrolling stops, then allows 180 ms for the visible set to settle and cancels if scrolling resumes, reducing disk-read competition with image decoding. Gallery selectable rows are prepared in the background gallery snapshot, and month formatting reuses a thread-local formatter instead of constructing one for each media item. `:app:compileDebugKotlin`, `:app:assembleDebug`, and `:app:assembleDebugAndroidTest` passed; Android test sources/APK were packaged but not executed. `:app:lintDebug` reached analysis but did not complete in this environment and was stopped. Unit tests were not run. `adb` is unavailable here, so actual scroll jank, memory, image-loading latency, and comparison with Google Photos remain unmeasured and require the target device.
+
+## Bin deletion and stale cloud entries (2026-11-01)
+
+Permanent Bin deletion now performs requested Telegram deletions before removing the selected Bin rows. If a cloud deletion fails, the rows stay in Bin and remain hidden from Photos; a Telegram message that was already deleted is accepted as a completed deletion. When thumbnail retrieval reports a missing Telegram message, the repository confirms absence and removes only the same cloud identity from Room, preventing stale entries from presenting retry-preview cards. Added coverage for Telegram missing-message classification. Validation: `:app:assembleDebug`, `:app:testDebugUnitTest` (**165 tests, 0 failures**), `:app:lintDebug` (**0 errors, 25 warnings**), `:app:assembleDebugAndroidTest`, `verifyTdlibSources`, and `git diff --check` passed. Instrumentation and live Telegram behavior were not run on a device.
+
+## Selection sharing and dismissible action messages (2026-11-01)
+
+Permanent Bin deletion no longer offers a keep-Telegram option and always deletes eligible Telegram copies. Selection exits when its last selected item is deselected. Photos has a Share drawer action that opens Android's native chooser; device media shares its MediaStore URI and cloud-only files are verified, copied to a temporary FileProvider cache, and shared with read access. Snackbar messages moved to the top, dismiss by swipe or close button, and expire after the short timeout. On Android 10 and earlier, local originals are kept because the system media-delete consent API is unavailable. Added unit coverage for last-item selection exit. Validation: `:app:assembleDebug`, `:app:testDebugUnitTest` (**166 tests, 0 failures**), `:app:lintDebug` (**0 errors, 25 warnings**), `:app:assembleDebugAndroidTest`, `verifyTdlibSources`, and `git diff --check` passed. Instrumentation, live Telegram deletion, and native chooser targets were not tested on a device.

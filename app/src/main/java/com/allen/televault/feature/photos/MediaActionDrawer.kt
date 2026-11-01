@@ -3,6 +3,7 @@ package com.allen.televault.feature.photos
 import androidx.compose.animation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -30,10 +31,12 @@ fun MediaActionDrawer(
     freeUpEnabled: Boolean,
     binEnabled: Boolean,
     downloadEnabled: Boolean,
+    shareEnabled: Boolean,
     onAddToAlbum: () -> Unit,
     onFreeUpSpace: () -> Unit,
     onBin: () -> Unit,
     onDownload: () -> Unit,
+    onShare: () -> Unit,
     onSelectAll: () -> Unit,
     onCancel: () -> Unit,
     modifier: Modifier = Modifier,
@@ -74,7 +77,7 @@ fun MediaActionDrawer(
                     TextButton(onClick = onSelectAll) { Text(if (summary.allSelected) "Deselect all" else "Select all") }
                     TextButton(onClick = onCancel) { Text("Done") }
                 }
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     DrawerAction(
                         icon = Icons.Default.PhotoAlbum,
                         label = "Add to album",
@@ -102,6 +105,13 @@ fun MediaActionDrawer(
                         enabled = downloadEnabled,
                         selected = highlighted == VaultViewModel.MediaAction.Download,
                         onClick = onDownload,
+                    )
+                    DrawerAction(
+                        icon = Icons.Default.Share,
+                        label = "Share",
+                        enabled = shareEnabled,
+                        selected = highlighted == VaultViewModel.MediaAction.Share,
+                        onClick = onShare,
                     )
                 }
             }

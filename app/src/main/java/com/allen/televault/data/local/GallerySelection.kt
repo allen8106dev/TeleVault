@@ -16,6 +16,8 @@ object GallerySelection {
     fun toggle(selected: Set<String>, key: String): Set<String> =
         if (key in selected) selected - key else selected + key
 
+    fun shouldExitAfterDeselect(selectedCount: Int): Boolean = selectedCount <= 1
+
     /** Toggles only keys in the requested dataset, preserving every selection outside it. */
     fun toggleGroup(selected: Set<String>, group: Collection<String>): Set<String> {
         if (group.isEmpty()) return selected

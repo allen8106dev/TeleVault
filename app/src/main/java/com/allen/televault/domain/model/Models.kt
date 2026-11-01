@@ -21,7 +21,7 @@ object AuthorizationMapper {
 enum class TransferState { QUEUED, PREPARING, UPLOADING, DOWNLOADING, VERIFYING, COMPLETED, FAILED, CANCELLED }
 enum class TransferDirection { UPLOAD, DOWNLOAD }
 
-open class CloudOperationException(message: String, val transient: Boolean, val retryAfterSeconds: Long? = null, val rateLimited: Boolean = false) : Exception(message)
+open class CloudOperationException(message: String, val transient: Boolean, val retryAfterSeconds: Long? = null, val rateLimited: Boolean = false, val resourceMissing: Boolean = false) : Exception(message)
 
 object TransferRules {
     val terminal = setOf(TransferState.COMPLETED, TransferState.FAILED, TransferState.CANCELLED)

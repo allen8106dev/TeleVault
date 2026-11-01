@@ -3,4 +3,5 @@
     <files-path name="verified_downloads" path="downloads/" />
     <cache-path name="verified_media" path="verified_media/" />
     <cache-path name="cloud_thumbnails" path="cloud_thumbnails/" />
+    <cache-path name="shared_files" path="shared_files/" />
 </paths>

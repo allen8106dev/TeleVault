@@ -93,19 +93,23 @@ private val media: DeviceMediaRepository,) {
     fun storageStats(account: Long, chat: Long): Flow<CloudStorageStats> = cloudCatalog.storageStats(account, chat)
     fun folders(account: Long, chat: Long) = cloudCatalog.folders(account, chat)
     fun transfers(account: Long) = cloudCatalog.transfers(account)
-    suspend fun finishPermanentDelete(account: Long, result: PermanentDeleteResult, deleteCloud: Boolean) = operationGate.withPermit {
+    suspend fun finishPermanentDelete(account: Long, result: PermanentDeleteResult) = operationGate.withPermit {
+        val deletingMediaKeys = result.mediaKeys.toSet()
+        for (file in result.cloudFiles) {
+            check(provider.currentAccountId() == file.accountId) { "Reconnect the Telegram account that owns the selected cloud items before deleting them." }
+            if (dao.binnedMediaKeysForCloud(account, file.key).any { it !in deletingMediaKeys }) continue
+            if (dao.albumMediaKeysForCloud(file.key).any { it !in deletingMediaKeys }) continue
+            // The user may already have removed this message in Telegram. Treat a verified
+            // missing reference as completed deletion so its stale Room row cannot return to Photos.
+            val current = provider.resolve(file.model())
+            if (current != null) provider.delete(file.model())
+            dao.deleteFile(file.key)
+        }
+        // Remove the durable hide marker only after every requested cloud deletion succeeded.
+        // If Telegram rejects one, the selected items remain in Bin and stay hidden from Photos.
         result.mediaKeys.chunked(400).forEach { keys ->
             dao.removeAlbumItemsByMediaKeys(keys)
             dao.deleteBinnedMedia(account, keys)
-        }
-        if (deleteCloud) {
-            for (file in result.cloudFiles) {
-                if (provider.currentAccountId() != file.accountId) continue
-                if (dao.binnedMediaKeysForCloud(account, file.key).isNotEmpty()) continue
-                if (dao.albumMediaKeysForCloud(file.key).isNotEmpty()) continue
-                provider.delete(file.model())
-                dao.deleteFile(file.key)
-            }
         }
     }
     suspend fun queueDownloads(files: List<CloudFileEntity>): Int {
@@ -684,6 +688,29 @@ private val media: DeviceMediaRepository,) {
                 check(local.isFile && local.length() == file.size && hash(local) == file.sha256) { "The cached copy is unavailable or changed. Download it again." }
                 local.inputStream().use { it.copyTo(out) }
             }
+        }
+    }
+    suspend fun prepareShareUri(file: CloudFileEntity): Uri = withContext(Dispatchers.IO) {
+        val root = File(context.cacheDir, "shared_files").apply { check(isDirectory || mkdirs()) { "Could not prepare a verified file for sharing." } }
+        val expireBefore = System.currentTimeMillis() - TimeUnit.HOURS.toMillis(24)
+        root.listFiles()?.filter { it.isFile && it.lastModified() < expireBefore }?.forEach(File::delete)
+        val target = File(root, "${file.accountId}_${file.chatId}_${file.messageId}_${UUID.randomUUID()}_${safeMediaFileName(file.name, file.mimeType)}")
+        val temporary = File(root, ".${UUID.randomUUID()}.partial")
+        try {
+            cloudMedia.viewMedia(file, progress = {}, verifying = {}) { verified ->
+                verified.inputStream().use { input ->
+                    temporary.outputStream().use { output -> input.copyTo(output, 256 * 1024) }
+                }
+                check(temporary.isFile && temporary.length() == file.size && hash(temporary) == file.sha256) {
+                    "The file could not be verified for sharing."
+                }
+                check(temporary.renameTo(target)) { "Could not prepare the verified file for sharing." }
+            }
+            androidx.core.content.FileProvider.getUriForFile(context, "${context.packageName}.files", target)
+        } catch (error: Exception) {
+            temporary.delete()
+            target.delete()
+            throw error
         }
     }
     suspend fun open(file: CloudFileEntity) = withContext(Dispatchers.IO) {
