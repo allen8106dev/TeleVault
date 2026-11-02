@@ -10,6 +10,7 @@ import com.allen.televault.data.repository.VaultRepository
 import com.allen.televault.data.repository.BackupRepository
 import com.allen.televault.data.repository.CollectionsRepository
 import com.allen.televault.data.repository.BackupPreview
+import com.allen.televault.data.repository.TelegramCacheCleanupPolicy
 import com.allen.televault.core.security.TelegramApiCredentialsStore
 import com.allen.televault.feature.backup.BackupFeatureState
 import com.allen.televault.feature.photos.PhotosThumbnailState
@@ -27,13 +28,19 @@ import javax.inject.Inject
 class VaultViewModel @Inject constructor(val repository: VaultRepository, private val preferences: VaultPreferences, private val media: DeviceMediaRepository,
     private val backup: BackupRepository, private val collections: CollectionsRepository, private val savedStateHandle: SavedStateHandle,
     private val telegramApiCredentials: TelegramApiCredentialsStore) : ViewModel() {
+    data class FilesSnapshot(val loaded: Boolean = false, val items: List<CloudFileEntity> = emptyList())
     val auth = repository.provider.auth
     val accountInfo = repository.provider.accountInfo
     val prefs = preferences.values.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
     val destination = repository.destination.asStateFlow()
     val storageStats = combine(auth, destination) { a, d -> a.accountId to (d?.id ?: 0L) }.flatMapLatest { (account, chat) -> repository.storageStats(account, chat) }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), CloudStorageStats(0, 0L))
-    val files = combine(auth, destination) { account, destination -> account.accountId to (destination?.id ?: 0) }
-        .flatMapLatest { (account, chat) -> repository.files(account, chat) }
+    val filesSnapshot = combine(auth, destination) { account, destination -> account.accountId to (destination?.id ?: 0) }
+        .flatMapLatest { (account, chat) ->
+            repository.files(account, chat).map { FilesSnapshot(loaded = true, items = it) }
+                .onStart { emit(FilesSnapshot()) }
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), FilesSnapshot())
+    val files = filesSnapshot.map { it.items }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
     val folders = combine(auth, destination) { account, destination -> account.accountId to (destination?.id ?: 0) }
         .flatMapLatest { (account, chat) -> repository.folders(account, chat) }
@@ -45,8 +52,10 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
     val binnedMedia = auth.map { it.accountId }.distinctUntilChanged().flatMapLatest { collections.binnedMedia(it) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
     enum class MediaAction { AddToAlbum, FreeUpSpace, Bin, Download, Share }
+    enum class MediaIndexState { LOADING, READY, FAILED }
     val highlightedMediaAction = MutableStateFlow<MediaAction?>(null)
     val devicePhotos = MutableStateFlow<List<DevicePhoto>>(emptyList())
+    val mediaIndexState = MutableStateFlow(MediaIndexState.LOADING)
     data class FreeSpaceItem(val photo: DevicePhoto, val cloud: CloudFileEntity, val sha256: String)
     data class FreeSpaceState(
         val scanning: Boolean = false, val scanned: Int = 0, val total: Int = 0,
@@ -124,6 +133,36 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
                     candidates.value = emptyList()
                 }
             }
+        }
+        viewModelScope.launch {
+            auth.map { it.accountId }.distinctUntilChanged().collectLatest { account ->
+                if (account == 0L) return@collectLatest
+                while (currentCoroutineContext().isActive) {
+                    try {
+                        val released = repository.cleanupCompletedUploadStages(account)
+                        if (released > 0L) message.value = "Removed ${humanSize(released)} of temporary copies from completed uploads. Cloud files and device originals were kept."
+                    }
+                    catch (cancelled: CancellationException) { throw cancelled }
+                    catch (_: Exception) { /* Keep transfer state intact if storage cleanup fails. */ }
+                    delay(TelegramCacheCleanupPolicy.CHECK_INTERVAL_MILLIS)
+                }
+            }
+        }
+        viewModelScope.launch {
+            combine(auth, destination) { account, selected -> account.accountId to selected?.id }
+                .distinctUntilChanged()
+                .collectLatest { (account, chat) ->
+                    if (account == 0L || chat == null || chat == 0L || auth.value.step != AuthStep.READY) return@collectLatest
+                    while (currentCoroutineContext().isActive) {
+                        try {
+                            val released = repository.trimTelegramMediaCache(account, chat)
+                            if (released > 0L) message.value = "Cleared ${humanSize(released)} of Telegram's local cache. Cloud files and device downloads were kept."
+                        }
+                        catch (cancelled: CancellationException) { throw cancelled }
+                        catch (_: Exception) { /* Cleanup is best effort; it must not interrupt Telegram or transfers. */ }
+                        delay(TelegramCacheCleanupPolicy.CHECK_INTERVAL_MILLIS)
+                    }
+                }
         }
         loadDevicePhotos()
         refreshCache()
@@ -253,7 +292,10 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
     fun theme(value: String) = action { preferences.theme(value) }
     fun wifi(value: Boolean) = action { preferences.wifi(value) }
     fun charging(value: Boolean) = action { preferences.charging(value) }
-    fun refreshCache() { viewModelScope.launch { cacheBytes.value = repository.cacheBytes() } }
+    fun refreshCache() { viewModelScope.launch {
+        repository.trimCache()
+        cacheBytes.value = repository.cacheBytes()
+    } }
     fun thumbnailWindow(files: List<CloudFileEntity>, visibleKeys: Set<String> = emptySet()) = photosThumbnails.window(files, visibleKeys)
     fun thumbnailWindow(consumer: String, files: List<CloudFileEntity>, visibleKeys: Set<String> = emptySet()) = photosThumbnails.window(consumer, files, visibleKeys)
     fun retryThumbnail(file: CloudFileEntity) = photosThumbnails.retry(file)
@@ -262,17 +304,26 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
         repository.clearCache()
         cacheBytes.value = repository.cacheBytes()
     }
+    fun releaseTelegramMediaCache() = action {
+        val released = repository.releaseTelegramMediaCache()
+        message.value = if (released > 0L) "Released ${humanSize(released)} of local Telegram copies. Cloud files and device downloads were kept."
+        else "No local Telegram copies could be released. Cloud files and device downloads were kept."
+    }
     fun loadDevicePhotos() {
         // Activity resume and the permission callback can arrive together. Keep one MediaStore
         // cursor traversal alive instead of launching duplicate scans of the same library.
         if (devicePhotosJob?.isActive == true) return
+        if (!galleryIndexLoaded) mediaIndexState.value = MediaIndexState.LOADING
         devicePhotosJob = viewModelScope.launch {
             val access = media.access()
             val checkpoint = withContext(Dispatchers.IO) { media.generationCheckpoint() }
             val eventVersion = mediaChangeVersion.get()
             mediaAccess.value = access
             if (!GalleryIndexRefreshPolicy.shouldRefresh(galleryIndexLoaded, indexedMediaChangeVersion != eventVersion, galleryIndexAccess, access,
-                    galleryIndexCheckpoint, checkpoint)) return@launch
+                    galleryIndexCheckpoint, checkpoint)) {
+                mediaIndexState.value = MediaIndexState.READY
+                return@launch
+            }
             galleryReconciliationJobs.values.forEach(Job::cancel)
             galleryReconciliationJobs.clear()
             attemptedGalleryReconciliation.clear()
@@ -290,9 +341,14 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
                 // will traverse again instead of treating an inconsistent cursor as current.
                 galleryIndexCheckpoint = after?.takeIf { it == before }
                 indexedMediaChangeVersion = eventVersion.takeIf { mediaChangeVersion.get() == eventVersion }
+                mediaIndexState.value = MediaIndexState.READY
             }
             catch (cancelled: CancellationException) { throw cancelled }
-            catch (_: Exception) { indexedMediaChangeVersion = null; message.value = "Device media could not be read. Check photo access in Android Settings. The previous gallery index was kept." }
+            catch (_: Exception) {
+                indexedMediaChangeVersion = null
+                mediaIndexState.value = if (galleryIndexLoaded) MediaIndexState.READY else MediaIndexState.FAILED
+                message.value = "Device media could not be read. Check photo access in Android Settings. The previous gallery index was kept."
+            }
             finally { android.os.Trace.endSection() }
         }
     }

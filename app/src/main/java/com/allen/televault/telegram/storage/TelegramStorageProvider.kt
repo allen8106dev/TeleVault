@@ -31,6 +31,27 @@ class TelegramStorageProvider @Inject constructor(private val client: TdJsonClie
         return auth.value.accountId
     }
 
+    override suspend fun optimizeLocalFileCache(chatId: Long, maxBytes: Long, ttlSeconds: Int, immunityDelaySeconds: Int): Long {
+        currentAccountId()
+        require(maxBytes >= 0L && ttlSeconds >= 0 && immunityDelaySeconds >= 0)
+        verifyDestination(chatId)
+        val response = client.request(td(
+            "optimizeStorage",
+            "size" to maxBytes,
+            "ttl" to ttlSeconds,
+            "count" to -1,
+            "immunity_delay" to immunityDelaySeconds,
+            // TeleVault sends every selected file as a Telegram document. Restrict cleanup to
+            // that one channel; TDLib's database, session, and all other chats remain untouched.
+            "file_types" to JSONArray().put(td("fileTypeDocument")),
+            "chat_ids" to JSONArray().put(chatId),
+            "exclude_chat_ids" to JSONArray(),
+            "return_deleted_file_statistics" to true,
+            "chat_limit" to 0,
+        ))
+        return response.optLong("size", 0L).coerceAtLeast(0L)
+    }
+
     override suspend fun discoverDestinations(): List<Destination> {
         currentAccountId()
         val ids = LoadedChatDiscovery.find(

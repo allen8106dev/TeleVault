@@ -1,6 +1,20 @@
 # Implementation status
 
-Updated: 2026-11-01, Asia/Calcutta.
+Updated: 2026-11-03, Asia/Calcutta.
+
+## Version 1.8: Photos startup, selection, and download fixes (2026-11-03)
+
+The Photos empty state is now gated on the current account/destination Room query, current gallery snapshot, and MediaStore load state, so startup and rotation display a placeholder grid until the complete initial snapshot is ready. Free up space waits for that snapshot and synchronizes the selection model before applying verified eligible items, fixing the first-click race. Long-press then drag across visible grid cells additively selects cells; selection is idempotent while the pointer crosses an item more than once. Download recovery now treats a missing or changed remembered local path as an unavailable cache copy and proceeds with the existing cloud download and size/SHA-256 verification instead of failing while hashing a deleted file. Added focused JVM coverage for stale and valid local paths and idempotent selection. Validation passed: `:app:assembleDebug`, `:app:testDebugUnitTest` (174 tests, 0 failures), `:app:lintDebug` (0 errors, 25 warnings), and `:app:assembleDebugAndroidTest`; `verifyTdlibSources` ran as a build dependency. No device or emulator was attached, so connected instrumentation and live Telegram behavior remain unverified.
+
+Release package is version 1.8 / versionCode 9. Releasing after a long press preserves the initial selection; subsequent taps still toggle selection. Settings > About and the navigation drawer read the version from `BuildConfig.VERSION_NAME`.
+
+## Local Telegram cache controls (2026-11-02)
+
+TDLib's private file cache is cleaned through its pinned `optimizeStorage` API, scoped to document files in the currently selected private channel and targeting 128 MiB. Verified viewing media is capped at 128 MiB and thumbnails at 32 MiB. Completed-upload staging copies are removed after verified completion, swept at startup, and covered by a six-hour WorkManager job; the connected phone's WorkManager database confirms the startup job succeeded and the periodic job is enqueued for a 21,600,000 ms interval. Android may defer periodic work, and force-stop pauses it until next launch. Active or unresolved uploads retain their source. On the connected phone, an audit found 1,426.54 MiB in staging folders for completed uploads. Those 10,417 completed-upload folders were removed; the measured staging directory then fell to 0 MiB. The revised debug build was installed and launched, and a follow-up measurement still shows only an empty 4 KiB staging directory. App-private `files`, `cache`, TDLib database, and Room database measured about 78 MiB total. The removed files were local staging copies for uploads already marked completed; no cloud messages or device originals were deleted. The 288 MiB media-cache target excludes databases, active upload staging, and intentional device downloads and is not a hard cap during a large active upload. Debug assembly, 171 unit tests, lint, and Android-test APK assembly passed for the background cleanup change. Connected instrumentation and live Telegram behavior were not run.
+
+## Photos selection and first-load reliability (2026-11-02)
+
+Account-panel Free up space now waits for the first completed MediaStore index before scanning, preventing an empty first-run scan. Photos displays a loading grid while that initial index is being read and shows the empty state only after a completed empty result. Selection details and the Cancel control remain in the bottom action drawer; the redundant top selection bar was removed. Validation passed: `:app:assembleDebug`, `:app:testDebugUnitTest` (166 tests, 0 failures), `:app:lintDebug` (0 errors, 25 warnings), `:app:assembleDebugAndroidTest`, `verifyTdlibSources`, and `git diff --check`. Instrumentation and live Telegram/device behavior were not run.
 
 ## Release 1.7 status (2026-11-01)
 

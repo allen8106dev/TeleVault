@@ -10,7 +10,7 @@ import javax.inject.Singleton
 
 private val Context.vaultDataStore by preferencesDataStore("vault_preferences")
 data class Preferences(val onboarded: Boolean = false, val theme: String = "system", val wifiOnly: Boolean = true, val chargingOnly: Boolean = false,
-    val cacheMb: Int = 512)
+    val cacheMb: Int = 128)
 
 data class BackupPreferences(val enabled: Boolean = false, val paused: Boolean = false, val videos: Boolean = false,
     val albums: Set<String> = emptySet(), val account: Long = 0, val chat: Long = 0)
@@ -18,7 +18,7 @@ data class BackupPreferences(val enabled: Boolean = false, val paused: Boolean =
 @Singleton
 class VaultPreferences @Inject constructor(@param:ApplicationContext private val context: Context) {
     private val store get() = context.vaultDataStore
-    val values: Flow<Preferences> = store.data.map { p -> Preferences(p[booleanPreferencesKey("onboarded")] ?: false, p[stringPreferencesKey("theme")] ?: "system", p[booleanPreferencesKey("wifi")] ?: true, p[booleanPreferencesKey("charging")] ?: false, p[intPreferencesKey("cache_mb")] ?: 512) }
+    val values: Flow<Preferences> = store.data.map { p -> Preferences(p[booleanPreferencesKey("onboarded")] ?: false, p[stringPreferencesKey("theme")] ?: "system", p[booleanPreferencesKey("wifi")] ?: true, p[booleanPreferencesKey("charging")] ?: false, (p[intPreferencesKey("cache_mb")] ?: 128).coerceIn(64, 128)) }
     val backup: Flow<BackupPreferences> = store.data.map { p -> BackupPreferences(
         p[booleanPreferencesKey("backup_enabled")] ?: false, p[booleanPreferencesKey("backup_paused")] ?: false,
         p[booleanPreferencesKey("backup_videos")] ?: false, p[stringSetPreferencesKey("backup_albums")] ?: emptySet(),
@@ -31,7 +31,7 @@ class VaultPreferences @Inject constructor(@param:ApplicationContext private val
         it[longPreferencesKey("backup_account")] = value.account
         it[longPreferencesKey("backup_chat")] = value.chat
     } }
-    suspend fun cacheLimit(mb: Int) { require(mb in setOf(256, 512, 1024, 2048)); store.edit { it[intPreferencesKey("cache_mb")] = mb } }
+    suspend fun cacheLimit(mb: Int) { require(mb in setOf(64, 128)); store.edit { it[intPreferencesKey("cache_mb")] = mb } }
     suspend fun completeOnboarding() { store.edit { it[booleanPreferencesKey("onboarded")] = true } }
     suspend fun theme(value: String) { require(value in setOf("system", "light", "dark")); store.edit { it[stringPreferencesKey("theme")] = value } }
     suspend fun wifi(value: Boolean) { store.edit { it[booleanPreferencesKey("wifi")] = value } }

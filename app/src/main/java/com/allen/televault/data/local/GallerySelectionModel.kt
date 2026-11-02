@@ -125,6 +125,18 @@ class GallerySelectionModel {
         publishSummary()
     }
 
+    /** Adds an item to the current selection without toggling an already selected item off. */
+    fun selectKey(key: String) = synchronized(lock) {
+        val item = itemsByKey[key] ?: return@synchronized
+        if (!selected.add(key)) return@synchronized
+        selectedBytes += item.size.coerceAtLeast(0)
+        val group = groupByUri[key]
+        if (group != null) selectedByGroup[group] = (selectedByGroup[group] ?: 0) + 1
+        itemFlows[key]?.value = true
+        if (group != null) groupFlows[group]?.value = groupSnapshot(group)
+        publishSummary()
+    }
+
     suspend fun toggleGroup(group: String) = withContext(Dispatchers.Default) {
         val context = currentCoroutineContext()
         synchronized(lock) {

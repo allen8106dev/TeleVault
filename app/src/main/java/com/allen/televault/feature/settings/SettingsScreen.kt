@@ -123,9 +123,21 @@ internal fun SettingsScreen(vm: VaultViewModel, prefs: Preferences, auth: AuthSt
                 "Storage" -> {
                     item { SettingsLink("Free up space", Icons.Default.CleaningServices) { section = "Free up space" } }
                     item { ListItem(headlineContent = { Text("Temporary media cache") }, supportingContent = { Text("${humanSize(cache)} used · Cached previews and verified media") }, trailingContent = { TextButton(onClick = vm::clearCache, enabled = !busy) { Text("Clear cache") } }) }
+                    item {
+                        ListItem(
+                            headlineContent = { Text("Telegram local copies") },
+                            supportingContent = { Text("Targets about 128 MB of Telegram files. While open and connected, TeleVault trims on launch and every 6 hours; cloud files can be downloaded again. Clear now removes local copies immediately.") },
+                            trailingContent = {
+                                TextButton(
+                                    onClick = vm::releaseTelegramMediaCache,
+                                    enabled = !busy && auth.step == AuthStep.READY && destination != null,
+                                ) { Text("Clear now") }
+                            },
+                        )
+                    }
                     item { Text("Cache limit", Modifier.padding(start = 20.dp, top = 8.dp), style = MaterialTheme.typography.titleSmall) }
                     item { Row(Modifier.padding(horizontal = 20.dp).horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf(256, 512, 1024, 2048).forEach { mb -> FilterChip(prefs.cacheMb == mb, onClick = { vm.cacheLimit(mb) }, label = { Text(if (mb < 1024) "$mb MB" else "${mb / 1024} GB") }, enabled = !busy) }
+                        listOf(64, 128).forEach { mb -> FilterChip(prefs.cacheMb == mb, onClick = { vm.cacheLimit(mb) }, label = { Text("$mb MB") }, enabled = !busy) }
                     } }
                     item { Text("This is local device cache usage. It does not measure your Telegram cloud library.", Modifier.padding(horizontal = 20.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
                 }

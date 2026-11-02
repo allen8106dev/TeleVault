@@ -22,8 +22,8 @@ android {
         applicationId = "com.allen.televault"
         minSdk = 26
         targetSdk = 37
-        versionCode = 8
-        versionName = "1.7"
+        versionCode = 9
+        versionName = "1.8"
         buildConfigField("String", "TDLIB_VERSION", quoted(tdlibProperties.getProperty("version")))
         buildConfigField("String", "TDLIB_COMMIT", quoted(tdlibProperties.getProperty("commit")))
 

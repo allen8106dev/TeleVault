@@ -57,4 +57,17 @@ class GallerySelectionModelTest {
         assertEquals(0L, model.summary.value.selectedBytes)
         assertEquals(0, model.groupState("May").value.selectedCount)
     }
+
+    @Test fun dragStyleSelectIsIdempotentAndKeepsAggregates() = runBlocking {
+        val model = GallerySelectionModel()
+        model.updateDataset(listOf(photo(1), photo(2))) { "May" }
+
+        model.selectKey("media:1")
+        model.selectKey("media:1")
+
+        assertEquals(1, model.summary.value.selectedCount)
+        assertEquals(1024L, model.summary.value.selectedBytes)
+        assertTrue(model.itemState("media:1").value)
+        assertEquals(1, model.groupState("May").value.selectedCount)
+    }
 }

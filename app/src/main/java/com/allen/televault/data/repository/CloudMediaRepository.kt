@@ -184,7 +184,10 @@ internal class CloudMediaRepository(
     }
 
     suspend fun cacheBytes(): Long = mediaCache.bytes() + thumbnailCache.bytes()
-    suspend fun trimCache(maxBytes: Long) = mediaCache.trim(maxBytes)
+    suspend fun trimCache(maxBytes: Long) {
+        mediaCache.trim(maxBytes)
+        thumbnailCache.trim()
+    }
     suspend fun clearCache() {
         mediaCache.clear()
         thumbnailCache.clear()

@@ -205,6 +205,8 @@ interface VaultDao {
     suspend fun downloadForFile(account: Long, chat: Long, cloudKey: String): TransferEntity?
     @Query("SELECT * FROM transfers WHERE accountId = :accountId AND state NOT IN ('COMPLETED', 'FAILED', 'CANCELLED')")
     suspend fun activeTransfers(accountId: Long): List<TransferEntity>
+    @Query("SELECT id FROM transfers WHERE accountId = :accountId AND direction = 'UPLOAD' AND state = 'COMPLETED'")
+    suspend fun completedUploadIds(accountId: Long): List<String>
     @Query("SELECT EXISTS(SELECT 1 FROM transfers t LEFT JOIN backup_candidates b ON b.id = t.id WHERE t.accountId = :accountId AND t.direction = 'UPLOAD' AND t.state = 'QUEUED' AND b.id IS NULL)")
     suspend fun hasQueuedUserUpload(accountId: Long): Boolean
     @Upsert suspend fun upsertTransfer(transfer: TransferEntity)

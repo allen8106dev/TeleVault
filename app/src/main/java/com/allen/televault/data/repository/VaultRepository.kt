@@ -444,7 +444,38 @@ private val media: DeviceMediaRepository,) {
             }
         } catch (error: Exception) { file.delete(); throw error }
     }
-    private fun cleanupStage(transfer: TransferEntity) { transfer.stagedPath?.let { File(it).delete() } }
+    private fun cleanupStage(transfer: TransferEntity) {
+        val root = File(context.noBackupFilesDir, "upload_staging").canonicalFile
+        val directory = File(root, transfer.id).canonicalFile
+        if (directory.parentFile == root) directory.deleteRecursively()
+    }
+    suspend fun cleanupCompletedUploadStages(accountId: Long): Long = withContext(Dispatchers.IO) {
+        require(accountId != 0L)
+        val root = File(context.noBackupFilesDir, "upload_staging").canonicalFile
+        if (!root.isDirectory) return@withContext 0L
+        val completedIds = dao.completedUploadIds(accountId).toHashSet()
+        var released = 0L
+        root.listFiles()?.forEach { directory ->
+            if (!directory.isDirectory || directory.name !in completedIds || directory.canonicalFile.parentFile != root) return@forEach
+            val files = directory.walkTopDown().filter { it.isFile }
+            val bytes = files.sumOf { it.length() }
+            if (directory.deleteRecursively()) released += bytes
+        }
+        released
+    }
+    suspend fun cleanupCompletedUploadStages(): Long = withContext(Dispatchers.IO) {
+        val root = File(context.noBackupFilesDir, "upload_staging").canonicalFile
+        if (!root.isDirectory) return@withContext 0L
+        var released = 0L
+        root.listFiles()?.forEach { directory ->
+            if (!directory.isDirectory || directory.canonicalFile.parentFile != root) return@forEach
+            val transfer = dao.transfer(directory.name) ?: return@forEach
+            if (!UploadStagingCleanupPolicy.canDelete(transfer.direction, transfer.state)) return@forEach
+            val bytes = directory.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+            if (directory.deleteRecursively()) released += bytes
+        }
+        released
+    }
     private suspend fun retainVerifiedDownload(file: CloudFileEntity, source: File): File = withContext(Dispatchers.IO) {
         val target = retainedDownload(file)
         val directory = requireNotNull(target.parentFile).apply { check(isDirectory || mkdirs()) }
@@ -521,8 +552,7 @@ private val media: DeviceMediaRepository,) {
                 if (isValid) return@withContext true
             } else {
                 val candidate = if (path.startsWith("file://")) File(Uri.parse(path).path ?: path) else File(path)
-                val hashMatches = hash(candidate).equals(file.sha256, ignoreCase = true)
-                if (candidate.isFile && candidate.length() == file.size && hashMatches) {
+                if (verifiedFileMatches(candidate, file.size, file.sha256)) {
                     return@withContext true
                 }
             }
@@ -733,6 +763,29 @@ private val media: DeviceMediaRepository,) {
         catch (_: android.content.ActivityNotFoundException) { error("No installed app can open this file. Save a verified copy to choose another app.") }
     }
     suspend fun cacheBytes(): Long = cloudMedia.cacheBytes()
+    suspend fun trimTelegramMediaCache(accountId: Long, chatId: Long): Long = operationGate.withPermit {
+        if (provider.currentAccountId() != accountId || destination.value?.id != chatId ||
+            preferences.destination(accountId) != chatId) return@withPermit 0L
+        provider.optimizeLocalFileCache(
+            chatId,
+            TelegramCacheCleanupPolicy.TARGET_BYTES,
+            TelegramCacheCleanupPolicy.TTL_SECONDS,
+            TelegramCacheCleanupPolicy.IMMUNITY_SECONDS,
+        )
+    }
+
+    suspend fun releaseTelegramMediaCache(): Long = operationGate.withPermit {
+        val accountId = provider.currentAccountId()
+        val chatId = destination.value?.id ?: error("Select your private storage destination first.")
+        check(preferences.destination(accountId) == chatId) { "Reconnect and select your private storage destination first." }
+        provider.optimizeLocalFileCache(
+            chatId,
+            maxBytes = 0L,
+            ttlSeconds = TelegramCacheCleanupPolicy.TTL_SECONDS,
+            immunityDelaySeconds = TelegramCacheCleanupPolicy.IMMUNITY_SECONDS,
+        )
+    }
+
     /** Rechecks the completed source upload evidence and current Telegram message identity. */
     suspend fun diagnoseFreeUpSpace(photo: DevicePhoto, localSha256: String, expected: CloudFileEntity): FreeUpSpacePolicy.SkipReason? =
         operationGate.withPermit {
@@ -780,6 +833,17 @@ private val media: DeviceMediaRepository,) {
             }
             digest.digest().joinToString("") { "%02x".format(it) }
         }
+        internal suspend fun verifiedFileMatches(file: File, expectedSize: Long, expectedSha256: String?): Boolean =
+            withContext(Dispatchers.IO) {
+                if (expectedSize < 0 || expectedSha256.isNullOrBlank() || !file.isFile || file.length() != expectedSize) return@withContext false
+                try {
+                    hash(file).equals(expectedSha256, ignoreCase = true)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    false
+                }
+            }
         fun friendlyError(error: Throwable): String = when (error) {
             is DeviceDownloadSaveException -> error.message ?: "The device copy could not be saved."
             is DownloadIoStageException -> error.message ?: "The download failed during file I/O."

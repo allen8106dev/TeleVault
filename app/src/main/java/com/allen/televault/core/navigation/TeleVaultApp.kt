@@ -170,7 +170,7 @@ fun TeleVaultApp(vm: VaultViewModel, prefs: Preferences) {
             Column(Modifier.fillMaxSize().padding(insets).imePadding()) {
                 if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
                 NavHost(nav, startDestination = "photos", modifier = Modifier.weight(1f)) {
-                    composable("photos") { PhotosScreen(vm, files, auth, onConnect = { settings() }, onCloudFile = { detail = it }, selectionModeRequested = requestPhotosSelectionMode, onSelectionModeHandled = { requestPhotosSelectionMode = false }, freeUpWorkflowRequested = requestFreeUpWorkflow, onFreeUpWorkflowHandled = { requestFreeUpWorkflow = false }) }
+                    composable("photos") { PhotosScreen(vm, auth, onConnect = { settings() }, onCloudFile = { detail = it }, selectionModeRequested = requestPhotosSelectionMode, onSelectionModeHandled = { requestPhotosSelectionMode = false }, freeUpWorkflowRequested = requestFreeUpWorkflow, onFreeUpWorkflowHandled = { requestFreeUpWorkflow = false }) }
                     composable("files") { DriveScreen(files, managedFolders, destination, auth, vm, onConnect = { settings() }, onFile = { file -> onDriveFileSelected(file, showMedia = { detail = null; driveViewerFile = it }, showDetails = { detail = it }) }) }
                     composable("backup") {
                         val indexedTransfers by vm.backupTransfers.collectAsStateWithLifecycle()

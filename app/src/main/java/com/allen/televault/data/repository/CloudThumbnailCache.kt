@@ -45,6 +45,7 @@ class CloudThumbnailCache(private val root: File, private val budget: Long = DEF
     }
 
     suspend fun bytes(): Long = withContext(Dispatchers.IO) { mutex.withLock { files().sumOf { it.length() } } }
+    suspend fun trim() = withContext(Dispatchers.IO) { mutex.withLock { trimLocked(budget) } }
     suspend fun clear() = withContext(Dispatchers.IO) { mutex.withLock { root.listFiles()?.filter(File::isFile)?.forEach(File::delete) } }
 
     private fun path(file: CloudFile): File {
@@ -75,7 +76,7 @@ class CloudThumbnailCache(private val root: File, private val budget: Long = DEF
         BitmapFactory.decodeFile(file.path, BitmapFactory.Options().apply { inSampleSize = sample })
     }.getOrNull()
 
-    companion object { const val DEFAULT_BUDGET = 96L * 1024 * 1024; const val MAX_ITEM_BYTES = 2 * 1024 * 1024 }
+    companion object { const val DEFAULT_BUDGET = 32L * 1024 * 1024; const val MAX_ITEM_BYTES = 2 * 1024 * 1024 }
 }
 
 private fun decodeImage(file: File): Boolean = runCatching {

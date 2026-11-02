@@ -75,7 +75,7 @@ fun MediaActionDrawer(
                         modifier = Modifier.weight(1f),
                     )
                     TextButton(onClick = onSelectAll) { Text(if (summary.allSelected) "Deselect all" else "Select all") }
-                    TextButton(onClick = onCancel) { Text("Done") }
+                    TextButton(onClick = onCancel) { Text("Cancel") }
                 }
                 Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     DrawerAction(
