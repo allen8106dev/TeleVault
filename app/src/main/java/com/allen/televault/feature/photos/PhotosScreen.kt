@@ -81,7 +81,33 @@ private data class GallerySnapshot(
     val photosByUri: Map<String, DevicePhoto> = emptyMap(),
 )
 
-private data class GallerySnapshotScope(val accountId: Long, val destinationId: Long, val source: String)
+internal class GallerySnapshotScope(
+    private val accountId: Long,
+    private val destinationId: Long,
+    private val source: String,
+    private val device: List<DevicePhoto>,
+    private val files: List<CloudFileEntity>,
+    private val transfers: List<GalleryTransferRecord>,
+) {
+    fun canDisplayFor(accountId: Long, destinationId: Long, source: String): Boolean =
+        this.accountId == accountId && this.destinationId == destinationId && this.source == source
+
+    // Input lists are immutable snapshots; identity avoids walking a large gallery on every
+    // Compose recomposition while still invalidating readiness whenever a source emits a new list.
+    override fun equals(other: Any?): Boolean = other is GallerySnapshotScope &&
+        accountId == other.accountId && destinationId == other.destinationId && source == other.source &&
+        device === other.device && files === other.files && transfers === other.transfers
+
+    override fun hashCode(): Int {
+        var result = accountId.hashCode()
+        result = 31 * result + destinationId.hashCode()
+        result = 31 * result + source.hashCode()
+        result = 31 * result + System.identityHashCode(device)
+        result = 31 * result + System.identityHashCode(files)
+        result = 31 * result + System.identityHashCode(transfers)
+        return result
+    }
+}
 
 private fun List<GalleryItem>.excludingBinned(keys: Set<String>, uris: Set<String>, clouds: Set<String>) = filter {
     BinPolicy.libraryVisible(it.key, it.deviceUri, it.cloud?.key, keys, uris, clouds)
@@ -117,6 +143,7 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
     var showAddToAlbum by remember { mutableStateOf(false) }
     var showCreateAlbum by remember { mutableStateOf(false) }
     var pendingFreeUpWorkflow by remember { mutableStateOf(false) }
+    var freeUpRefreshReady by remember { mutableStateOf(false) }
     var freeUpScanStarted by remember { mutableStateOf(false) }
     var shareInProgress by remember { mutableStateOf(false) }
     fun exitSelection() {
@@ -147,7 +174,9 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
     val binnedKeys = remember(binnedMedia) { binnedMedia.map { it.mediaKey }.toSet() }
     val binnedUris = remember(binnedMedia) { binnedMedia.mapNotNull { it.deviceUri }.toSet() }
     val binnedClouds = remember(binnedMedia) { binnedMedia.mapNotNull { it.cloudKey }.toSet() }
-    val galleryScope = GallerySnapshotScope(auth.accountId, destinationId, source)
+    // Scope readiness to the actual input data too. Account/destination alone can match an older
+    // snapshot while MediaStore or the Room file query is still publishing its first result.
+    val galleryScope = GallerySnapshotScope(auth.accountId, destinationId, source, galleryDevice, files, transfers)
     var gallerySnapshot by remember { mutableStateOf(GallerySnapshot()) }
     LaunchedEffect(files, galleryDevice, verifiedContentByUri, source, transfers, auth.accountId, destinationId, binnedKeys, binnedUris, binnedClouds) {
         gallerySnapshot = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
@@ -204,7 +233,11 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
         } finally { android.os.Trace.endSection() }
         }
     }
-    val galleryReady = gallerySnapshot.scope == galleryScope && filesLoaded && mediaIndexState != VaultViewModel.MediaIndexState.LOADING
+    val gallerySnapshotCurrent = gallerySnapshot.scope == galleryScope
+    // Keep the last completed snapshot visible while a same-account gallery update is assembled.
+    // A new account, destination, or source still waits for its own snapshot to avoid data leaks.
+    val galleryReady = gallerySnapshot.scope?.canDisplayFor(auth.accountId, destinationId, source) == true &&
+        filesLoaded && mediaIndexState != VaultViewModel.MediaIndexState.LOADING
     val gallery = gallerySnapshot.items
     val libraryItems = gallerySnapshot.library
     val gallerySelectables = gallerySnapshot.selectables
@@ -258,20 +291,31 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
     LaunchedEffect(freeUpWorkflowRequested) {
         if (freeUpWorkflowRequested) {
             pendingFreeUpWorkflow = true
+            freeUpRefreshReady = false
             freeUpScanStarted = false
             photosTab = 0
             source = "All"
             onFreeUpWorkflowHandled()
         }
     }
-    LaunchedEffect(pendingFreeUpWorkflow, galleryDevice, auth.step, destinationId, mediaIndexState, galleryReady) {
+    LaunchedEffect(pendingFreeUpWorkflow) {
+        if (!pendingFreeUpWorkflow) return@LaunchedEffect
+        if (!vm.refreshDevicePhotosForFreeUp()) {
+            vm.message.value = "Device media could not be refreshed, so Free up space was not started. Check photo access and try again."
+            pendingFreeUpWorkflow = false
+            return@LaunchedEffect
+        }
+        freeUpRefreshReady = true
+    }
+    LaunchedEffect(pendingFreeUpWorkflow, freeUpRefreshReady, galleryDevice, auth.step, destinationId, mediaIndexState, galleryReady, gallerySnapshotCurrent) {
         if (!pendingFreeUpWorkflow) return@LaunchedEffect
         if (auth.step != AuthStep.READY || destinationId == 0L) {
             vm.message.value = "Connect Telegram and choose your private storage before freeing space."
             pendingFreeUpWorkflow = false
             return@LaunchedEffect
         }
-        if (!galleryReady || mediaIndexState == VaultViewModel.MediaIndexState.LOADING) return@LaunchedEffect
+        if (!freeUpRefreshReady) return@LaunchedEffect
+        if (!galleryReady || !gallerySnapshotCurrent || mediaIndexState == VaultViewModel.MediaIndexState.LOADING) return@LaunchedEffect
         if (mediaIndexState == VaultViewModel.MediaIndexState.FAILED) {
             vm.message.value = "Device media could not be loaded, so free up space was not started. Check photo access and try again."
             pendingFreeUpWorkflow = false
@@ -279,11 +323,18 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
         }
         vm.cancelFreeUpScan()
         vm.highlightedMediaAction.value = VaultViewModel.MediaAction.FreeUpSpace
-        vm.scanFreeUpSpace(galleryDevice)
+        val visibleLocalPhotos = gallerySelectables.asSequence()
+            .mapNotNull { selectable -> selectable.deviceUri?.let(localPhotoByUri::get) }
+            .distinctBy(DevicePhoto::uri)
+            .toList()
+        vm.scanFreeUpSpace(files, visibleLocalPhotos)
         freeUpScanStarted = true
     }
-    LaunchedEffect(pendingFreeUpWorkflow, freeSpace.scanning, freeSpace.eligible, freeUpScanStarted) {
+    LaunchedEffect(pendingFreeUpWorkflow, freeSpace.scanning, freeSpace.eligible, freeUpScanStarted, gallerySnapshot.scope, galleryScope) {
         if (!pendingFreeUpWorkflow || !freeUpScanStarted || freeSpace.scanning) return@LaunchedEffect
+        // Do not report an empty scan or apply selection if gallery inputs changed while it ran.
+        // The scan-start effect will rerun once the corresponding gallery snapshot is current.
+        if (gallerySnapshot.scope != galleryScope) return@LaunchedEffect
         pendingFreeUpWorkflow = false
         val eligibleUris = freeSpace.eligible.map { it.photo.uri }
         if (eligibleUris.isEmpty()) {
@@ -291,10 +342,17 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
             vm.highlightedMediaAction.value = null
             return@LaunchedEffect
         }
+        val eligibleKeys = gallerySelectables.asSequence()
+            .filter { it.deviceUri != null && it.deviceUri in eligibleUris }
+            .map(GallerySelectable::key)
+            .toList()
+        if (eligibleKeys.size != eligibleUris.distinct().size) {
+            vm.message.value = "Eligible media changed in Photos while it was being checked. Refresh the gallery and try again."
+            vm.highlightedMediaAction.value = null
+            return@LaunchedEffect
+        }
         selectionMode = true
-        // updateMedia runs asynchronously; finish it here before selecting the scan results.
-        selection.updateMedia(gallerySelectables, localPhotoByUri) { month(it.createdAt) }
-        selection.selectKeys(eligibleUris)
+        selection.updateMediaAndSelect(gallerySelectables, localPhotoByUri, eligibleKeys) { month(it.createdAt) }
         vm.highlightedMediaAction.value = VaultViewModel.MediaAction.FreeUpSpace
     }
 
@@ -371,6 +429,15 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
                         horizontalArrangement = Arrangement.spacedBy(3.dp),
                         verticalArrangement = Arrangement.spacedBy(3.dp),
                     ) {
+                        // The loaded grid starts with a full-width 64dp month/year heading.
+                        // Keep the loading tiles on the same rows as the eventual media cells.
+                        item(span = { GridItemSpan(maxLineSpan) }, contentType = "month-header-placeholder") {
+                            Row(Modifier.fillMaxWidth().height(64.dp).padding(start = 16.dp, end = 8.dp, top = 12.dp, bottom = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically) {
+                                Surface(Modifier.width(132.dp).height(20.dp), shape = RoundedCornerShape(6.dp),
+                                    color = MaterialTheme.colorScheme.surfaceContainerHigh) {}
+                            }
+                        }
                         items(12) {
                             Surface(
                                 modifier = Modifier.aspectRatio(1f),
@@ -570,9 +637,13 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
             onFreeUpSpace = {
                 vm.highlightedMediaAction.value = VaultViewModel.MediaAction.FreeUpSpace
                 scope.launch {
+                    if (!filesLoaded) {
+                        vm.message.value = "Wait for the cloud index to finish loading before verifying local backups."
+                        return@launch
+                    }
                     val photos = selection.selectedPhotos()
                     if (photos.isEmpty()) vm.message.value = "Free up space only removes verified local copies. Select backed-up device items."
-                    else { vm.scanFreeUpSpace(photos); showFreeSpaceReview = true }
+                    else { vm.scanFreeUpSpace(files, photos); showFreeSpaceReview = true }
                 }
             },
             onBin = {
@@ -681,7 +752,12 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
         )
     }
 
-    GalleryFreeSpaceReview(vm, showFreeSpaceReview) { showFreeSpaceReview = false }
+    GalleryFreeSpaceReview(
+        vm = vm,
+        visible = showFreeSpaceReview,
+        onDismiss = { showFreeSpaceReview = false },
+        onOperationFinished = { exitSelection() },
+    )
     viewer?.let { selected ->
         val initial = gallery.indexOfFirst { it.key == selected.key }.coerceAtLeast(0)
         PhotoViewer(gallery, initial, vm, onDismiss = { viewer = null }, onDownload = { file -> viewer = null; onCloudFile(file) }, onBackup = { uri -> viewer = null; vm.upload(listOf(uri.toUri())) })
@@ -701,14 +777,25 @@ private fun GalleryFreeSpaceButton(selection: GallerySelectionModel, state: kotl
 }
 
 @Composable
-private fun GalleryFreeSpaceReview(vm: VaultViewModel, visible: Boolean, onDismiss: () -> Unit) {
+private fun GalleryFreeSpaceReview(
+    vm: VaultViewModel,
+    visible: Boolean,
+    onDismiss: () -> Unit,
+    onOperationFinished: () -> Unit,
+) {
     if (!visible) return
     val state by vm.freeSpace.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var confirmDelete by remember { mutableStateOf(false) }
     val deleteConsent = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
-        scope.launch { vm.finishFreeUpDeletion(result.resultCode == Activity.RESULT_OK) }
+        scope.launch {
+            try {
+                vm.finishFreeUpDeletion(result.resultCode == Activity.RESULT_OK)
+            } finally {
+                onOperationFinished()
+            }
+        }
     }
     AlertDialog(
         onDismissRequest = { if (state.scanning) vm.cancelFreeUpScan(); onDismiss() },

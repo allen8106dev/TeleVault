@@ -95,6 +95,15 @@ class FreeUpSpacePolicyTest {
         assertFalse(FreeUpSpacePolicy.candidateVersionMatches(photo, photo.size, photo.modifiedAt, photo.generationModified + 1))
     }
 
+    @Test fun restoredCopyCanReuseCompletedUploadEvidenceButOriginalUriStillChecksItsSnapshot() {
+        assertTrue(FreeUpSpacePolicy.uploadSourceVersionMatches(photo, "content://media/external/images/media/99",
+            photo.size + 1, photo.modifiedAt + 1, photo.generationModified + 1))
+        assertTrue(FreeUpSpacePolicy.uploadSourceVersionMatches(photo, photo.uri,
+            photo.size, photo.modifiedAt, photo.generationModified))
+        assertFalse(FreeUpSpacePolicy.uploadSourceVersionMatches(photo, photo.uri,
+            photo.size + 1, photo.modifiedAt, photo.generationModified))
+    }
+
     @Test fun reviewEstimateAndDeletionResultsUseOnlySelectedVerifiedItemsAndActualMediaStoreState() {
         val eligible = listOf(FreeUpSpacePolicy.VaultPhotoCandidate("a", 100),
             FreeUpSpacePolicy.VaultPhotoCandidate("b", 200), FreeUpSpacePolicy.VaultPhotoCandidate("c", 300))

@@ -59,6 +59,11 @@ object FreeUpSpacePolicy {
             (candidateModifiedAt == null || candidateModifiedAt == photo.modifiedAt) && generationMatches
     }
 
+    /** Restored copies get a new MediaStore URI; their fresh digest is checked against cloud evidence separately. */
+    fun uploadSourceVersionMatches(photo: DevicePhoto, uploadSourceUri: String, candidateSize: Long?,
+        candidateModifiedAt: Long?, candidateGeneration: Long?): Boolean =
+        uploadSourceUri != photo.uri || candidateVersionMatches(photo, candidateSize, candidateModifiedAt, candidateGeneration)
+
     fun uniqueCloudMatch(photo: DevicePhoto, localHash: String?, account: Long, chat: Long,
         candidates: Iterable<CloudFileEntity>): CloudFileEntity? {
         if (!isSha256(localHash)) return null

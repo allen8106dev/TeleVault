@@ -56,6 +56,8 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
     val highlightedMediaAction = MutableStateFlow<MediaAction?>(null)
     val devicePhotos = MutableStateFlow<List<DevicePhoto>>(emptyList())
     val mediaIndexState = MutableStateFlow(MediaIndexState.LOADING)
+    val mediaIndexRefreshing = MutableStateFlow(false)
+    val mediaIndexRefreshFailed = MutableStateFlow(false)
     data class FreeSpaceItem(val photo: DevicePhoto, val cloud: CloudFileEntity, val sha256: String)
     data class FreeSpaceState(
         val scanning: Boolean = false, val scanned: Int = 0, val total: Int = 0,
@@ -314,46 +316,70 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
         // cursor traversal alive instead of launching duplicate scans of the same library.
         if (devicePhotosJob?.isActive == true) return
         if (!galleryIndexLoaded) mediaIndexState.value = MediaIndexState.LOADING
+        mediaIndexRefreshing.value = true
+        mediaIndexRefreshFailed.value = false
         devicePhotosJob = viewModelScope.launch {
-            val access = media.access()
-            val checkpoint = withContext(Dispatchers.IO) { media.generationCheckpoint() }
-            val eventVersion = mediaChangeVersion.get()
-            mediaAccess.value = access
-            if (!GalleryIndexRefreshPolicy.shouldRefresh(galleryIndexLoaded, indexedMediaChangeVersion != eventVersion, galleryIndexAccess, access,
-                    galleryIndexCheckpoint, checkpoint)) {
-                mediaIndexState.value = MediaIndexState.READY
-                return@launch
-            }
-            galleryReconciliationJobs.values.forEach(Job::cancel)
-            galleryReconciliationJobs.clear()
-            attemptedGalleryReconciliation.clear()
-            galleryContentMatches.value = emptyMap()
-            media.invalidateReconciliationHashes()
-            val before = checkpoint
             try {
-                android.os.Trace.beginSection("TeleVault.MediaStore.index")
-                val refreshed = media.photos()
-                val after = withContext(Dispatchers.IO) { media.generationCheckpoint() }
-                devicePhotos.value = refreshed
-                galleryIndexLoaded = true
-                galleryIndexAccess = access
-                // A concurrent MediaStore mutation invalidates this snapshot; the next resume
-                // will traverse again instead of treating an inconsistent cursor as current.
-                galleryIndexCheckpoint = after?.takeIf { it == before }
-                indexedMediaChangeVersion = eventVersion.takeIf { mediaChangeVersion.get() == eventVersion }
-                mediaIndexState.value = MediaIndexState.READY
+                val access = media.access()
+                val checkpoint = withContext(Dispatchers.IO) { media.generationCheckpoint() }
+                val eventVersion = mediaChangeVersion.get()
+                mediaAccess.value = access
+                if (!GalleryIndexRefreshPolicy.shouldRefresh(galleryIndexLoaded, indexedMediaChangeVersion != eventVersion, galleryIndexAccess, access,
+                        galleryIndexCheckpoint, checkpoint)) {
+                    mediaIndexState.value = MediaIndexState.READY
+                    return@launch
+                }
+                galleryReconciliationJobs.values.forEach(Job::cancel)
+                galleryReconciliationJobs.clear()
+                attemptedGalleryReconciliation.clear()
+                galleryContentMatches.value = emptyMap()
+                media.invalidateReconciliationHashes()
+                val before = checkpoint
+                try {
+                    android.os.Trace.beginSection("TeleVault.MediaStore.index")
+                    val refreshed = media.photos()
+                    val after = withContext(Dispatchers.IO) { media.generationCheckpoint() }
+                    devicePhotos.value = refreshed
+                    galleryIndexLoaded = true
+                    galleryIndexAccess = access
+                    // A concurrent MediaStore mutation invalidates this snapshot; the next resume
+                    // will traverse again instead of treating an inconsistent cursor as current.
+                    galleryIndexCheckpoint = after?.takeIf { it == before }
+                    indexedMediaChangeVersion = eventVersion.takeIf { mediaChangeVersion.get() == eventVersion }
+                    mediaIndexState.value = MediaIndexState.READY
+                }
+                catch (cancelled: CancellationException) { throw cancelled }
+                catch (_: Exception) {
+                    indexedMediaChangeVersion = null
+                    mediaIndexRefreshFailed.value = true
+                    mediaIndexState.value = if (galleryIndexLoaded) MediaIndexState.READY else MediaIndexState.FAILED
+                    message.value = "Device media could not be read. Check photo access in Android Settings. The previous gallery index was kept."
+                }
+                finally { android.os.Trace.endSection() }
             }
             catch (cancelled: CancellationException) { throw cancelled }
             catch (_: Exception) {
                 indexedMediaChangeVersion = null
+                mediaIndexRefreshFailed.value = true
                 mediaIndexState.value = if (galleryIndexLoaded) MediaIndexState.READY else MediaIndexState.FAILED
                 message.value = "Device media could not be read. Check photo access in Android Settings. The previous gallery index was kept."
             }
-            finally { android.os.Trace.endSection() }
+            finally { mediaIndexRefreshing.value = false }
         }
     }
 
-    fun scanFreeUpSpace(selectedItems: List<DevicePhoto>? = null) {
+    /** Free up space must wait for an in-flight resume refresh before trusting the gallery snapshot. */
+    suspend fun refreshDevicePhotosForFreeUp(): Boolean {
+        loadDevicePhotos()
+        mediaIndexRefreshing.first { !it }
+        return GalleryIndexRefreshPolicy.canStartFreeUpWorkflow(
+            snapshotReady = mediaIndexState.value == MediaIndexState.READY,
+            refreshing = mediaIndexRefreshing.value,
+            lastRefreshFailed = mediaIndexRefreshFailed.value,
+        )
+    }
+
+    fun scanFreeUpSpace(cloudSnapshot: List<CloudFileEntity>, selectedItems: List<DevicePhoto>? = null) {
         freeSpaceJob?.cancel()
         freeSpace.value = FreeSpaceState(scanning = true)
         freeSpaceJob = viewModelScope.launch {
@@ -368,7 +394,7 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
                         result = "Analysis complete. Android 10 and earlier do not support this feature's scoped deletion flow; no items are eligible for removal.")
                     return@launch
                 }
-                val cloudFiles = files.value.filter { it.accountId == account && it.chatId == chat &&
+                val cloudFiles = cloudSnapshot.filter { it.accountId == account && it.chatId == chat &&
                     (it.mimeType.startsWith("image/") || it.mimeType.startsWith("video/")) }
                 val cloudFilesByShape = cloudFiles.groupBy { it.size to it.mimeType }
                 val eligible = mutableListOf<FreeSpaceItem>()

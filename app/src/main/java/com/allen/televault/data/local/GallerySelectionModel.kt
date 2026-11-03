@@ -58,9 +58,9 @@ class GallerySelectionModel {
             GallerySelectable(photo.uri, photo.size, photo.createdAt, photo.mimeType.startsWith("video/"), photo.uri, null, photo.name, photo.mimeType)
         }
         val photoMap = photos.associateBy { it.uri }
-        replaceDataset(items, photoMap) { selectable ->
+        replaceDataset(items, photoMap, groupOf = { selectable ->
             photoMap[selectable.key]?.let(groupOf) ?: ""
-        }
+        })
     }
 
     suspend fun updateMedia(
@@ -71,10 +71,21 @@ class GallerySelectionModel {
         replaceDataset(items, photos, groupOf)
     }
 
+    /** Replaces the displayed dataset and selects verified keys in one locked update. */
+    suspend fun updateMediaAndSelect(
+        items: List<GallerySelectable>,
+        photos: Map<String, DevicePhoto>,
+        keys: Collection<String>,
+        groupOf: (GallerySelectable) -> String,
+    ) = withContext(Dispatchers.Default) {
+        replaceDataset(items, photos, groupOf, selectKeys = keys.toSet())
+    }
+
     private suspend fun replaceDataset(
         items: List<GallerySelectable>,
         photos: Map<String, DevicePhoto>,
         groupOf: (GallerySelectable) -> String,
+        selectKeys: Set<String>? = null,
     ) {
         val context = currentCoroutineContext()
         synchronized(lock) {
@@ -90,7 +101,8 @@ class GallerySelectionModel {
             photosByUri = photos
             groupUris = grouped.groupBy({ it.first }, { it.second.key }).mapValues { (_, keys) -> keys.toSet() }
             groupByUri = grouped.associate { it.second.key to it.first }
-            selected.retainAll(itemsByKey.keys)
+            if (selectKeys == null) selected.retainAll(itemsByKey.keys)
+            else selected = HashSet(selectKeys.filter(itemsByKey::containsKey))
             selectedByGroup = HashMap()
             selectedBytes = 0
             selected.forEachIndexed { index, key ->

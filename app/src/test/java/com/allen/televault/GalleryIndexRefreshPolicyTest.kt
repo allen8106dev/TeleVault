@@ -27,4 +27,11 @@ class GalleryIndexRefreshPolicyTest {
         assertFalse(GalleryIndexRefreshPolicy.shouldRefresh(true, false, access, access, null, null))
         assertTrue(GalleryIndexRefreshPolicy.shouldRefresh(true, true, access, access, null, null))
     }
+
+    @Test fun freeUpWorkflowWaitsForRefreshAndRejectsFailedOrUnavailableSnapshots() {
+        assertFalse(GalleryIndexRefreshPolicy.canStartFreeUpWorkflow(snapshotReady = true, refreshing = true, lastRefreshFailed = false))
+        assertFalse(GalleryIndexRefreshPolicy.canStartFreeUpWorkflow(snapshotReady = true, refreshing = false, lastRefreshFailed = true))
+        assertFalse(GalleryIndexRefreshPolicy.canStartFreeUpWorkflow(snapshotReady = false, refreshing = false, lastRefreshFailed = false))
+        assertTrue(GalleryIndexRefreshPolicy.canStartFreeUpWorkflow(snapshotReady = true, refreshing = false, lastRefreshFailed = false))
+    }
 }

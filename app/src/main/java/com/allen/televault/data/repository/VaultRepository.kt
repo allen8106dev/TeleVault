@@ -798,8 +798,14 @@ private val media: DeviceMediaRepository,) {
                 current.size != photo.size || current.mimeType != photo.mimeType || !current.sha256.equals(localSha256, true))
                 return@withPermit FreeUpSpacePolicy.SkipReason.CLOUD_METADATA_MISMATCH
             val upload = dao.completedUploadForFreeUpSpace(account, expected.chatId, photo.uri, expected.key,
-                localSha256.lowercase(), photo.size) ?: return@withPermit FreeUpSpacePolicy.SkipReason.CLOUD_METADATA_MISMATCH
-            if (!FreeUpSpacePolicy.candidateVersionMatches(photo, upload.candidateSize, upload.candidateModifiedAt, upload.candidateGeneration))
+                localSha256.lowercase(), photo.size)
+                ?: dao.completedUploadEvidenceForCloudFile(account, expected.chatId, expected.key, localSha256.lowercase(), photo.size)
+                ?: return@withPermit FreeUpSpacePolicy.SkipReason.CLOUD_METADATA_MISMATCH
+            // Android assigns a new MediaStore URI to a downloaded copy. In that case, the fresh
+            // SHA-256 plus the exact completed upload/cloud-message evidence identifies the bytes;
+            // the old URI's candidate snapshot cannot describe this restored row.
+            if (!FreeUpSpacePolicy.uploadSourceVersionMatches(photo, upload.transfer.sourceUri, upload.candidateSize,
+                    upload.candidateModifiedAt, upload.candidateGeneration))
                 return@withPermit FreeUpSpacePolicy.SkipReason.LOCAL_CHANGED
             val backup = dao.backupRecord(account, expected.chatId, localSha256.lowercase())
                 ?.takeIf { it.cloudKey == expected.key }

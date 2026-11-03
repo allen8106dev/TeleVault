@@ -59,10 +59,24 @@ private val drawerTabs = listOf(
     DrawerTab("settings", "Settings", Icons.Default.Settings),
 )
 
+private data class BackgroundActivityStatus(
+    val title: String,
+    val detail: String? = null,
+    val progress: Float? = null,
+)
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun TeleVaultApp(vm: VaultViewModel, prefs: Preferences) {
-    if (!prefs.onboarded) { Onboarding(vm::completeOnboarding); return }
+    var openAccountSetupAfterOnboarding by rememberSaveable { mutableStateOf(false) }
+    var openAccountPage by rememberSaveable { mutableStateOf(false) }
+    if (!prefs.onboarded) {
+        Onboarding {
+            openAccountSetupAfterOnboarding = true
+            vm.completeOnboarding()
+        }
+        return
+    }
     val nav = rememberNavController()
     val entry by nav.currentBackStackEntryAsState()
     val route = entry?.destination?.route ?: "photos"
@@ -72,6 +86,62 @@ fun TeleVaultApp(vm: VaultViewModel, prefs: Preferences) {
     val managedFolders by vm.folders.collectAsStateWithLifecycle()
     val files = remember(indexedFiles, auth.accountId, destination?.id) { indexedFiles.filter { it.accountId == auth.accountId && it.chatId == destination?.id } }
     val busy by vm.busy.collectAsStateWithLifecycle()
+    val freeSpace by vm.freeSpace.collectAsStateWithLifecycle()
+    val mediaRefreshing by vm.mediaIndexRefreshing.collectAsStateWithLifecycle()
+    val viewing by vm.viewing.collectAsStateWithLifecycle()
+    val transferRows by vm.transfers.collectAsStateWithLifecycle()
+    val currentTransfers = remember(transferRows, auth.accountId, destination?.id) {
+        transferRows.filter { it.accountId == auth.accountId && it.chatId == destination?.id }
+    }
+    val backgroundActivity = remember(busy, freeSpace.scanning, freeSpace.scanned, freeSpace.total,
+        mediaRefreshing, viewing, currentTransfers) {
+        val liveTransfers = currentTransfers.filter { it.state in setOf("QUEUED", "PREPARING", "UPLOADING", "DOWNLOADING", "VERIFYING") }
+        val transfer = liveTransfers.minWithOrNull(
+            compareBy<TransferEntity> { if (it.state == "QUEUED") 1 else 0 }.thenBy { it.createdAt },
+        )
+        when {
+            freeSpace.scanning -> BackgroundActivityStatus(
+                title = "Checking local media",
+                detail = "${freeSpace.scanned} of ${freeSpace.total} checked",
+                progress = if (freeSpace.total > 0) (freeSpace.scanned.toFloat() / freeSpace.total).coerceIn(0f, 1f) else null,
+            )
+            mediaRefreshing -> BackgroundActivityStatus("Refreshing device gallery")
+            viewing.key.isNotBlank() && viewing.path == null && viewing.error == null -> {
+                val file = files.firstOrNull { it.key == viewing.key }
+                val label = when (viewing.phase) {
+                    com.allen.televault.feature.home.MediaViewPhase.PREPARING -> "Preparing ${file?.name ?: "media"}"
+                    com.allen.televault.feature.home.MediaViewPhase.DOWNLOADING -> "Downloading ${file?.name ?: "media"}"
+                    com.allen.televault.feature.home.MediaViewPhase.VERIFYING -> "Verifying ${file?.name ?: "media"}"
+                    com.allen.televault.feature.home.MediaViewPhase.READY -> "Preparing media"
+                }
+                BackgroundActivityStatus(label, "${humanSize(viewing.bytes)} of ${humanSize(viewing.total)}",
+                    if (viewing.total > 0 && viewing.phase == com.allen.televault.feature.home.MediaViewPhase.DOWNLOADING)
+                        (viewing.bytes.toFloat() / viewing.total).coerceIn(0f, 1f) else null)
+            }
+            transfer != null -> {
+                val title = when (transfer.state) {
+                    "QUEUED" -> if (transfer.direction == "DOWNLOAD") "Download queued" else "Backup queued"
+                    "PREPARING" -> if (transfer.direction == "DOWNLOAD") "Preparing download" else "Preparing backup"
+                    "UPLOADING" -> "Uploading"
+                    "DOWNLOADING" -> "Downloading"
+                    "VERIFYING" -> if (transfer.direction == "DOWNLOAD") "Verifying download" else "Verifying backup"
+                    else -> "Working"
+                }
+                val detail = buildString {
+                    append(transfer.name)
+                    if (liveTransfers.size > 1) append(" · +${liveTransfers.size - 1} more")
+                    if (transfer.totalBytes > 0 && transfer.state !in setOf("QUEUED", "PREPARING")) {
+                        append(" · ${humanSize(transfer.transferredBytes)} of ${humanSize(transfer.totalBytes)}")
+                    } else if (transfer.state == "QUEUED") append(" · waiting for transfer conditions")
+                }
+                BackgroundActivityStatus(title, detail,
+                    if (transfer.totalBytes > 0 && transfer.state !in setOf("QUEUED", "PREPARING"))
+                        (transfer.transferredBytes.toFloat() / transfer.totalBytes).coerceIn(0f, 1f) else null)
+            }
+            busy -> BackgroundActivityStatus("Working…")
+            else -> null
+        }
+    }
     val message by vm.message.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
     val accountInfo by vm.accountInfo.collectAsStateWithLifecycle()
@@ -83,6 +153,13 @@ fun TeleVaultApp(vm: VaultViewModel, prefs: Preferences) {
     var saving by remember { mutableStateOf<CloudFileEntity?>(null) }
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
+    LaunchedEffect(prefs.onboarded, openAccountSetupAfterOnboarding) {
+        if (prefs.onboarded && openAccountSetupAfterOnboarding) {
+            openAccountPage = true
+            nav.navigate("settings") { launchSingleTop = true }
+            openAccountSetupAfterOnboarding = false
+        }
+    }
     LaunchedEffect(auth.accountId, destination?.id) { driveViewerFile = null }
     val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
         val file = saving; saving = null
@@ -154,6 +231,12 @@ fun TeleVaultApp(vm: VaultViewModel, prefs: Preferences) {
                             )
                         },
                     )
+                    BackgroundActivityIndicator(
+                        status = backgroundActivity,
+                        modifier = Modifier.align(Alignment.BottomCenter)
+                            .navigationBarsPadding()
+                            .padding(horizontal = 12.dp, vertical = if (route == "photos") 168.dp else if (route == "files") 84.dp else 16.dp),
+                    )
                 }
             },
             topBar = {
@@ -177,7 +260,11 @@ fun TeleVaultApp(vm: VaultViewModel, prefs: Preferences) {
                         val transfers = remember(indexedTransfers, auth.accountId) { indexedTransfers.filter { it.accountId == auth.accountId } }
                         BackupScreen(transfers, vm, auth, destination, busy)
                     }
-                    composable("settings") { SettingsScreen(vm, prefs, auth, destination, busy) }
+                    composable("settings") {
+                        SettingsScreen(vm, prefs, auth, destination, busy,
+                            openAccountPage = openAccountPage,
+                            onAccountPageOpened = { openAccountPage = false })
+                    }
                 }
             }
         }
@@ -195,6 +282,42 @@ fun TeleVaultApp(vm: VaultViewModel, prefs: Preferences) {
         }
         DriveMediaViewerLayer(driveViewerFile, files, vm, onDismiss = { driveViewerFile = null }, onDownload = { selected -> driveViewerFile = null; detail = selected })
         AccountPanelOverlay(visible = showAccountPanel, onDismiss = { showAccountPanel = false }, vm = vm, onNavigateToPhotosAndSelect = { showAccountPanel = false; nav.navigate("photos") { popUpTo(nav.graph.startDestinationId) { saveState = true }; restoreState = true; launchSingleTop = true }; requestFreeUpWorkflow = true; requestPhotosSelectionMode = false }, onNavigateToBackupSettings = { showAccountPanel = false; nav.navigate("backup") { popUpTo(nav.graph.startDestinationId) { saveState = true }; restoreState = true; launchSingleTop = true } })
+    }
+}
+
+@Composable
+private fun BackgroundActivityIndicator(status: BackgroundActivityStatus?, modifier: Modifier = Modifier) {
+    AnimatedVisibility(
+        visible = status != null,
+        enter = fadeIn() + slideInVertically { it / 2 },
+        exit = fadeOut() + slideOutVertically { it / 2 },
+        modifier = modifier,
+    ) {
+        val current = status ?: return@AnimatedVisibility
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            contentColor = MaterialTheme.colorScheme.onSurface,
+            tonalElevation = 5.dp,
+            shadowElevation = 8.dp,
+            modifier = Modifier.widthIn(min = 230.dp, max = 360.dp).fillMaxWidth(),
+        ) {
+            Row(
+                Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                if (current.progress == null) {
+                    CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
+                } else {
+                    CircularProgressIndicator(progress = { current.progress }, modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
+                }
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(current.title, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    current.detail?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                }
+            }
+        }
     }
 }
 

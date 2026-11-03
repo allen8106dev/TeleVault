@@ -197,6 +197,9 @@ interface VaultDao {
     @Query("SELECT * FROM transfers WHERE id = :id") suspend fun transfer(id: String): TransferEntity?
     @Query("SELECT t.*, b.size AS candidateSize, b.modifiedAt AS candidateModifiedAt, b.generationModified AS candidateGeneration FROM transfers t LEFT JOIN backup_candidates b ON b.id = t.id WHERE t.accountId = :account AND t.chatId = :chat AND t.direction = 'UPLOAD' AND t.state = 'COMPLETED' AND t.sourceUri = :uri AND t.cloudKey = :cloudKey AND t.sha256 = :hash AND t.totalBytes = :size ORDER BY t.createdAt DESC LIMIT 1")
     suspend fun completedUploadForFreeUpSpace(account: Long, chat: Long, uri: String, cloudKey: String, hash: String, size: Long): GalleryTransferRecord?
+    /** A restored MediaStore item has a new URI; its freshly hashed bytes can reuse the original verified upload evidence. */
+    @Query("SELECT t.*, b.size AS candidateSize, b.modifiedAt AS candidateModifiedAt, b.generationModified AS candidateGeneration FROM transfers t LEFT JOIN backup_candidates b ON b.id = t.id WHERE t.accountId = :account AND t.chatId = :chat AND t.direction = 'UPLOAD' AND t.state = 'COMPLETED' AND t.cloudKey = :cloudKey AND t.sha256 = :hash AND t.totalBytes = :size ORDER BY t.createdAt DESC LIMIT 1")
+    suspend fun completedUploadEvidenceForCloudFile(account: Long, chat: Long, cloudKey: String, hash: String, size: Long): GalleryTransferRecord?
     @Query("SELECT * FROM transfers WHERE accountId = :account AND chatId = :chat AND sourceUri = :uri AND state != 'CANCELLED' LIMIT 1")
     suspend fun transferForSource(account: Long, chat: Long, uri: String): TransferEntity?
     @Query("SELECT EXISTS(SELECT 1 FROM transfers WHERE accountId = :account AND chatId = :chat AND direction = 'UPLOAD' AND sourceUri = :uri AND state NOT IN ('COMPLETED', 'CANCELLED'))")

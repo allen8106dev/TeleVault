@@ -2,6 +2,9 @@ package com.allen.televault.data.local
 
 /** Determines whether a completed in-memory MediaStore index is still valid for this permission scope. */
 object GalleryIndexRefreshPolicy {
+    fun canStartFreeUpWorkflow(snapshotReady: Boolean, refreshing: Boolean, lastRefreshFailed: Boolean): Boolean =
+        snapshotReady && !refreshing && !lastRefreshFailed
+
     fun shouldRefresh(
         hasSnapshot: Boolean,
         dirty: Boolean,
