@@ -1,6 +1,10 @@
 # Implementation status
 
-Updated: 2026-11-03, Asia/Calcutta.
+Updated: 2026-11-04, Asia/Calcutta.
+
+## Version 2.0 first-run setup and release preparation (2026-11-04)
+
+The Android package is now version 2.0 / versionCode 11. After skipping or finishing onboarding, a fresh install enters Settings > Account. The account setup offers a direct browser link to Telegram's API ID/hash page; on successful authentication it advances to Private Storage. Existing destination and channel-creation checks and the explicit create-channel consent dialog remain in place. Settings > About now identifies Allen Joseph as developer. Google Play in-app updates check on foreground entry, allow a flexible update or continued use of the old version, and repeat the prompt at most every 24 hours for that release. A downloaded flexible update offers an explicit restart. This only reminds while the app is used; no background notification is sent. Only app versions containing this feature can show its prompt; earlier installations need the first feature-containing version through Play's normal update mechanisms. The version 2.0 changes have not been built, tested, or exercised on a device in this update. The current target API 37 is above the currently published Google Play API 36 submission minimum. Release signing uses a locally configured upload key; Play Console listing/disclosures and testing requirements still need to be completed. TDLib ABI libraries are ignored by Git and must be present locally in the release checkout.
 
 ## Version 1.9 and Free up space completion (2026-11-03)
 

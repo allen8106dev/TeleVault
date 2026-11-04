@@ -1,5 +1,8 @@
 package com.allen.televault.feature.settings
 
+import android.content.Intent
+import android.net.Uri
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.*
 import androidx.compose.foundation.*
@@ -16,6 +19,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -43,14 +47,18 @@ internal fun SettingsScreen(
     auth: AuthState,
     destination: Destination?,
     busy: Boolean,
+    initialSection: String? = null,
 ) {
     val candidates by vm.candidates.collectAsStateWithLifecycle()
     val cache by vm.cacheBytes.collectAsStateWithLifecycle()
-    var section by rememberSaveable { mutableStateOf<String?>(null) }
+    var section by rememberSaveable { mutableStateOf(initialSection) }
     var create by remember { mutableStateOf(false) }
     var logout by remember { mutableStateOf(false) }
     var info by remember { mutableStateOf<String?>(null) }
     var channelId by rememberSaveable(stateSaver = NonNullStringStateSaver) { mutableStateOf("") }
+    LaunchedEffect(auth.step, destination?.id) {
+        if (section == "Account" && auth.step == AuthStep.READY && destination == null) section = "Private Storage"
+    }
     BackHandler(enabled = section != null) { section = null }
     val sections = listOf(
         Triple("Account", Icons.Default.AccountCircle, "Telegram connection and sign-in"),
@@ -149,6 +157,7 @@ internal fun SettingsScreen(
                 }
                 "About" -> {
                     item { ListItem(headlineContent = { Text("TeleVault ${BuildConfig.VERSION_NAME}") }, supportingContent = { Text("Private file storage using your Telegram account") }, leadingContent = { Icon(Icons.Default.CloudQueue, null) }) }
+                    item { ListItem(headlineContent = { Text("Developer") }, supportingContent = { Text("Allen Joseph") }, leadingContent = { Icon(Icons.Default.Person, null) }) }
                     item { SettingsLink("Privacy & storage limits", Icons.Default.PrivacyTip) { info = "TeleVault is an independent third-party app, not affiliated with Telegram. Selected files are uploaded directly through your own Telegram account to your approved private channel. Authentication stays in app-private TDLib storage; TeleVault has no separate server, ads, or analytics. Telegram cloud storage is not end-to-end encrypted. Telegram's terms, quotas, API restrictions, and account limits apply. This version uses a conservative 2 GB file limit. Keep an independent backup of important files. Permissions are requested only for browsing your device library; the photo picker needs no broad library access. Uninstalling removes local preferences and session data; recover files by choosing your original channel and rebuilding its index." } }
                     item { SettingsLink("Open-source acknowledgements", Icons.Default.Code) { info = "TDLib — Boost Software License 1.0 (Telegram). Kotlin, AndroidX, Jetpack Compose, Material 3, Room, DataStore, WorkManager, Hilt — Apache License 2.0. Coil — Apache License 2.0. Official TDLib source and license are recorded in docs/tdlib." } }
                 }
@@ -165,12 +174,20 @@ internal fun SettingsScreen(
 
 @Composable
 private fun TelegramApiSetup(save: (String, String) -> Unit) {
+    val context = LocalContext.current
     var apiId by remember { mutableStateOf("") }
     var apiHash by remember { mutableStateOf("") }
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text("Telegram API credentials", style = MaterialTheme.typography.titleSmall)
         Text("Create an application at my.telegram.org/apps. These credentials are supplied by Telegram and are separate from your Telegram phone number and sign-in code.",
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        OutlinedButton(
+            onClick = {
+                runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://my.telegram.org/apps"))) }
+                    .onFailure { Toast.makeText(context, "No browser is available to open Telegram's API page.", Toast.LENGTH_LONG).show() }
+            },
+            modifier = Modifier.fillMaxWidth(),
+        ) { Text("Get API ID and hash") }
         OutlinedTextField(apiId, { apiId = it.filter(Char::isDigit) }, label = { Text("API ID") }, singleLine = true,
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.fillMaxWidth())
         OutlinedTextField(apiHash, { apiHash = it.filter { c -> c.isLetterOrDigit() } }, label = { Text("API hash") }, singleLine = true,

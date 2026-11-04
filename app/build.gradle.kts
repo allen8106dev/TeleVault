@@ -22,8 +22,8 @@ android {
         applicationId = "com.allen.televault"
         minSdk = 26
         targetSdk = 37
-        versionCode = 10
-        versionName = "1.9"
+        versionCode = 11
+        versionName = "2.0"
         buildConfigField("String", "TDLIB_VERSION", quoted(tdlibProperties.getProperty("version")))
         buildConfigField("String", "TDLIB_COMMIT", quoted(tdlibProperties.getProperty("commit")))
 
@@ -64,6 +64,8 @@ dependencies {
     androidTestImplementation(libs.room.testing)
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.activity.compose)
+    implementation(libs.play.app.update)
+    implementation(libs.play.app.update.ktx)
     implementation(libs.androidx.compose.material3)
     implementation(libs.androidx.compose.ui)
     implementation(libs.androidx.compose.ui.graphics)
