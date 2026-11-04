@@ -68,7 +68,6 @@ fun TeleVaultApp(vm: VaultViewModel, prefs: Preferences) {
     val route = entry?.destination?.route ?: "photos"
     val auth by vm.auth.collectAsStateWithLifecycle()
     val destination by vm.destination.collectAsStateWithLifecycle()
-    val appStartDestination = remember { if (destination == null) "settings" else "photos" }
     val indexedFiles by vm.files.collectAsStateWithLifecycle()
     val managedFolders by vm.folders.collectAsStateWithLifecycle()
     val files = remember(indexedFiles, auth.accountId, destination?.id) { indexedFiles.filter { it.accountId == auth.accountId && it.chatId == destination?.id } }
@@ -170,7 +169,7 @@ fun TeleVaultApp(vm: VaultViewModel, prefs: Preferences) {
         ) { insets ->
             Column(Modifier.fillMaxSize().padding(insets).imePadding()) {
                 if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-                NavHost(nav, startDestination = appStartDestination, modifier = Modifier.weight(1f)) {
+                NavHost(nav, startDestination = "photos", modifier = Modifier.weight(1f)) {
                     composable("photos") { PhotosScreen(vm, auth, onConnect = { settings() }, onCloudFile = { detail = it }, selectionModeRequested = requestPhotosSelectionMode, onSelectionModeHandled = { requestPhotosSelectionMode = false }, freeUpWorkflowRequested = requestFreeUpWorkflow, onFreeUpWorkflowHandled = { requestFreeUpWorkflow = false }) }
                     composable("files") { DriveScreen(files, managedFolders, destination, auth, vm, onConnect = { settings() }, onFile = { file -> onDriveFileSelected(file, showMedia = { detail = null; driveViewerFile = it }, showDetails = { detail = it }) }) }
                     composable("backup") {
