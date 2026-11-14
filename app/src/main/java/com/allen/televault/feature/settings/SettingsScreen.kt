@@ -39,6 +39,9 @@ import java.util.Date
 import java.util.Locale
 import com.allen.televault.core.navigation.NonNullStringStateSaver
 import com.allen.televault.feature.photos.FreeUpSpaceScreen
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.Dispatchers
 
 @Composable
 internal fun SettingsScreen(
@@ -48,7 +51,12 @@ internal fun SettingsScreen(
     destination: Destination?,
     busy: Boolean,
     initialSection: String? = null,
+    onSetupFinished: (Boolean) -> Unit = {},
+    requestedSection: String? = null,
+    onSectionRequestHandled: () -> Unit = {},
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val candidates by vm.candidates.collectAsStateWithLifecycle()
     val cache by vm.cacheBytes.collectAsStateWithLifecycle()
     var section by rememberSaveable { mutableStateOf(initialSection) }
@@ -56,6 +64,10 @@ internal fun SettingsScreen(
     var logout by remember { mutableStateOf(false) }
     var info by remember { mutableStateOf<String?>(null) }
     var channelId by rememberSaveable(stateSaver = NonNullStringStateSaver) { mutableStateOf("") }
+    val index by vm.lastIndex.collectAsStateWithLifecycle()
+    LaunchedEffect(requestedSection) {
+        if (requestedSection != null) { section = requestedSection; onSectionRequestHandled() }
+    }
     LaunchedEffect(auth.step, destination?.id) {
         if (section == "Account" && auth.step == AuthStep.READY && destination == null) section = "Private Storage"
     }
@@ -69,6 +81,33 @@ internal fun SettingsScreen(
         Triple("About", Icons.Default.Info, "Version, privacy, and licenses"),
     )
     LazyColumn(contentPadding = PaddingValues(bottom = 28.dp)) {
+        if (prefs.setupPending) item {
+            Surface(Modifier.fillMaxWidth().padding(16.dp), shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.primaryContainer) {
+                Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Welcome to your vault", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+                    Text("Three steps, then you’re ready. You can browse Photos at any time.")
+                    val connected = auth.step == AuthStep.READY
+                    val storage = connected && destination != null
+                    val recovered = storage && index != null
+                    listOf(
+                        Triple("1. Connect Telegram", connected, "Account"),
+                        Triple("2. Choose private storage", storage, "Private Storage"),
+                        Triple("3. Recover your cloud library", recovered, "Private Storage"),
+                    ).forEach { (label, done, target) ->
+                        TextButton(onClick = { section = target }, enabled = target == "Account" || connected) {
+                            Icon(if (done) Icons.Default.CheckCircle else Icons.Default.RadioButtonUnchecked, null, Modifier.size(20.dp))
+                            Spacer(Modifier.width(8.dp)); Text(label)
+                        }
+                    }
+                    if (storage && !recovered) Text("Use Rebuild cloud index below to check your chosen channel, including an empty new vault.", style = MaterialTheme.typography.bodySmall)
+                    if (recovered) {
+                        Button(onClick = { onSetupFinished(true) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Set up optional automatic backup") }
+                        OutlinedButton(onClick = { onSetupFinished(false) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Start browsing photos") }
+                        Text("Automatic backup stays off until you review and enable it.", style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            }
+        }
         if (section == null) {
             item { Text("Settings", Modifier.padding(start = 20.dp, top = 20.dp, bottom = 8.dp), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold) }
             items(sections, key = { it.first }) { (title, icon, subtitle) ->
@@ -156,6 +195,16 @@ internal fun SettingsScreen(
                     item { Text("This is local device cache usage. It does not measure your Telegram cloud library.", Modifier.padding(horizontal = 20.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
                 }
                 "About" -> {
+                    item { SettingsLink("People models & licenses", Icons.Default.Face) {
+                        scope.launch {
+                            info = withContext(Dispatchers.IO) {
+                                "People uses OpenCV YuNet (MIT) and SFace (Apache 2.0), pinned to OpenCV Zoo commit 47534e27c9851bb1128ccc0102f1145e27f23f98. Models are downloaded only after consent and checked against their published Git LFS SHA-256 hashes. Inference runs locally using Microsoft ONNX Runtime 1.23.2 (MIT). Photos, face features, names, and groups are not sent to a recognition service. Groups and names are local to this installation and are not recovered from Telegram.\n\nSources: https://github.com/opencv/opencv_zoo and https://github.com/microsoft/onnxruntime\n\n" +
+                                    listOf("face_detection_yunet", "face_recognition_sface", "onnxruntime").joinToString("\n\n") { name ->
+                                        context.assets.open("people-licenses/$name.txt").bufferedReader().use { it.readText() }
+                                    }
+                            }
+                        }
+                    } }
                     item { ListItem(headlineContent = { Text("TeleVault ${BuildConfig.VERSION_NAME}") }, supportingContent = { Text("Private file storage using your Telegram account") }, leadingContent = { Icon(Icons.Default.CloudQueue, null) }) }
                     item { ListItem(headlineContent = { Text("Developer") }, supportingContent = { Text("Allen Joseph") }, leadingContent = { Icon(Icons.Default.Person, null) }) }
                     item { SettingsLink("Privacy & storage limits", Icons.Default.PrivacyTip) { info = "TeleVault is an independent third-party app, not affiliated with Telegram. Selected files are uploaded directly through your own Telegram account to your approved private channel. Authentication stays in app-private TDLib storage; TeleVault has no separate server, ads, or analytics. Telegram cloud storage is not end-to-end encrypted. Telegram's terms, quotas, API restrictions, and account limits apply. This version uses a conservative 2 GB file limit. Keep an independent backup of important files. Permissions are requested only for browsing your device library; the photo picker needs no broad library access. Uninstalling removes local preferences and session data; recover files by choosing your original channel and rebuilding its index." } }

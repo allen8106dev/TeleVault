@@ -1,6 +1,9 @@
 package com.allen.televault.feature.files
 
 import android.net.Uri
+import android.content.Intent
+import android.content.ClipData
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.*
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
@@ -23,12 +26,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.*
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.platform.LocalContext
 import androidx.core.net.toUri
 import androidx.navigation.compose.*
 import com.allen.televault.data.local.*
 import com.allen.televault.domain.model.*
 import com.allen.televault.feature.home.supportsInAppMediaViewer
 import com.allen.televault.feature.home.isVideo
+import com.allen.televault.feature.home.resolvedMimeType
 import com.allen.televault.feature.home.VaultViewModel
 import java.io.File
 import java.text.SimpleDateFormat
@@ -37,6 +42,9 @@ import java.util.Locale
 import com.allen.televault.feature.photos.GalleryItem
 import com.allen.televault.feature.photos.PhotoViewer
 import com.allen.televault.core.navigation.EmptyState
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.CancellationException
 
 internal fun onDriveFileSelected(file: CloudFileEntity, showMedia: (CloudFileEntity) -> Unit, showDetails: (CloudFileEntity) -> Unit) {
     if (file.supportsInAppMediaViewer()) showMedia(file) else showDetails(file)
@@ -72,10 +80,44 @@ internal fun DriveMediaViewerLayer(
 
 
 @Composable
-internal fun DriveScreen(files: List<CloudFileEntity>, folders: List<ManagedFolderEntity>, destination: Destination?, auth: AuthState, vm: VaultViewModel, onConnect: () -> Unit, onFile: (CloudFileEntity) -> Unit) {
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
+internal fun DriveScreen(files: List<CloudFileEntity>, folders: List<ManagedFolderEntity>, destination: Destination?, auth: AuthState, vm: VaultViewModel, onConnect: () -> Unit, onFile: (CloudFileEntity) -> Unit, onDetails: (CloudFileEntity) -> Unit = onFile) {
     var query by rememberSaveable { mutableStateOf("") }
     var grid by rememberSaveable { mutableStateOf(false) }
     var sort by rememberSaveable { mutableStateOf("Newest") }
+    var kind by rememberSaveable { mutableStateOf(FileKind.ALL) }
+    val starred by vm.starredFiles.collectAsStateWithLifecycle()
+    val busy by vm.busy.collectAsStateWithLifecycle()
+    var starredOnly by rememberSaveable { mutableStateOf(false) }
+    var selected by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var actionFile by remember { mutableStateOf<CloudFileEntity?>(null) }
+    var renameFile by remember { mutableStateOf<CloudFileEntity?>(null) }
+    var newFileName by remember { mutableStateOf("") }
+    var bulkMove by remember { mutableStateOf<List<CloudFileEntity>>(emptyList()) }
+    var deleting by remember { mutableStateOf<List<CloudFileEntity>>(emptyList()) }
+    var sharing by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    fun toggle(file: CloudFileEntity) {
+        if (file.key in selected) selected = selected - file.key
+        else if (selected.size < 50) selected = selected + file.key
+        else vm.message.value = "Choose up to 50 files in one batch."
+    }
+    fun open(file: CloudFileEntity) { if (selected.isEmpty()) onFile(file) else toggle(file) }
+    fun share(file: CloudFileEntity) {
+        if (sharing) return
+        sharing = true
+        scope.launch {
+            try {
+                val uri = vm.prepareShareUri(file)
+                val intent = Intent(Intent.ACTION_SEND).setType(file.resolvedMimeType()).putExtra(Intent.EXTRA_STREAM, uri)
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION).apply { clipData = ClipData.newUri(context.contentResolver, file.name, uri) }
+                context.startActivity(Intent.createChooser(intent, "Share verified file"))
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { vm.message.value = "The verified file could not be prepared for sharing. Check your connection and try again." }
+            finally { sharing = false }
+        }
+    }
     var folderId by rememberSaveable { mutableStateOf<String?>(null) }
     var createDialog by remember { mutableStateOf(false) }
     var renameTarget by remember { mutableStateOf<ManagedFolderEntity?>(null) }
@@ -84,17 +126,46 @@ internal fun DriveScreen(files: List<CloudFileEntity>, folders: List<ManagedFold
     val current = folders.firstOrNull { it.id == folderId }
     LaunchedEffect(folders, folderId) { if (folderId != null && current == null) folderId = null }
     val currentPath = remember(folders, folderId) { folderId?.let { managedPath(folders, it) }.orEmpty() }
-    val children = remember(folders, folderId) { folders.filter { it.parentId == folderId }.sortedBy { it.name.lowercase() } }
-    val visible = remember(files, query, sort, folderId, currentPath) {
-        files.filter { it.name.contains(query, ignoreCase = true) &&
-            (if (it.folderId != null) it.folderId == folderId else it.folder == currentPath) }
-            .let { list -> when (sort) { "Name" -> list.sortedBy { it.name.lowercase() }; "Size" -> list.sortedByDescending { it.size }; else -> list.sortedByDescending { it.uploadedAt } } }
+    val children = remember(folders, folderId, query, kind, starredOnly) {
+        if (kind != FileKind.ALL || starredOnly) emptyList() else folders.filter {
+            if (query.isBlank()) it.parentId == folderId else it.name.contains(query.trim(), ignoreCase = true)
+        }.sortedBy { it.name.lowercase() }
+    }
+    val visibleSnapshot by produceState<List<CloudFileEntity>?>(null, files, query, kind, folderId, currentPath, sort, starredOnly, starred) {
+        value = null
+        if (query.isNotBlank()) kotlinx.coroutines.delay(180)
+        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+            FileBrowsing.visible(if (starredOnly) files.filter { it.key in starred } else files, query, kind, folderId, currentPath, sort, global = starredOnly)
+        }
+    }
+    val visible = visibleSnapshot.orEmpty()
+    LaunchedEffect(query, kind, folderId, starredOnly) { selected = emptySet() }
+    LaunchedEffect(files) { val keys = files.map { it.key }.toSet(); selected = selected.intersect(keys) }
+    BackHandler(enabled = folderId != null || query.isNotEmpty() || kind != FileKind.ALL || selected.isNotEmpty() || starredOnly) {
+        when {
+            selected.isNotEmpty() -> selected = emptySet()
+            query.isNotEmpty() -> query = ""
+            starredOnly -> starredOnly = false
+            kind != FileKind.ALL -> kind = FileKind.ALL
+            else -> folderId = current?.parentId
+        }
     }
     val totalBytes = remember(files) { files.sumOf { it.size } }
-    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 96.dp)) {
+    Column(Modifier.fillMaxSize()) {
+    if (sharing) { LinearProgressIndicator(Modifier.fillMaxWidth()); Text("Preparing verified file for sharing…", Modifier.padding(horizontal = 20.dp), style = MaterialTheme.typography.bodySmall) }
+    if (selected.isNotEmpty()) Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text("${selected.size} selected", Modifier.padding(horizontal = 8.dp))
+        TextButton(onClick = { selected = emptySet() }) { Text("Cancel") }
+        TextButton(onClick = { selected = visible.take(50).map { it.key }.toSet() }) { Text("Select up to 50") }
+        TextButton(onClick = { bulkMove = files.filter { it.key in selected } }, enabled = !busy) { Text("Move") }
+        TextButton(onClick = { vm.downloadAll(files.filter { it.key in selected }); selected = emptySet() }, enabled = !busy) { Text("Download") }
+        TextButton(onClick = { deleting = files.filter { it.key in selected } }, enabled = !busy) { Text("Delete") }
+    }
+    LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(bottom = 96.dp)) {
         item {
             OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp), singleLine = true,
-                placeholder = { Text("Search files...") }, leadingIcon = { Icon(Icons.Default.Search, null) }, shape = RoundedCornerShape(14.dp))
+                placeholder = { Text("Search all files and folders") }, leadingIcon = { Icon(Icons.Default.Search, null) },
+                trailingIcon = { if (query.isNotEmpty()) IconButton(onClick = { query = "" }) { Icon(Icons.Default.Close, "Clear file search") } }, shape = RoundedCornerShape(28.dp))
         }
         item {
             Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -115,28 +186,40 @@ internal fun DriveScreen(files: List<CloudFileEntity>, folders: List<ManagedFold
                 IconButton(onClick = { grid = !grid }) { Icon(if (grid) Icons.AutoMirrored.Filled.ViewList else Icons.Default.GridView, "Toggle file layout") }
             }
         }
-        items(children, key = { "folder:${it.id}" }) { child ->
-            ListItem(modifier = Modifier.clickable { folderId = child.id }, headlineContent = { Text(child.name) },
+        item {
+            Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FileKind.entries.forEach { value -> FilterChip(kind == value, { kind = value }, label = { Text(value.label) }) }
+                FilterChip(starredOnly, { starredOnly = !starredOnly }, label = { Text("Starred · this device") }, leadingIcon = { Icon(Icons.Default.Star, null, Modifier.size(16.dp)) })
+            }
+        }
+        if (query.isNotBlank()) item { Text("Searching across your vault · ${visible.size} files", Modifier.padding(horizontal = 20.dp, vertical = 8.dp), style = MaterialTheme.typography.bodySmall) }
+        if (visibleSnapshot == null) item { LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 20.dp)) }
+        items(children, key = { "folder:${it.id}" }, contentType = { "folder" }) { child ->
+            ListItem(modifier = Modifier.clickable { folderId = child.id; query = "" }, headlineContent = { Text(child.name) },
                 supportingContent = { Text("Folder") }, leadingContent = { Icon(Icons.Default.Folder, null, tint = MaterialTheme.colorScheme.primary) },
                 trailingContent = { IconButton(onClick = { renameTarget = child; folderName = child.name }) { Icon(Icons.Default.Edit, "Rename ${child.name}") } })
         }
-        if (visible.isEmpty() && children.isEmpty()) item {
+        if (visibleSnapshot != null && visible.isEmpty() && children.isEmpty()) item {
             EmptyState(Icons.Default.FolderOpen,
-                if (query.isNotBlank()) "No matching files" else if (folderId == null) "A home for every file" else "This folder is empty",
-                if (query.isNotBlank()) "Try another filename." else if (folderId == null) "Upload files or create a folder in your private storage." else "Move files here, or create a folder inside this one.", action = {
+                if (query.isNotBlank() || kind != FileKind.ALL || starredOnly) "No matching files" else if (folderId == null) "A home for every file" else "This folder is empty",
+                if (query.isNotBlank() || kind != FileKind.ALL || starredOnly) "Try another name or file type." else if (folderId == null) "Upload files or create a folder in your private storage." else "Move files here, or create a folder inside this one.", action = {
+                    if (query.isNotBlank() || kind != FileKind.ALL || starredOnly) TextButton(onClick = { query = ""; kind = FileKind.ALL; starredOnly = false }) { Text("Clear filters") }
                     if (auth.step != AuthStep.READY || destination == null) OutlinedButton(onClick = onConnect) { Text("Set up storage") }
                 })
         } else if (grid) {
-            items(visible.chunked(2), key = { row -> row.joinToString { it.key } }) { row ->
+            items(visible.chunked(2), key = { row -> row.joinToString { it.key } }, contentType = { "file-grid-row" }) { row ->
                 Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     row.forEach { file ->
                         Surface(shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.surfaceContainerLow,
-                            modifier = Modifier.weight(1f).clickable(onClick = { onFile(file) })) {
+                            modifier = Modifier.weight(1f).combinedClickable(onClick = { open(file) }, onLongClick = { toggle(file) })) {
                             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                                Icon(fileIcon(file.mimeType), null, Modifier.size(34.dp), tint = MaterialTheme.colorScheme.primary)
+                                Icon(if (file.key in selected) Icons.Default.CheckCircle else if (file.key in starred) Icons.Default.Star else fileIcon(file.mimeType), null, Modifier.size(34.dp), tint = MaterialTheme.colorScheme.primary)
                                 Text(file.name, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleSmall)
                                 Text(humanSize(file.size), style = MaterialTheme.typography.bodySmall)
-                                TextButton(onClick = { moveTarget = file }) { Text("Move") }
+                                Row {
+                                    TextButton(onClick = { moveTarget = file }) { Text("Move") }
+                                    IconButton(onClick = { actionFile = file }) { Icon(Icons.Default.MoreVert, "File details and actions") }
+                                }
                             }
                         }
                     }
@@ -144,17 +227,46 @@ internal fun DriveScreen(files: List<CloudFileEntity>, folders: List<ManagedFold
                 }
             }
         } else {
-            items(visible, key = { it.key }) { file ->
-                ListItem(modifier = Modifier.clickable(onClick = { onFile(file) }),
+            items(visible, key = { it.key }, contentType = { "file-row" }) { file ->
+                ListItem(modifier = Modifier.combinedClickable(onClick = { open(file) }, onLongClick = { toggle(file) }),
                     headlineContent = { Text(file.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                    supportingContent = { Text("${humanSize(file.size)} · ${date(file.uploadedAt)}") },
-                    leadingContent = { Surface(color = MaterialTheme.colorScheme.primaryContainer, shape = RoundedCornerShape(10.dp)) { Icon(fileIcon(file.mimeType), null, Modifier.padding(12.dp), tint = MaterialTheme.colorScheme.primary) } },
-                    trailingContent = { Row { IconButton(onClick = { moveTarget = file }) { Icon(Icons.AutoMirrored.Filled.DriveFileMove, "Move ${file.name}") }; IconButton(onClick = { onFile(file) }) { Icon(Icons.Default.MoreVert, "File details and actions") } } },
+                    supportingContent = { Text("${humanSize(file.size)} · ${date(file.uploadedAt)}${if (query.isNotBlank() && file.folder.isNotBlank()) " · ${file.folder}" else ""}") },
+                    leadingContent = { Surface(color = MaterialTheme.colorScheme.primaryContainer, shape = RoundedCornerShape(10.dp)) { Icon(if (file.key in selected) Icons.Default.CheckCircle else if (file.key in starred) Icons.Default.Star else fileIcon(file.mimeType), null, Modifier.padding(12.dp), tint = MaterialTheme.colorScheme.primary) } },
+                    trailingContent = { Row { IconButton(onClick = { moveTarget = file }) { Icon(Icons.AutoMirrored.Filled.DriveFileMove, "Move ${file.name}") }; IconButton(onClick = { actionFile = file }) { Icon(Icons.Default.MoreVert, "File details and actions") } } },
                     colors = ListItemDefaults.colors(containerColor = MaterialTheme.colorScheme.surface))
                 HorizontalDivider(Modifier.padding(start = 76.dp, end = 20.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .5f))
             }
         }
     }
+    }
+    actionFile?.let { file -> ModalBottomSheet(onDismissRequest = { actionFile = null }) {
+        Column(Modifier.verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
+        Text(file.name, Modifier.padding(horizontal = 24.dp, vertical = 12.dp), style = MaterialTheme.typography.titleMedium)
+        Text("${humanSize(file.size)} · Cloud file", Modifier.padding(horizontal = 24.dp), style = MaterialTheme.typography.bodySmall)
+        TextButton(onClick = { actionFile = null; onDetails(file) }, modifier = Modifier.fillMaxWidth()) { Text("Details & verified export") }
+        TextButton(onClick = { actionFile = null; vm.starFile(file, file.key !in starred) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text(if (file.key in starred) "Remove star" else "Star on this device") }
+        TextButton(onClick = { actionFile = null; renameFile = file; newFileName = file.name }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Rename") }
+        TextButton(onClick = { actionFile = null; moveTarget = file }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Move") }
+        TextButton(onClick = { actionFile = null; vm.download(file) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Download & verify") }
+        TextButton(onClick = { actionFile = null; share(file) }, enabled = !busy && !sharing, modifier = Modifier.fillMaxWidth()) { Text("Share a verified copy") }
+        TextButton(onClick = { actionFile = null; toggle(file) }, modifier = Modifier.fillMaxWidth()) { Text("Select for batch actions") }
+        TextButton(onClick = { actionFile = null; deleting = listOf(file) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Delete from cloud", color = MaterialTheme.colorScheme.error) }
+        Spacer(Modifier.height(16.dp))
+        }
+    } }
+    renameFile?.let { file -> AlertDialog(onDismissRequest = { renameFile = null }, title = { Text("Rename file") }, text = {
+        Column { OutlinedTextField(newFileName, { newFileName = it }, singleLine = true, label = { Text("File name") }); Text("Updates the recoverable cloud metadata without uploading bytes again. Keep the extension when possible.", style = MaterialTheme.typography.bodySmall) }
+    }, confirmButton = { TextButton(onClick = { renameFile = null; vm.renameFile(file, newFileName) }, enabled = newFileName.isNotBlank() && newFileName.length <= 180 && !busy) { Text("Rename") } }, dismissButton = { TextButton(onClick = { renameFile = null }) { Text("Cancel") } }) }
+    if (deleting.isNotEmpty()) AlertDialog(onDismissRequest = { deleting = emptyList() }, title = { Text("Permanently delete ${deleting.size} cloud files?") }, text = {
+        Text("This permanently removes the selected Telegram messages and their cloud originals. It cannot be undone. Device originals are kept.\n\n" + deleting.take(5).joinToString("\n") { it.name } + if (deleting.size > 5) "\n…and ${deleting.size - 5} more" else "")
+    }, confirmButton = { TextButton(onClick = { val confirmed = deleting; deleting = emptyList(); selected = emptySet(); vm.deleteFiles(confirmed) }, enabled = !busy) { Text("Delete permanently") } }, dismissButton = { TextButton(onClick = { deleting = emptyList() }) { Text("Keep files") } })
+    if (bulkMove.isNotEmpty()) AlertDialog(onDismissRequest = { bulkMove = emptyList() }, title = { Text("Move ${bulkMove.size} files") }, text = {
+        Column(Modifier.heightIn(max = 400.dp).verticalScroll(rememberScrollState())) {
+            fun move(id: String?) { val chosen = bulkMove; bulkMove = emptyList(); selected = emptySet(); vm.moveFiles(chosen, id) }
+            TextButton(onClick = { move(null) }, enabled = !busy) { Text("My Drive") }
+            folders.sortedBy { managedPath(folders, it.id) }.forEach { folder -> TextButton(onClick = { move(folder.id) }, enabled = !busy) { Text(managedPath(folders, folder.id)) } }
+        }
+    }, confirmButton = { TextButton(onClick = { bulkMove = emptyList() }) { Text("Cancel") } })
     if (createDialog) AlertDialog(onDismissRequest = { createDialog = false }, title = { Text("Create folder") },
         text = { OutlinedTextField(folderName, { folderName = it }, label = { Text("Folder name") }, singleLine = true) },
         confirmButton = { TextButton(onClick = { createDialog = false; vm.createFolder(folderId, folderName) }, enabled = folderName.isNotBlank()) { Text("Create") } },

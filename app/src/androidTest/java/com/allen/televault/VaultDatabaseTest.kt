@@ -1,7 +1,8 @@
 package com.allen.televault
 
 import androidx.room.Room
-import androidx.room.testing.MigrationTestHelper
+import android.database.sqlite.SQLiteDatabase
+import org.json.JSONObject
 import androidx.test.platform.app.InstrumentationRegistry
 import com.allen.televault.data.local.*
 import com.allen.televault.domain.model.*
@@ -16,7 +17,77 @@ class VaultDatabaseTest {
     private val database = Room.inMemoryDatabaseBuilder(InstrumentationRegistry.getInstrumentation().targetContext, VaultDatabase::class.java).build()
     private val dao = database.dao()
     private val file = CloudFile("file-id", 7, -100, 123, 1, "Photo.jpg", "image/jpeg", 42, 1, 2, "ab".repeat(32))
+    /** Create historical databases from checked-in exports; Room itself validates the migrated result.
+     * This avoids the migration bundle serializer's incompatible test-runtime default method. */
+    private fun createLegacyDatabase(name: String, version: Int): SQLiteDatabase {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val schema = instrumentation.context.assets.open("${VaultDatabase::class.java.canonicalName}/$version.json")
+            .bufferedReader().use { JSONObject(it.readText()).getJSONObject("database") }
+        val path = instrumentation.targetContext.getDatabasePath(name)
+        path.parentFile?.mkdirs()
+        return SQLiteDatabase.openOrCreateDatabase(path, null).apply {
+            beginTransaction()
+            try {
+                val entities = schema.getJSONArray("entities")
+                for (i in 0 until entities.length()) {
+                    val entity = entities.getJSONObject(i)
+                    fun sql(raw: String) = raw.replace("\${TABLE_NAME}", entity.getString("tableName"))
+                    execSQL(sql(entity.getString("createSql")))
+                    val indices = entity.optJSONArray("indices")
+                    for (j in 0 until (indices?.length() ?: 0)) execSQL(sql(indices!!.getJSONObject(j).getString("createSql")))
+                }
+                val setup = schema.getJSONArray("setupQueries")
+                for (i in 0 until setup.length()) execSQL(setup.getString(i))
+                this.version = version
+                setTransactionSuccessful()
+            } finally { endTransaction() }
+        }
+    }
     @After fun close() = database.close()
+    @Test fun peopleUploadDiscoveryUsesOnlyCompletedMatchingScopedEvidence() = runBlocking {
+        val cloud = CloudFileEntity.from(file)
+        dao.upsertFiles(listOf(cloud))
+        val valid = TransferEntity("valid", 7, -100, "UPLOAD", "COMPLETED", "Photo.jpg", "content://media/1",
+            totalBytes = file.size, cloudKey = cloud.key, sha256 = file.sha256)
+        dao.upsertTransfer(valid)
+        dao.upsertTransfer(valid.copy(id = "queued", state = "QUEUED"))
+        dao.upsertTransfer(valid.copy(id = "wrong-bytes", totalBytes = file.size + 1))
+        dao.upsertTransfer(valid.copy(id = "wrong-hash", sha256 = "cd".repeat(32)))
+        dao.upsertTransfer(valid.copy(id = "other-account", accountId = 8))
+        dao.upsertTransfer(valid.copy(id = "other-chat", chatId = -200))
+        dao.upsertTransfer(valid.copy(id = "download", direction = "DOWNLOAD"))
+        assertEquals(listOf("valid"), dao.completedPeopleUploads(7, -100).map { it.transfer.id })
+        assertTrue(dao.completedPeopleUploads(8, -100).isEmpty())
+        assertTrue(dao.completedPeopleUploads(7, -200).isEmpty())
+        Unit
+    }
+    @Test fun peopleIndexIsScopedAndFailedPhotoCommitPreservesTheExistingIndex() = runBlocking {
+        fun person(id: String, account: Long, chat: Long) = PersonEntity(id,account,chat)
+        fun face(id: String, person: PersonEntity) = FaceSampleEntity(id,person.accountId,person.chatId,person.id,"content://media/1",byteArrayOf(1),0f,0f,40f,40f)
+        val a=person("a",7,-100); val b=person("b",7,-200); val c=person("c",8,-100)
+        for (person in listOf(a,b,c)) dao.commitFaceScan(FaceScanEntity(person.accountId,person.chatId,"content://media/1","v1"),listOf(person),listOf(face(person.id,person)))
+        assertEquals(listOf("a"),dao.observePeople(7,-100).first().map { it.id })
+        assertThrows(IllegalArgumentException::class.java) { runBlocking { dao.commitFaceScan(FaceScanEntity(7,-100,"content://media/1","v2"),listOf(b),listOf(face("bad",b))) } }
+        assertEquals("v1",dao.faceScans(7,-100).single().signature)
+        assertEquals("a",dao.observeFaces(7,-100).first().single().id)
+        dao.forgetPeople(7,-100)
+        assertTrue(dao.observeFaces(7,-100).first().isEmpty())
+        assertEquals("b",dao.observeFaces(7,-200).first().single().id)
+        assertEquals("c",dao.observeFaces(8,-100).first().single().id)
+    }
+    @Test fun peopleMigrationPreservesFilesAndAddsAnEmptyIndex() = runBlocking {
+        val name="people-migration-${UUID.randomUUID()}"
+        createLegacyDatabase(name,8).apply {
+            execSQL("INSERT INTO cloud_files (`key`,id,accountId,chatId,messageId,telegramFileId,name,mimeType,size,createdAt,uploadedAt,sha256,folder,indexGeneration) VALUES ('7:-100:123','old',7,-100,123,1,'old.jpg','image/jpeg',42,100,200,NULL,'','old')")
+            close()
+        }
+        val migrated=Room.databaseBuilder(InstrumentationRegistry.getInstrumentation().targetContext,VaultDatabase::class.java,name).addMigrations(VaultDatabase.MIGRATION_8_9).build()
+        try {
+            assertEquals("old",migrated.dao().observeFiles(7,-100).first().single().id)
+            assertTrue(migrated.dao().observePeople(7,-100).first().isEmpty())
+            assertTrue(migrated.dao().observeFaces(7,-100).first().isEmpty())
+        } finally { migrated.close(); InstrumentationRegistry.getInstrumentation().targetContext.deleteDatabase(name) }
+    }
     @Test fun confirmedUploadPersistsFileAndTransferTogether() = runBlocking {
         dao.upsertTransfer(TransferEntity("operation", 7, -100, "UPLOAD", "VERIFYING", "Photo.jpg"))
         dao.confirm(file, "operation")
@@ -155,13 +226,12 @@ class VaultDatabaseTest {
 
     @Test fun galleryIndexMigrationPreservesExistingCloudRecords() = runBlocking {
         val name = "vault-migration-${UUID.randomUUID()}"
-        val helper = MigrationTestHelper(InstrumentationRegistry.getInstrumentation(), VaultDatabase::class.java)
-        helper.createDatabase(name, 2).apply {
+        createLegacyDatabase(name, 2).apply {
             execSQL("""INSERT INTO cloud_files (`key`, id, accountId, chatId, messageId, telegramFileId, name, mimeType, size, createdAt, uploadedAt, sha256, folder, localPath, indexGeneration) VALUES ('7:-100:123', 'legacy-id', 7, -100, 123, 9, 'legacy.jpg', 'image/jpeg', 42, 100, 200, NULL, '', NULL, 'old')""")
             close()
         }
         val migrated = Room.databaseBuilder(InstrumentationRegistry.getInstrumentation().targetContext, VaultDatabase::class.java, name)
-            .addMigrations(VaultDatabase.MIGRATION_2_3, VaultDatabase.MIGRATION_3_4, VaultDatabase.MIGRATION_4_5, VaultDatabase.MIGRATION_5_6, VaultDatabase.MIGRATION_6_7, VaultDatabase.MIGRATION_7_8).build()
+            .addMigrations(VaultDatabase.MIGRATION_2_3, VaultDatabase.MIGRATION_3_4, VaultDatabase.MIGRATION_4_5, VaultDatabase.MIGRATION_5_6, VaultDatabase.MIGRATION_6_7, VaultDatabase.MIGRATION_7_8, VaultDatabase.MIGRATION_8_9).build()
         try {
             val record = migrated.dao().observeFiles(7, -100).first().single()
             assertEquals("legacy-id", record.id)
@@ -175,8 +245,7 @@ class VaultDatabaseTest {
 
     @Test fun generationCheckpointMigrationPreservesCandidatesTransfersAndCloudConfirmations() = runBlocking {
         val name = "vault-generation-migration-${UUID.randomUUID()}"
-        val helper = MigrationTestHelper(InstrumentationRegistry.getInstrumentation(), VaultDatabase::class.java)
-        helper.createDatabase(name, 3).apply {
+        createLegacyDatabase(name, 3).apply {
             execSQL("INSERT INTO backup_candidates (id, accountId, chatId, sourceUri, size, modifiedAt) VALUES ('legacy-candidate', 7, -100, 'content://media/images/1', 42, 100)")
             execSQL("INSERT INTO transfers (id, accountId, chatId, direction, state, name, sourceUri, mimeType, totalBytes, transferredBytes, cloudKey, createdAt, originalCreatedAt) VALUES ('legacy-candidate', 7, -100, 'UPLOAD', 'COMPLETED', 'Photo.jpg', 'content://media/images/1', 'image/jpeg', 42, 42, '7:-100:123', 101, 100)")
             execSQL("INSERT INTO cloud_files (`key`, id, accountId, chatId, messageId, telegramFileId, name, mimeType, size, createdAt, uploadedAt, sha256, folder, indexGeneration) VALUES ('7:-100:123', 'legacy-id', 7, -100, 123, 9, 'Photo.jpg', 'image/jpeg', 42, 100, 200, '${"ab".repeat(32)}', '', 'old')")
@@ -184,7 +253,7 @@ class VaultDatabaseTest {
             close()
         }
         val migrated = Room.databaseBuilder(InstrumentationRegistry.getInstrumentation().targetContext, VaultDatabase::class.java, name)
-            .addMigrations(VaultDatabase.MIGRATION_1_2, VaultDatabase.MIGRATION_2_3, VaultDatabase.MIGRATION_3_4, VaultDatabase.MIGRATION_4_5, VaultDatabase.MIGRATION_5_6, VaultDatabase.MIGRATION_6_7, VaultDatabase.MIGRATION_7_8).build()
+            .addMigrations(VaultDatabase.MIGRATION_1_2, VaultDatabase.MIGRATION_2_3, VaultDatabase.MIGRATION_3_4, VaultDatabase.MIGRATION_4_5, VaultDatabase.MIGRATION_5_6, VaultDatabase.MIGRATION_6_7, VaultDatabase.MIGRATION_7_8, VaultDatabase.MIGRATION_8_9).build()
         try {
             assertEquals("COMPLETED", migrated.dao().transfer("legacy-candidate")?.state)
             assertEquals(0L, migrated.dao().candidate("legacy-candidate")?.generationModified)
@@ -201,15 +270,14 @@ class VaultDatabaseTest {
 
     @Test fun binMigrationPreservesAlbumsAndDoesNotExpireEntries() = runBlocking {
         val name = "vault-bin-migration-${UUID.randomUUID()}"
-        val helper = MigrationTestHelper(InstrumentationRegistry.getInstrumentation(), VaultDatabase::class.java)
-        helper.createDatabase(name, 7).apply {
+        createLegacyDatabase(name, 7).apply {
             execSQL("INSERT INTO albums (id, accountId, name, createdAt, coverMediaKey) VALUES ('album-1', 7, 'Trip', 100, 'media-1')")
             execSQL("INSERT INTO album_items (id, albumId, mediaKey, deviceUri, cloudKey, addedAt) VALUES ('item-1', 'album-1', 'media-1', 'content://media/1', '7:-100:123', 100)")
             execSQL("""INSERT INTO cloud_files (`key`, id, accountId, chatId, messageId, telegramFileId, name, mimeType, size, createdAt, uploadedAt, sha256, folder, localPath, indexGeneration) VALUES ('7:-100:123', 'file-1', 7, -100, 123, 9, 'Photo.jpg', 'image/jpeg', 42, 100, 200, NULL, '', NULL, 'old')""")
             close()
         }
         val migrated = Room.databaseBuilder(InstrumentationRegistry.getInstrumentation().targetContext, VaultDatabase::class.java, name)
-            .addMigrations(VaultDatabase.MIGRATION_7_8).build()
+            .addMigrations(VaultDatabase.MIGRATION_7_8, VaultDatabase.MIGRATION_8_9).build()
         try {
             assertEquals("Trip", migrated.dao().album(7, "album-1")?.name)
             assertEquals(1, migrated.dao().albumItems("album-1").size)

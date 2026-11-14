@@ -30,6 +30,8 @@ The UI and domain code must use provider-neutral models. Telegram JSON request a
 | `domain/repository/` | Provider-neutral contracts | Concrete Android or Telegram implementations |
 | `domain/usecase/` | Reusable workflows/policies that need a domain-level name | Room entities and Android framework APIs |
 | `data/local/` | Room schema/DAO and device media access | UI composition and TDLib JSON |
+| `data/people/` | Opt-in local recognition, pinned model downloads, Keystore-encrypted embeddings and scoped index coordination; cloud originals reuse the verified media cache | TDLib JSON, direct cloud downloads and UI composition |
+| `domain/people/` | Pure embedding, matching, alignment and suppression math | Android, Room, model downloading and UI |
 | `data/preferences/` | DataStore-backed preferences | Screen rendering |
 | `data/repository/` | Coordination of durable data sources and cloud operations; `CollectionsRepository` owns local albums and Bin operations; `CloudDestinationRepository` owns account-scoped destination lifecycle; `CloudCatalogRepository`, `CloudFolderRepository`, and `CloudIndexRepository` own catalog observation, logical folders, and index rebuilding; `CloudMediaRepository` owns verified previews and thumbnails | Compose UI and Telegram JSON |
 | `telegram/` | TDLib client, Telegram JSON, mapping and provider implementation | UI and Room schema |
@@ -59,3 +61,9 @@ Refactor incrementally while preserving the one-module setup and all user-visibl
 4. **Partially complete:** backup screens receive a feature presentation model for transfer rows. Other screens still consume some Room entities. Convert those boundaries feature by feature and move data-layer-dependent policies out of domain only when behavior and account scoping remain explicit.
 
 Each step should preserve behavior and be reviewed independently. Do not combine this cleanup with changes to Telegram protocol, Room schema, backup scheduling, transfer ordering, or user-facing behavior.
+
+### Automatic People ownership (2026-11-14)
+
+`PeopleAutomation` owns scoped WorkManager scheduling, MediaStore/cloud-catalog change triggers, consent/pause constraints and bounded worker discovery. `PeopleWorker` uses a Hilt entry point and a normal bounded execution budget. `VaultRepository.preparePeopleDestination` validates only the saved destination under the shared operation gate and persists rate limits. `PeopleRepository` owns per-photo scan commits, retained sample matching, persistent review rejections, scope-safe merge/split/forget and progress StateFlow. `PeoplePolicy` owns stable ranking, scan priority and conservative multi-sample matching. `PeopleScreen` requests a review only while displayed and presents actual scoped face covers. Production provider bindings and serialized uploads are unchanged.
+
+`FaceGroupPolicy` now separates automatic consolidation from optional review. It compares group sample support, respects scoped exclusions and conflicting names, and prevents unsupported similarity bridges. `PeopleRepository` applies automatic merges under its existing gate and Room transaction, including negative-relationship remapping, and persists a daily review interval. Background batches reconcile existing groups even without new inference. The People overflow menu owns routine controls; explanatory state lives in the options dialog.

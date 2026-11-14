@@ -49,21 +49,38 @@ import java.util.Date
 import java.util.Locale
 
 @Composable
-internal fun BackupScreen(transfers: List<BackupTransferItem>, vm: VaultViewModel, auth: AuthState, destination: Destination?, busy: Boolean) {
-    var failuresOnly by rememberSaveable { mutableStateOf(false) }
+internal fun BackupScreen(transfers: List<BackupTransferItem>, vm: VaultViewModel, auth: AuthState, destination: Destination?, busy: Boolean, onSetupStorage: (() -> Unit)? = null) {
+    var filter by rememberSaveable { mutableStateOf(TransferFilter.ALL) }
+    val visibleTransfers = remember(transfers, filter) { transfers.filter { filter.accepts(it.state) } }
     val backup by vm.backupPrefs.collectAsStateWithLifecycle()
     val automaticBackupIsCurrent = BackupPresentation.enabledForCurrentStorage(backup, auth.accountId, destination?.id)
     LazyColumn(contentPadding = PaddingValues(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        if ((auth.step != AuthStep.READY || destination == null) && onSetupStorage != null) item {
+            Surface(Modifier.fillMaxWidth().padding(horizontal = 16.dp), shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.secondaryContainer) {
+                Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Let’s get your backup ready", style = MaterialTheme.typography.titleMedium)
+                    Text(if (auth.step != AuthStep.READY) "Connect your Telegram account to continue." else "Choose a private storage channel to continue.")
+                    Button(onClick = onSetupStorage) { Text("Continue setup") }
+                }
+            }
+        }
         item { BackupStatus(vm, transfers, busy) }
         if (automaticBackupIsCurrent) item {
             TextButton(onClick = vm::backupNow, enabled = !busy && !backup.paused, modifier = Modifier.padding(horizontal = 16.dp)) {
                 Icon(Icons.Default.Sync, null); Spacer(Modifier.width(8.dp)); Text("Check for new media")
             }
         }
-        item { Text("Transfers", Modifier.padding(start = 20.dp, top = 16.dp), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold) }
-        item { FilterChip(failuresOnly, { failuresOnly = !failuresOnly }, modifier = Modifier.padding(horizontal = 20.dp), label = { Text(if (failuresOnly) "Showing items needing attention" else "Show items needing attention") }) }
-        if (transfers.isEmpty()) item { Text("No transfers yet", Modifier.padding(horizontal = 20.dp, vertical = 12.dp), color = MaterialTheme.colorScheme.onSurfaceVariant) }
-        items(transfers.filter { !failuresOnly || it.state == "FAILED" }, key = { it.id }) { transfer ->
+        item { Text("Recent transfers", Modifier.padding(start = 20.dp, top = 16.dp), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold) }
+        item {
+            Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TransferFilter.entries.forEach { value ->
+                    FilterChip(filter == value, { filter = value }, label = { Text(value.label) })
+                }
+            }
+        }
+        if (transfers.isEmpty()) item { Text("No recent transfers for this storage", Modifier.padding(horizontal = 20.dp, vertical = 12.dp), color = MaterialTheme.colorScheme.onSurfaceVariant) }
+        else if (visibleTransfers.isEmpty()) item { Text("No transfers in this view", Modifier.padding(horizontal = 20.dp, vertical = 12.dp), color = MaterialTheme.colorScheme.onSurfaceVariant) }
+        items(visibleTransfers, key = { it.id }, contentType = { "transfer" }) { transfer ->
                 val state = TransferState.valueOf(transfer.state)
                 Surface(color = MaterialTheme.colorScheme.surfaceContainerLow, shape = RoundedCornerShape(12.dp)) {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {

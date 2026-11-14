@@ -72,8 +72,8 @@ internal fun PhotoViewer(items: List<GalleryItem>, initial: Int, vm: VaultViewMo
             Column(Modifier.safeDrawingPadding()) {
                 Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     IconButton(onClick = onDismiss) { Icon(Icons.Default.Close, "Close photo") }
-                    Text(items[pager.currentPage].name, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text("${pager.currentPage + 1}/${items.size}", Modifier.padding(12.dp))
+                    Text(selected.name, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text("${pager.currentPage.coerceAtMost(items.lastIndex) + 1}/${items.size}", Modifier.padding(12.dp))
                 }
                 HorizontalPager(pager, userScrollEnabled = zoom <= 1f, modifier = Modifier.weight(1f)) { index ->
                     val item = items[index]
@@ -122,7 +122,7 @@ internal fun PhotoViewer(items: List<GalleryItem>, initial: Int, vm: VaultViewMo
                         }
                     }
                 }
-                val current = items[pager.currentPage]
+                val current = selected
                 Row(Modifier.fillMaxWidth().padding(20.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                     Column { Text(current.status); Text(date(current.createdAt), style = MaterialTheme.typography.bodySmall) }
                     if (current.deviceUri != null) {

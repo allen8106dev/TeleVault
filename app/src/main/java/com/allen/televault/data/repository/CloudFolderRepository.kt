@@ -61,6 +61,18 @@ internal class CloudFolderRepository(
         dao.assignFolder(file.key, targetFolder?.id, path)
     }
 
+    suspend fun renameFile(file: CloudFileEntity, rawName: String) = operationGate.withPermit {
+        val account = provider.currentAccountId()
+        val chat = requireNotNull(destination.value) { "Choose storage before renaming files." }
+        check(file.accountId == account && file.chatId == chat.id) { "The selected file belongs to another account or storage." }
+        val name = rawName.trim()
+        com.allen.televault.domain.model.CloudMetadataEdits.caption(file.model(), name)
+        val updated = updateCloudFolder(file, file.folder, name)
+        com.allen.televault.domain.model.CloudMetadataEdits.requireSameContent(file.model(), updated)
+        check(updated.name == name) { "Rename could not be confirmed. Rebuild the cloud index." }
+        dao.renameCloudFile(account, chat.id, file.key, file.id, name)
+    }
+
     suspend fun ensureFolderPath(account: Long, chat: Long, path: String): String? {
         if (path.isBlank()) return null
         var parent: String? = null
@@ -134,7 +146,7 @@ internal class CloudFolderRepository(
         return parts.asReversed().joinToString("/").also { require(it.length <= 100) { "Folder path exceeds the metadata limit." } }
     }
 
-    private suspend fun updateCloudFolder(file: CloudFileEntity, path: String): CloudFile {
+    private suspend fun updateCloudFolder(file: CloudFileEntity, path: String, rename: String? = null): CloudFile {
         val key = "cooldown_${file.accountId}"
         val raw = dao.metadata(key)?.value
         check(raw != "unknown") { "Telegram has an unknown active cooldown. Wait for the existing transfer status to clear before organizing files." }
@@ -144,7 +156,7 @@ internal class CloudFolderRepository(
             "Telegram requested a cooldown. Wait for it to expire before organizing files."
         }
         try {
-            return provider.updateFolder(file.model(), path)
+            return if (rename == null) provider.updateFolder(file.model(), path) else provider.rename(file.model(), rename)
         } catch (error: CloudOperationException) {
             if (error.rateLimited) {
                 val value = error.retryAfterSeconds?.let {

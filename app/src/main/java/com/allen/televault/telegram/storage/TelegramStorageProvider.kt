@@ -250,21 +250,26 @@ class TelegramStorageProvider @Inject constructor(private val client: TdJsonClie
         }
     }
 
-    override suspend fun updateFolder(file: CloudFile, folder: String): CloudFile {
+    override suspend fun updateFolder(file: CloudFile, folder: String): CloudFile = editMetadata(file, folder = folder)
+    override suspend fun rename(file: CloudFile, name: String): CloudFile = editMetadata(file, name = name.trim())
+
+    private suspend fun editMetadata(file: CloudFile, folder: String? = null, name: String? = null): CloudFile {
         require(currentAccountId() == file.accountId) { "Reconnect the account that owns this file." }
         verifyDestination(file.chatId)
         val current = client.request(td("getMessage", "chat_id" to file.chatId, "message_id" to file.messageId))
         val metadata = TelegramMessageMapper.decode(current, file.accountId)?.also {
-            require(it.id == file.id && it.sha256 == file.sha256) { "Cloud metadata changed. Rebuild your index before organizing this file." }
+            CloudMetadataEdits.requireSameContent(file, it)
         } ?: error("This file no longer has valid TeleVault metadata.")
-        val replacement = FileMetadata(metadata.id, metadata.name, metadata.mimeType, metadata.size,
-            metadata.createdAt, requireNotNull(metadata.sha256), folder).encode()
+        val targetName = name ?: metadata.name
+        val targetFolder = folder ?: metadata.folder
+        val replacement = CloudMetadataEdits.caption(metadata, targetName, targetFolder)
         val result = client.request(td("editMessageCaption", "chat_id" to file.chatId, "message_id" to file.messageId,
             "reply_markup" to null, "caption" to td("formattedText", "text" to replacement, "entities" to org.json.JSONArray()),
             "show_caption_above_media" to false))
         val updated = TelegramMessageMapper.decode(result, file.accountId)
             ?: error("Telegram changed the caption, but the updated metadata could not be verified. Rebuild your cloud index.")
-        require(updated.id == file.id && updated.sha256 == file.sha256 && updated.folder == folder) {
+        CloudMetadataEdits.requireSameContent(metadata, updated)
+        require(updated.name == targetName && updated.folder == targetFolder) {
             "Telegram returned different file metadata. Rebuild your cloud index before organizing this file."
         }
         return updated.copy(localPath = file.localPath, folderId = file.folderId)
@@ -340,7 +345,7 @@ class TelegramStorageProvider @Inject constructor(private val client: TdJsonClie
         require(currentAccountId() == file.accountId)
         verifyDestination(file.chatId)
         val existing = client.request(td("getMessage", "chat_id" to file.chatId, "message_id" to file.messageId))
-        require(map(existing)?.id == file.id) { "The cloud record changed. Rebuild the index before deleting." }
+        CloudMetadataEdits.requireSameContent(file, requireNotNull(map(existing)) { "The cloud record changed. Rebuild the index before deleting." })
         client.request(td("deleteMessages", "chat_id" to file.chatId, "message_ids" to JSONArray().put(file.messageId), "revoke" to true))
     }
 

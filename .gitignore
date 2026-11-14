@@ -19,3 +19,6 @@ local.properties
 telegram.properties
 app/src/main/jniLibs/**/*.so
 .local-tools/
+
+# Generated Android Studio release bundles stay local.
+/app/release/

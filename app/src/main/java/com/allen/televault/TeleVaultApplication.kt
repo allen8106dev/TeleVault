@@ -19,10 +19,12 @@ import java.util.concurrent.TimeUnit
 class TeleVaultApplication : Application(), SingletonImageLoader.Factory {
     @Inject lateinit var storage: CloudStorageProvider
     @Inject lateinit var backup: com.allen.televault.data.repository.BackupRepository
+    @Inject lateinit var peopleAutomation: com.allen.televault.data.people.PeopleAutomation
     override fun onCreate() {
         super.onCreate()
         storage.start()
         backup.start()
+        peopleAutomation.start()
         val work = WorkManager.getInstance(this)
         work.enqueueUniqueWork(
             "upload-staging-cleanup-startup",

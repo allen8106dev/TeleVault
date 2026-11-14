@@ -45,7 +45,7 @@ private val media: DeviceMediaRepository,) {
     private val cloudMedia = CloudMediaRepository(context, provider, dao, preferences, operationGate,
     mediaCache, thumbnailCache, ::persistCooldown, ::verifiedRetainedDownload)
     private val cloudFolders = CloudFolderRepository(provider, dao, destination, operationGate, ::bootCount)
-    private val cloudCatalog = CloudCatalogRepository(dao, provider, operationGate)
+    private val cloudCatalog = CloudCatalogRepository(dao, provider, operationGate, { destination.value?.id }, ::bootCount)
     private val cloudIndex = CloudIndexRepository(provider, dao, operationGate, cloudFolders)
     private val cloudDestination = CloudDestinationRepository(context, provider, preferences, destination, cloudFolders)
     suspend fun thumbnail(file: CloudFileEntity, allowFullFallback: Boolean): File? = cloudMedia.thumbnail(file, allowFullFallback)
@@ -55,8 +55,40 @@ private val media: DeviceMediaRepository,) {
             System.currentTimeMillis(), SystemClock.elapsedRealtime(), bootCount()) } ?: "unknown"
         dao.metadata(AppMetadataEntity(key, value))
     }
+    suspend fun requirePeopleCloudAccess(account: Long, chat: Long) {
+        check(provider.currentAccountId() == account && destination.value?.id == chat) { "Storage changed." }
+        requirePeopleCooldown(account)
+    }
+    private suspend fun requirePeopleCooldown(account: Long) {
+        val raw = dao.metadata("cooldown_$account")?.value
+        check(raw != "unknown") { "Telegram requested a wait before further cloud analysis." }
+        val deadline = BackupCooldown.deadline(raw)
+        check(deadline == null || BackupCooldown.remainingMillis(deadline, System.currentTimeMillis(), SystemClock.elapsedRealtime(), bootCount()) == 0L) {
+            "Telegram requested a wait before further cloud analysis."
+        }
+    }
+    /** A background recognition worker can restore only the previously consented destination. */
+    suspend fun preparePeopleDestination(account: Long, chat: Long) = operationGate.withPermit {
+        check(provider.currentAccountId() == account && preferences.destination(account) == chat)
+        requirePeopleCooldown(account)
+        val verified = try { provider.verifyDestination(chat) }
+        catch (error: CloudOperationException) {
+            if (error.rateLimited) persistCooldown(account, error.retryAfterSeconds)
+            throw error
+        }
+        check(provider.currentAccountId() == account && preferences.destination(account) == chat)
+        if (destination.value == null) destination.value = verified
+        check(destination.value?.id == chat)
+    }
     suspend fun viewMedia(file: CloudFileEntity, progress: (Long) -> Unit, verifying: () -> Unit = {}, ready: suspend (File) -> Unit) =
     cloudMedia.viewMedia(file, progress, verifying, ready)
+    /** Local bytes only: opening People must never start an original download. */
+    suspend fun cachedPeopleMedia(file: CloudFileEntity, ready: suspend (File) -> Unit): Boolean = withContext(Dispatchers.IO) {
+        check(provider.currentAccountId() == file.accountId && destination.value?.id == file.chatId)
+        val retained = verifiedRetainedDownload(file, dao.file(file.key)?.localPath)
+        if (retained != null) { ready(retained); true }
+        else mediaCache.useIfPresent(file.model(), preferences.values.first().cacheMb * 1024L * 1024) { ready(it); true } ?: false
+    }
     suspend fun recoverQueuedTransfers(account: Long) {
         dao.orphanCandidates(account).forEach { schedule(it.id) }
     }
@@ -93,6 +125,8 @@ private val media: DeviceMediaRepository,) {
     fun storageStats(account: Long, chat: Long): Flow<CloudStorageStats> = cloudCatalog.storageStats(account, chat)
     fun folders(account: Long, chat: Long) = cloudCatalog.folders(account, chat)
     fun transfers(account: Long) = cloudCatalog.transfers(account)
+    fun starredFiles(account: Long, chat: Long) = cloudCatalog.starred(account, chat)
+    suspend fun starFile(file: CloudFileEntity, starred: Boolean) = cloudCatalog.star(file, starred)
     suspend fun finishPermanentDelete(account: Long, result: PermanentDeleteResult) = operationGate.withPermit {
         val deletingMediaKeys = result.mediaKeys.toSet()
         for (file in result.cloudFiles) {
@@ -127,6 +161,7 @@ private val media: DeviceMediaRepository,) {
     suspend fun createFolder(parentId: String?, rawName: String) = cloudFolders.create(rawName, parentId)
     suspend fun renameFolder(folderId: String, rawName: String) = cloudFolders.rename(folderId, rawName)
     suspend fun moveFile(file: CloudFileEntity, folderId: String?) = cloudFolders.moveFile(file, folderId)
+    suspend fun renameFile(file: CloudFileEntity, name: String) = cloudFolders.renameFile(file, name)
     suspend fun queueUpload(uris: List<Uri>): Int = withContext(Dispatchers.IO) {
         val account = provider.currentAccountId()
         val chat = requireNotNull(destination.value) { "Choose a private storage channel in Settings first." }
@@ -703,7 +738,10 @@ private val media: DeviceMediaRepository,) {
         }
     }
     suspend fun rebuildIndex(chatId: Long = requireNotNull(destination.value).id) = cloudIndex.rebuild(chatId)
-    suspend fun delete(file: CloudFileEntity) = cloudCatalog.delete(file)
+    suspend fun delete(file: CloudFileEntity) {
+        check(destination.value?.id == file.chatId) { "Choose the storage that owns this file before deleting it." }
+        cloudCatalog.delete(file)
+    }
     suspend fun export(file: CloudFileEntity, uri: Uri) = withContext(Dispatchers.IO) {
         check(provider.currentAccountId() == file.accountId)
         val path = dao.file(file.key)?.localPath ?: retainedDownload(file).takeIf { it.isFile }?.path

@@ -23,17 +23,22 @@ import org.junit.Test
 class NavigationTest {
     @get:Rule val compose = createAndroidComposeRule<MainActivity>()
     @Test fun primaryNavigationWorksWithoutTelegramCredentials() {
-        compose.waitUntil(15_000) { compose.onAllNodesWithText("Skip").fetchSemanticsNodes().isNotEmpty() || compose.onAllNodesWithText("Photos").fetchSemanticsNodes().isNotEmpty() }
+        compose.waitUntil(15_000) { compose.onAllNodesWithText("Skip").fetchSemanticsNodes().isNotEmpty() || compose.onAllNodesWithTag("nav_photos").fetchSemanticsNodes().isNotEmpty() }
         if (compose.onAllNodesWithText("Skip").fetchSemanticsNodes().isNotEmpty()) compose.onNodeWithText("Skip").performClick()
-        compose.waitUntil(15_000) { compose.onAllNodesWithText("Photos").fetchSemanticsNodes().isNotEmpty() }
-        compose.onNodeWithText("Photos").assertIsDisplayed()
-        compose.onNodeWithText("Files").performClick()
+        compose.waitUntil(15_000) { compose.onAllNodesWithTag("nav_photos").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("nav_photos").performClick()
+        compose.onNodeWithText("Search names, dates, or years").assertIsDisplayed()
+        // Revisit the start tab after Settings has a saved back stack. It must not restore Settings.
+        compose.onNodeWithTag("nav_settings").performClick()
+        compose.onNodeWithTag("nav_photos").performClick()
+        compose.onNodeWithText("Search names, dates, or years").assertIsDisplayed()
+        compose.onNodeWithTag("nav_files").performClick()
         compose.waitUntil(5_000) { compose.onAllNodesWithText("A home for every file").fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithText("A home for every file").assertIsDisplayed()
-        compose.onNodeWithText("Backup").performClick()
+        compose.onNodeWithTag("nav_backup").performClick()
         compose.onNodeWithText("Automatic backup is off").assertIsDisplayed()
-        compose.onNodeWithText("Settings").performClick()
-        compose.onNodeWithText("ACCOUNT").assertIsDisplayed()
+        compose.onNodeWithTag("nav_settings").performClick()
+        compose.onNodeWithText("Connect your Telegram").assertIsDisplayed()
     }
 
     @Test fun closingMediaViewerReturnsToTheSameMyDriveFolder() {

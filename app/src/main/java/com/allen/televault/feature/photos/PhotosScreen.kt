@@ -29,6 +29,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -78,6 +79,7 @@ private data class GallerySnapshot(
     val selectables: List<GallerySelectable> = emptyList(),
     val positions: Map<String, Int> = emptyMap(),
     val sections: List<Pair<String, List<GalleryItem>>> = emptyList(),
+    val memories: List<Pair<Int, List<GalleryItem>>> = emptyList(),
     val photosByUri: Map<String, DevicePhoto> = emptyMap(),
 )
 
@@ -115,11 +117,15 @@ private fun List<GalleryItem>.excludingBinned(keys: Set<String>, uris: Set<Strin
 
 @Composable
 @SuppressLint("NewApi")
-internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> Unit, onCloudFile: (CloudFileEntity) -> Unit, selectionModeRequested: Boolean = false, onSelectionModeHandled: () -> Unit = {}, freeUpWorkflowRequested: Boolean = false, onFreeUpWorkflowHandled: () -> Unit = {}) {
+internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> Unit, onCloudFile: (CloudFileEntity) -> Unit, selectionModeRequested: Boolean = false, onSelectionModeHandled: () -> Unit = {}, freeUpWorkflowRequested: Boolean = false, onFreeUpWorkflowHandled: () -> Unit = {}, onAddPhotos: (() -> Unit)? = null) {
     val device by vm.devicePhotos.collectAsStateWithLifecycle()
+    val selectedDestination by vm.destination.collectAsStateWithLifecycle()
+    val destinationId = selectedDestination?.id ?: 0L
     val fileIndex by vm.filesSnapshot.collectAsStateWithLifecycle()
-    val files = fileIndex.items
-    val filesLoaded = fileIndex.loaded
+    val files = remember(fileIndex.items, auth.accountId, destinationId) {
+        fileIndex.items.filter { it.accountId == auth.accountId && it.chatId == destinationId }
+    }
+    val filesLoaded = fileIndex.loadedFor(auth.accountId, destinationId)
     val contentMatches by vm.galleryContentMatches.collectAsStateWithLifecycle()
     val indexedTransfers by vm.galleryTransfers.collectAsStateWithLifecycle()
     val transfers = remember(indexedTransfers, auth.accountId) { indexedTransfers.filter { it.transfer.accountId == auth.accountId } }
@@ -131,9 +137,19 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
     val context = LocalContext.current
     // "source" is now controlled from Collections; Photos tab always shows All
     var source by rememberSaveable { mutableStateOf("All") }
+    var query by rememberSaveable { mutableStateOf("") }
+    var searchQuery by remember { mutableStateOf("") }
+    var mediaType by rememberSaveable { mutableStateOf("All") }
+    var columns by rememberSaveable { mutableIntStateOf(3) }
+    var memoryViewer by remember(auth.accountId, destinationId) { mutableStateOf<List<GalleryItem>>(emptyList()) }
+    val today = java.time.LocalDate.now()
+    val filterScope = "$source|$searchQuery|$mediaType|$today"
+    LaunchedEffect(query) { kotlinx.coroutines.delay(180); searchQuery = query }
     // 0 = Photos timeline, 1 = Collections
     var photosTab by rememberSaveable { mutableIntStateOf(0) }
-    var viewer by remember { mutableStateOf<GalleryItem?>(null) }
+    var peopleVisible by rememberSaveable(auth.accountId, destinationId) { mutableStateOf(false) }
+    val peoplePageState = rememberSaveableStateHolder()
+    var viewer by remember(auth.accountId, destinationId) { mutableStateOf<GalleryItem?>(null) }
     var selectionMode by remember { mutableStateOf(false) }
     var suppressClickKey by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(selectionModeRequested) { if (selectionModeRequested) { selectionMode = true; onSelectionModeHandled() } }
@@ -153,12 +169,11 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
     }
     LaunchedEffect(photosTab) { if (photosTab != 0) exitSelection() }
     DisposableEffect(Unit) { onDispose { exitSelection(); vm.thumbnailWindow("photos", emptyList()) } }
-    LaunchedEffect(auth.accountId) { viewer = null; vm.closeMedia(); exitSelection() }
+    LaunchedEffect(auth.accountId, selectedDestination?.id) { viewer = null; memoryViewer = emptyList(); vm.closeMedia(); exitSelection() }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { vm.loadDevicePhotos() }
     val mediaAccess by vm.mediaAccess.collectAsStateWithLifecycle()
     val mediaIndexState by vm.mediaIndexState.collectAsStateWithLifecycle()
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { vm.loadDevicePhotos() }
-    val destinationId = vm.destination.value?.id ?: 0L
     val cloudByKey = remember(files) { files.associateBy { it.key } }
     val verifiedContentByUri = remember(contentMatches, files, cloudByKey, auth.accountId, destinationId) {
         val matchesFromHash = contentMatches.mapNotNull { (key, photo) ->
@@ -176,9 +191,9 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
     val binnedClouds = remember(binnedMedia) { binnedMedia.mapNotNull { it.cloudKey }.toSet() }
     // Scope readiness to the actual input data too. Account/destination alone can match an older
     // snapshot while MediaStore or the Room file query is still publishing its first result.
-    val galleryScope = GallerySnapshotScope(auth.accountId, destinationId, source, galleryDevice, files, transfers)
+    val galleryScope = GallerySnapshotScope(auth.accountId, destinationId, filterScope, galleryDevice, files, transfers)
     var gallerySnapshot by remember { mutableStateOf(GallerySnapshot()) }
-    LaunchedEffect(files, galleryDevice, verifiedContentByUri, source, transfers, auth.accountId, destinationId, binnedKeys, binnedUris, binnedClouds) {
+    LaunchedEffect(files, galleryDevice, verifiedContentByUri, filterScope, transfers, auth.accountId, destinationId, binnedKeys, binnedUris, binnedClouds) {
         gallerySnapshot = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
         android.os.Trace.beginSection("TeleVault.Gallery.build")
         try {
@@ -219,6 +234,9 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
             "Device" -> build(includeCloud = false, includeLocal = true)
             "Cloud" -> build(includeCloud = true, includeLocal = false)
             else -> library
+        }.filter { item ->
+            (mediaType == "All" || item.isVideo == (mediaType == "Videos")) &&
+                PhotoDiscovery.matches(item.name, item.createdAt, item.isVideo, searchQuery)
         }
         val positions = gallery.withIndex().associate { it.value.key to it.index }
         GallerySnapshot(
@@ -228,6 +246,8 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
             selectables = gallery.map(GalleryItem::selectable),
             positions = positions,
             sections = gallery.groupBy { month(it.createdAt) }.toList(),
+            memories = library.mapNotNull { item -> PhotoDiscovery.memoryYear(item.createdAt, today)?.let { it to item } }
+                .groupBy({ it.first }, { it.second }).toList().sortedByDescending { it.first },
             photosByUri = galleryDevice.associateBy { it.uri },
         )
         } finally { android.os.Trace.endSection() }
@@ -236,12 +256,13 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
     val gallerySnapshotCurrent = gallerySnapshot.scope == galleryScope
     // Keep the last completed snapshot visible while a same-account gallery update is assembled.
     // A new account, destination, or source still waits for its own snapshot to avoid data leaks.
-    val galleryReady = gallerySnapshot.scope?.canDisplayFor(auth.accountId, destinationId, source) == true &&
+    val snapshotScopeMatches = gallerySnapshot.scope?.canDisplayFor(auth.accountId, destinationId, filterScope) == true
+    val galleryReady = snapshotScopeMatches &&
         filesLoaded && mediaIndexState != VaultViewModel.MediaIndexState.LOADING
-    val gallery = gallerySnapshot.items
-    val libraryItems = gallerySnapshot.library
-    val gallerySelectables = gallerySnapshot.selectables
-    val galleryPositions = gallerySnapshot.positions
+    val gallery = if (snapshotScopeMatches) gallerySnapshot.items else emptyList()
+    val libraryItems = if (snapshotScopeMatches) gallerySnapshot.library else emptyList()
+    val gallerySelectables = if (snapshotScopeMatches) gallerySnapshot.selectables else emptyList()
+    val galleryPositions = if (snapshotScopeMatches) gallerySnapshot.positions else emptyMap()
     val gallerySections = gallerySnapshot.sections
     val localPhotoByUri = gallerySnapshot.photosByUri
     val cloudMediaCount = remember(libraryItems) { libraryItems.count { it.cloud != null } }
@@ -250,8 +271,8 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
         selection.updateMedia(gallerySelectables, localPhotoByUri) { month(it.createdAt) }
     }
     val scope = rememberCoroutineScope()
-    LaunchedEffect(gridState, gallery, photosTab) {
-        if (photosTab != 0) {
+    LaunchedEffect(gridState, gallery, photosTab, peopleVisible) {
+        if (photosTab != 0 || peopleVisible) {
             vm.thumbnailWindow("photos", emptyList())
             return@LaunchedEffect
         }
@@ -295,6 +316,9 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
             freeUpScanStarted = false
             photosTab = 0
             source = "All"
+            query = ""
+            searchQuery = ""
+            mediaType = "All"
             onFreeUpWorkflowHandled()
         }
     }
@@ -358,7 +382,11 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
 
     Box(Modifier.fillMaxSize()) {
         // Main content area – either timeline or collections
-        if (photosTab == 1) {
+        if (peopleVisible) {
+            peoplePageState.SaveableStateProvider("people:${auth.accountId}:$destinationId") {
+                PeopleScreen(vm, libraryItems, onBack = { peopleVisible = false }, onPhoto = { memoryViewer = listOf(it) }, onConnect = onConnect)
+            }
+        } else if (photosTab == 1) {
             // Collections tab
             CollectionsScreen(
                 vm = vm,
@@ -380,6 +408,25 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
             // Photos timeline
             Box(Modifier.fillMaxSize()) {
               Column(Modifier.matchParentSize()) {
+                if (!selectionMode) {
+                    OutlinedTextField(query, { query = it },
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                        placeholder = { Text("Search names, dates, or years") }, singleLine = true,
+                        leadingIcon = { Icon(Icons.Default.Search, null) },
+                        trailingIcon = { if (query.isNotEmpty()) IconButton(onClick = { query = "" }) { Icon(Icons.Default.Close, "Clear photo search") } },
+                        shape = RoundedCornerShape(28.dp))
+                    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp),
+                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TextButton(onClick = { peopleVisible = true }) { Icon(Icons.Default.Face, null); Spacer(Modifier.width(4.dp)); Text("People") }
+                        listOf("All", "Photos", "Videos").forEach { value ->
+                            FilterChip(mediaType == value, { mediaType = value }, label = { Text(value) })
+                        }
+                        IconButton(onClick = { columns = if (columns == 3) 5 else 3 }) {
+                            Icon(if (columns == 3) Icons.Default.Apps else Icons.Default.GridView, "Change photo grid density")
+                        }
+                        if (onAddPhotos != null) IconButton(onClick = onAddPhotos) { Icon(Icons.Default.AddPhotoAlternate, "Back up selected photos and videos") }
+                    }
+                }
                 // Active category filter chip — only shown when a non-All filter is active
                 if (source != "All") {
                     Row(
@@ -424,7 +471,7 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
                 if (!galleryReady || gallery.isEmpty() && mediaIndexState == VaultViewModel.MediaIndexState.LOADING) {
                     LazyVerticalGrid(
                         modifier = Modifier.weight(1f),
-                        columns = GridCells.Adaptive(110.dp),
+                        columns = GridCells.Fixed(columns),
                         contentPadding = PaddingValues(start = 3.dp, end = 3.dp, bottom = 96.dp),
                         horizontalArrangement = Arrangement.spacedBy(3.dp),
                         verticalArrangement = Arrangement.spacedBy(3.dp),
@@ -450,14 +497,17 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
                         }
                     }
                 } else if (gallery.isEmpty()) {
-                    EmptyState(Icons.Default.PhotoLibrary, "No photos to show",
+                    EmptyState(Icons.Default.PhotoLibrary, if (searchQuery.isNotBlank() || mediaType != "All") "No matching photos" else "No photos to show",
                         when {
+                            searchQuery.isNotBlank() || mediaType != "All" -> "Try another name or date, or change the media filter."
                             mediaIndexState == VaultViewModel.MediaIndexState.FAILED -> "Device photos could not be loaded. Check photo access and try again."
                             !mediaAccess.any -> "Allow photo library access to see your device photos."
                             else -> "No photos or videos found."
                         },
                         Modifier.weight(1f), action = {
-                        if (auth.step != AuthStep.READY) OutlinedButton(onClick = onConnect) { Text("Connect Telegram") }
+                        if (searchQuery.isNotBlank() || mediaType != "All") OutlinedButton(onClick = { query = ""; mediaType = "All" }) { Text("Clear filters") }
+                        else if (mediaIndexState == VaultViewModel.MediaIndexState.FAILED) OutlinedButton(onClick = vm::loadDevicePhotos) { Text("Try again") }
+                        else if (auth.step != AuthStep.READY) OutlinedButton(onClick = onConnect) { Text("Connect Telegram") }
                     })
                 } else {
                     Row(Modifier.weight(1f)) {
@@ -495,11 +545,16 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
                                     onDragCancel = { suppressClickKey = null },
                                 )
                             },
-                            columns = GridCells.Adaptive(110.dp),
+                            columns = GridCells.Fixed(columns),
                             contentPadding = PaddingValues(start = 3.dp, end = 3.dp, bottom = if (selectionMode) 160.dp else 96.dp),
                             horizontalArrangement = Arrangement.spacedBy(3.dp),
                             verticalArrangement = Arrangement.spacedBy(3.dp),
                         ) {
+                            if (!selectionMode && source == "All" && searchQuery.isBlank() && mediaType == "All" && gallerySnapshot.memories.isNotEmpty()) {
+                                item(key = "memories", span = { GridItemSpan(maxLineSpan) }, contentType = "memories") {
+                                    MemoryStrip(gallerySnapshot.memories, vm, onOpen = { memoryViewer = it })
+                                }
+                            }
                             gallerySections.forEach { (month, items) ->
                                 item(span = { GridItemSpan(maxLineSpan) }, key = "month:$month", contentType = "month-header") {
                                     val monthSelection by selection.groupState(month).collectAsStateWithLifecycle()
@@ -582,7 +637,7 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
         // Floating Photos/Collections navigation bar
         val navBarInsets = WindowInsets.navigationBars.asPaddingValues()
         AnimatedVisibility(
-            visible = !selectionMode,
+            visible = !selectionMode && !peopleVisible,
             enter = slideInVertically { it } + fadeIn(),
             exit = slideOutVertically { it } + fadeOut(),
             modifier = Modifier.align(Alignment.BottomCenter),
@@ -714,10 +769,11 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
         )
     }
     // Back while in Collections tab returns to Photos tab instead of exiting the app.
-    BackHandler(enabled = photosTab == 1) { photosTab = 0 }
+    BackHandler(enabled = photosTab == 1 && !peopleVisible) { photosTab = 0 }
     // Back clears an active category filter before exiting Photos.
-    BackHandler(enabled = photosTab == 0 && source != "All" && !selectionMode) { source = "All" }
+    BackHandler(enabled = photosTab == 0 && source != "All" && !selectionMode && !peopleVisible) { source = "All" }
     BackHandler(enabled = selectionMode) { exitSelection() }
+    BackHandler(enabled = !selectionMode && !peopleVisible && (query.isNotEmpty() || mediaType != "All")) { query = ""; mediaType = "All" }
 
     if (showAddToAlbum) {
         AddToAlbumSelectionDialog(
@@ -761,6 +817,41 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
     viewer?.let { selected ->
         val initial = gallery.indexOfFirst { it.key == selected.key }.coerceAtLeast(0)
         PhotoViewer(gallery, initial, vm, onDismiss = { viewer = null }, onDownload = { file -> viewer = null; onCloudFile(file) }, onBackup = { uri -> viewer = null; vm.upload(listOf(uri.toUri())) })
+    }
+    if (memoryViewer.isNotEmpty()) PhotoViewer(memoryViewer, 0, vm,
+        onDismiss = { memoryViewer = emptyList() },
+        onDownload = { file -> memoryViewer = emptyList(); onCloudFile(file) },
+        onBackup = { uri -> memoryViewer = emptyList(); vm.upload(listOf(uri.toUri())) })
+}
+
+@Composable
+private fun MemoryStrip(memories: List<Pair<Int, List<GalleryItem>>>, vm: VaultViewModel, onOpen: (List<GalleryItem>) -> Unit) {
+    val covers = remember(memories) { memories.take(8).map { it.second.first() } }
+    DisposableEffect(covers) {
+        vm.thumbnailWindow("memories", covers.filter { it.deviceUri == null }.mapNotNull { it.cloud })
+        onDispose { vm.thumbnailWindow("memories", emptyList()) }
+    }
+    Column(Modifier.padding(vertical = 12.dp)) {
+        Text("On this day", Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+        Text("Rediscover moments from your library", Modifier.padding(horizontal = 16.dp, vertical = 4.dp), style = MaterialTheme.typography.bodySmall)
+        androidx.compose.foundation.lazy.LazyRow(contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            items(memories.take(8), key = { it.first }) { (year, items) ->
+                val cover = items.first()
+                val thumbnail = remember(cover.cloud?.key) { cover.cloud?.let { vm.thumbnailState(it.key) } }
+                val state = thumbnail?.collectAsStateWithLifecycle()?.value
+                Surface(onClick = { onOpen(items) }, shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    modifier = Modifier.width(156.dp)) {
+                    Column {
+                        Box(Modifier.fillMaxWidth().height(112.dp), contentAlignment = Alignment.Center) {
+                            Icon(Icons.Default.AutoAwesome, null, tint = MaterialTheme.colorScheme.primary)
+                            AsyncImage(model = cover.deviceUri ?: state?.path, contentDescription = "Memories from $year", contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                        }
+                        Text("On this day, $year", Modifier.padding(start = 12.dp, end = 12.dp, top = 10.dp), style = MaterialTheme.typography.titleSmall)
+                        Text("${items.size} moments", Modifier.padding(start = 12.dp, end = 12.dp, bottom = 12.dp), style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -844,7 +935,10 @@ private fun GalleryFreeSpaceReview(
 
 @Composable
 private fun GalleryScrollbar(state: LazyGridState, modifier: Modifier = Modifier) {
-    val scope = rememberCoroutineScope()
+    var scrollTarget by remember(state) { mutableStateOf<Int?>(null) }
+    LaunchedEffect(state) {
+        snapshotFlow { scrollTarget }.collectLatest { target -> target?.let { state.scrollToItem(it) } }
+    }
     var visible by remember { mutableStateOf(false) }
     var dragging by remember { mutableStateOf(false) }
     LaunchedEffect(state) {
@@ -875,7 +969,7 @@ private fun GalleryScrollbar(state: LazyGridState, modifier: Modifier = Modifier
                     val fraction = if (total <= 0) 1f else (shown.toFloat() / total).coerceIn(.06f, 1f)
                     val thumb = track * fraction
                     val next = ((change.position.y - thumb / 2) / (track - thumb).coerceAtLeast(1f)).coerceIn(0f, 1f)
-                    scope.launch { state.scrollToItem(((total - shown).coerceAtLeast(0) * next).toInt()) }
+                    scrollTarget = ((total - shown).coerceAtLeast(0) * next).toInt()
                 }
             )
         }) {

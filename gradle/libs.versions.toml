@@ -16,8 +16,11 @@ hilt = "2.60.1"
 ksp = "2.3.12"
 coil = "3.3.0"
 playAppUpdate = "2.1.0"
+onnxRuntime = "1.23.2"
 
 [libraries]
+onnx-android = { module = "com.microsoft.onnxruntime:onnxruntime-android", version.ref = "onnxRuntime" }
+onnx-desktop = { module = "com.microsoft.onnxruntime:onnxruntime", version.ref = "onnxRuntime" }
 room-runtime = { module = "androidx.room:room-runtime", version.ref = "room" }
 room-compiler = { module = "androidx.room:room-compiler", version.ref = "room" }
 room-testing = { module = "androidx.room:room-testing", version.ref = "room" }

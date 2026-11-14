@@ -117,6 +117,47 @@ data class BinnedMediaEntity(
 
 @Dao
 interface VaultDao {
+    @Query("SELECT * FROM people WHERE accountId = :account AND chatId = :chat ORDER BY name, id")
+    fun observePeople(account: Long, chat: Long): Flow<List<PersonEntity>>
+    @Query("SELECT * FROM face_samples WHERE accountId = :account AND chatId = :chat")
+    fun observeFaces(account: Long, chat: Long): Flow<List<FaceSampleEntity>>
+    @Query("SELECT * FROM face_scans WHERE accountId = :account AND chatId = :chat")
+    suspend fun faceScans(account: Long, chat: Long): List<FaceScanEntity>
+    @Query("SELECT * FROM face_scans WHERE accountId = :account AND chatId = :chat AND mediaKey = :mediaKey")
+    suspend fun faceScan(account: Long, chat: Long, mediaKey: String): FaceScanEntity?
+    @Query("SELECT * FROM face_samples WHERE accountId = :account AND chatId = :chat AND id = :id")
+    suspend fun faceSample(account: Long, chat: Long, id: String): FaceSampleEntity?
+    @Insert(onConflict = OnConflictStrategy.IGNORE) suspend fun insertPeople(people: List<PersonEntity>)
+    @Insert suspend fun insertFaces(faces: List<FaceSampleEntity>)
+    @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun insertFaceScan(scan: FaceScanEntity)
+    @Query("DELETE FROM face_samples WHERE accountId = :account AND chatId = :chat AND mediaKey = :mediaKey")
+    suspend fun deletePhotoFaces(account: Long, chat: Long, mediaKey: String)
+    @Query("DELETE FROM people WHERE accountId = :account AND chatId = :chat AND NOT EXISTS (SELECT 1 FROM face_samples WHERE face_samples.personId = people.id AND face_samples.accountId = :account AND face_samples.chatId = :chat)")
+    suspend fun deleteEmptyPeople(account: Long, chat: Long)
+    @Query("DELETE FROM face_scans WHERE accountId = :account AND chatId = :chat AND mediaKey = :mediaKey")
+    suspend fun deleteFaceScan(account: Long, chat: Long, mediaKey: String)
+    @Transaction suspend fun commitFaceScan(scan: FaceScanEntity, people: List<PersonEntity>, faces: List<FaceSampleEntity>, deviceAlias: String? = null) {
+        require(people.all { it.accountId == scan.accountId && it.chatId == scan.chatId })
+        require(faces.all { it.accountId == scan.accountId && it.chatId == scan.chatId && it.mediaKey == scan.mediaKey && people.any { person -> person.id == it.personId } })
+        deletePhotoFaces(scan.accountId, scan.chatId, scan.mediaKey)
+        insertPeople(people); insertFaces(faces); insertFaceScan(scan)
+        if (deviceAlias != null && deviceAlias != scan.mediaKey) {
+            require(deviceAlias.startsWith("content://"))
+            deletePhotoFaces(scan.accountId, scan.chatId, deviceAlias)
+            deleteFaceScan(scan.accountId, scan.chatId, deviceAlias)
+        }
+        deleteEmptyPeople(scan.accountId, scan.chatId)
+    }
+    @Query("UPDATE people SET name = :name WHERE accountId = :account AND chatId = :chat AND id = :id")
+    suspend fun namePerson(account: Long, chat: Long, id: String, name: String)
+    @Query("UPDATE face_samples SET personId = :target WHERE accountId = :account AND chatId = :chat AND personId = :source")
+    suspend fun reassignPerson(account: Long, chat: Long, source: String, target: String)
+    @Query("UPDATE face_samples SET personId = :person WHERE accountId = :account AND chatId = :chat AND id = :face")
+    suspend fun reassignFace(account: Long, chat: Long, face: String, person: String)
+    @Query("DELETE FROM face_samples WHERE accountId = :account AND chatId = :chat") suspend fun clearFaces(account: Long, chat: Long)
+    @Query("DELETE FROM face_scans WHERE accountId = :account AND chatId = :chat") suspend fun clearFaceScans(account: Long, chat: Long)
+    @Query("DELETE FROM people WHERE accountId = :account AND chatId = :chat") suspend fun clearPeople(account: Long, chat: Long)
+    @Transaction suspend fun forgetPeople(account: Long, chat: Long) { clearFaces(account, chat); clearFaceScans(account, chat); clearPeople(account, chat) }
     @Insert(onConflict = OnConflictStrategy.IGNORE) suspend fun insertCandidate(candidate: BackupCandidateEntity): Long
     @Query("SELECT * FROM backup_candidates WHERE id = :id") suspend fun candidate(id: String): BackupCandidateEntity?
     @Query("SELECT * FROM backup_candidates WHERE accountId = :account AND chatId = :chat AND sourceUri = :uri ORDER BY generationModified DESC LIMIT 1")
@@ -176,6 +217,8 @@ interface VaultDao {
     suspend fun deleteFolder(account: Long, chat: Long, id: String)
     @Query("UPDATE cloud_files SET folderId = :folderId, folder = :folder WHERE `key` = :key")
     suspend fun assignFolder(key: String, folderId: String?, folder: String)
+    @Query("UPDATE cloud_files SET name = :name WHERE `key` = :key AND accountId = :account AND chatId = :chat AND id = :id")
+    suspend fun renameCloudFile(account: Long, chat: Long, key: String, id: String, name: String)
     @Query("SELECT * FROM cloud_files WHERE `key` = :key") suspend fun file(key: String): CloudFileEntity?
     @Query("SELECT * FROM cloud_files WHERE accountId = :accountId AND chatId = :chatId AND sha256 = :hash LIMIT 1")
     suspend fun duplicate(accountId: Long, chatId: Long, hash: String): CloudFileEntity?
@@ -200,6 +243,9 @@ interface VaultDao {
     /** A restored MediaStore item has a new URI; its freshly hashed bytes can reuse the original verified upload evidence. */
     @Query("SELECT t.*, b.size AS candidateSize, b.modifiedAt AS candidateModifiedAt, b.generationModified AS candidateGeneration FROM transfers t LEFT JOIN backup_candidates b ON b.id = t.id WHERE t.accountId = :account AND t.chatId = :chat AND t.direction = 'UPLOAD' AND t.state = 'COMPLETED' AND t.cloudKey = :cloudKey AND t.sha256 = :hash AND t.totalBytes = :size ORDER BY t.createdAt DESC LIMIT 1")
     suspend fun completedUploadEvidenceForCloudFile(account: Long, chat: Long, cloudKey: String, hash: String, size: Long): GalleryTransferRecord?
+    /** Bulk scoped evidence for background People discovery; avoids one Room round-trip per cloud photo. */
+    @Query("SELECT t.*, b.size AS candidateSize, b.modifiedAt AS candidateModifiedAt, b.generationModified AS candidateGeneration FROM transfers t INNER JOIN cloud_files c ON c.`key` = t.cloudKey AND c.accountId = t.accountId AND c.chatId = t.chatId AND c.sha256 = t.sha256 AND c.size = t.totalBytes LEFT JOIN backup_candidates b ON b.id = t.id WHERE t.accountId = :account AND t.chatId = :chat AND t.direction = 'UPLOAD' AND t.state = 'COMPLETED' ORDER BY t.createdAt DESC")
+    suspend fun completedPeopleUploads(account: Long, chat: Long): List<GalleryTransferRecord>
     @Query("SELECT * FROM transfers WHERE accountId = :account AND chatId = :chat AND sourceUri = :uri AND state != 'CANCELLED' LIMIT 1")
     suspend fun transferForSource(account: Long, chat: Long, uri: String): TransferEntity?
     @Query("SELECT EXISTS(SELECT 1 FROM transfers WHERE accountId = :account AND chatId = :chat AND direction = 'UPLOAD' AND sourceUri = :uri AND state NOT IN ('COMPLETED', 'CANCELLED'))")
@@ -322,10 +368,21 @@ interface VaultDao {
     suspend fun binnedMediaKeysForCloud(account: Long, cloudKey: String): List<String>
 }
 
-@Database(entities = [CloudFileEntity::class, FolderEntity::class, ManagedFolderEntity::class, TransferEntity::class, BackupRecordEntity::class, AppMetadataEntity::class, BackupCandidateEntity::class, AlbumEntity::class, AlbumItemEntity::class, BinnedMediaEntity::class], version = 8, exportSchema = true)
+@Database(entities = [CloudFileEntity::class, FolderEntity::class, ManagedFolderEntity::class, TransferEntity::class, BackupRecordEntity::class, AppMetadataEntity::class, BackupCandidateEntity::class, AlbumEntity::class, AlbumItemEntity::class, BinnedMediaEntity::class, PersonEntity::class, FaceSampleEntity::class, FaceScanEntity::class], version = 9, exportSchema = true)
 abstract class VaultDatabase : RoomDatabase() {
     abstract fun dao(): VaultDao
     companion object {
+        val MIGRATION_8_9 = object : Migration(8, 9) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("CREATE TABLE IF NOT EXISTS people (id TEXT NOT NULL PRIMARY KEY, accountId INTEGER NOT NULL, chatId INTEGER NOT NULL, name TEXT NOT NULL)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_people_accountId_chatId ON people (accountId, chatId)")
+                db.execSQL("CREATE TABLE IF NOT EXISTS face_samples (id TEXT NOT NULL PRIMARY KEY, accountId INTEGER NOT NULL, chatId INTEGER NOT NULL, personId TEXT NOT NULL, mediaKey TEXT NOT NULL, features BLOB NOT NULL, x REAL NOT NULL, y REAL NOT NULL, width REAL NOT NULL, height REAL NOT NULL)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_face_samples_accountId_chatId ON face_samples (accountId, chatId)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_face_samples_personId ON face_samples (personId)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_face_samples_accountId_chatId_mediaKey ON face_samples (accountId, chatId, mediaKey)")
+                db.execSQL("CREATE TABLE IF NOT EXISTS face_scans (accountId INTEGER NOT NULL, chatId INTEGER NOT NULL, mediaKey TEXT NOT NULL, signature TEXT NOT NULL, PRIMARY KEY(accountId, chatId, mediaKey))")
+            }
+        }
         val MIGRATION_1_2 = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("CREATE TABLE IF NOT EXISTS backup_candidates (id TEXT NOT NULL PRIMARY KEY, accountId INTEGER NOT NULL, chatId INTEGER NOT NULL, sourceUri TEXT NOT NULL, size INTEGER NOT NULL, modifiedAt INTEGER NOT NULL)")

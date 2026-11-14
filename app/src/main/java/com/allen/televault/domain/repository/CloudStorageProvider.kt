@@ -30,6 +30,7 @@ interface CloudStorageProvider : AuthenticationRepository {
     suspend fun scan(chatId: Long, onPage: suspend (List<CloudFile>) -> Unit)
     /** Updates only TeleVault's versioned caption metadata; the cloud document bytes stay untouched. */
     suspend fun updateFolder(file: CloudFile, folder: String): CloudFile = error("Cloud folder metadata updates are unavailable.")
+    suspend fun rename(file: CloudFile, name: String): CloudFile = error("Cloud file renaming is unavailable.")
     suspend fun delete(file: CloudFile)
     suspend fun resolve(file: CloudFile): CloudFile? {
         var found: CloudFile? = null

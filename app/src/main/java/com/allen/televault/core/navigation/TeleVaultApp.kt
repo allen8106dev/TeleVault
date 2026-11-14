@@ -64,12 +64,22 @@ private val drawerTabs = listOf(
 fun TeleVaultApp(vm: VaultViewModel, prefs: Preferences) {
     if (!prefs.onboarded) { Onboarding(vm::completeOnboarding); return }
     val nav = rememberNavController()
+    var setupPresented by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(prefs.setupPending) {
+        if (prefs.setupPending && !setupPresented) {
+            setupPresented = true
+            nav.navigate("settings") { launchSingleTop = true }
+        }
+    }
     val entry by nav.currentBackStackEntryAsState()
     val route = entry?.destination?.route ?: "photos"
     val auth by vm.auth.collectAsStateWithLifecycle()
     val destination by vm.destination.collectAsStateWithLifecycle()
     val indexedFiles by vm.files.collectAsStateWithLifecycle()
-    val managedFolders by vm.folders.collectAsStateWithLifecycle()
+    val folderIndex by vm.folders.collectAsStateWithLifecycle()
+    val managedFolders = remember(folderIndex, auth.accountId, destination?.id) {
+        folderIndex.filter { it.accountId == auth.accountId && it.chatId == destination?.id }
+    }
     val files = remember(indexedFiles, auth.accountId, destination?.id) { indexedFiles.filter { it.accountId == auth.accountId && it.chatId == destination?.id } }
     val busy by vm.busy.collectAsStateWithLifecycle()
     val message by vm.message.collectAsStateWithLifecycle()
@@ -78,21 +88,27 @@ fun TeleVaultApp(vm: VaultViewModel, prefs: Preferences) {
     var showAccountPanel by rememberSaveable { mutableStateOf(false) }
     var requestPhotosSelectionMode by rememberSaveable { mutableStateOf(false) }
     var requestFreeUpWorkflow by rememberSaveable { mutableStateOf(false) }
-    var detail by remember { mutableStateOf<CloudFileEntity?>(null) }
-    var driveViewerFile by remember { mutableStateOf<CloudFileEntity?>(null) }
-    var saving by remember { mutableStateOf<CloudFileEntity?>(null) }
+    var detail by remember(auth.accountId, destination?.id) { mutableStateOf<CloudFileEntity?>(null) }
+    var driveViewerFile by remember(auth.accountId, destination?.id) { mutableStateOf<CloudFileEntity?>(null) }
+    var saving by remember(auth.accountId, destination?.id) { mutableStateOf<CloudFileEntity?>(null) }
+    var settingsSectionRequest by remember { mutableStateOf<String?>(null) }
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
-    LaunchedEffect(auth.accountId, destination?.id) { driveViewerFile = null }
+    LaunchedEffect(auth.accountId, destination?.id) { driveViewerFile = null; detail = null; saving = null }
     val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
         val file = saving; saving = null
         if (uri != null && file != null) vm.export(file, uri)
     }
     fun navigateDrawer(tabRoute: String) {
+        // An explicit destination always wins over the one-time setup suggestion.
+        setupPresented = true
         scope.launch { drawerState.close() }
-        nav.navigate(tabRoute) { popUpTo(nav.graph.startDestinationId) { saveState = true }; restoreState = true; launchSingleTop = true }
+        nav.openPrimaryDestination(tabRoute)
     }
-    fun settings() { navigateDrawer("settings") }
+    fun settings() {
+        settingsSectionRequest = if (auth.step != AuthStep.READY) "Account" else "Private Storage"
+        navigateDrawer("settings")
+    }
     fun uploadAllowed(): Boolean {
         if (auth.step != AuthStep.READY || destination == null) {
             vm.message.value = "Connect Telegram and choose your private storage in Settings first."
@@ -163,6 +179,19 @@ fun TeleVaultApp(vm: VaultViewModel, prefs: Preferences) {
                     actions = { AccountProfileButton(accountInfo = accountInfo, onClick = { showAccountPanel = true }, modifier = Modifier.padding(end = 8.dp)) }
                 )
             },
+            bottomBar = {
+                NavigationBar {
+                    drawerTabs.forEach { tab ->
+                        NavigationBarItem(
+                            modifier = Modifier.testTag("nav_${tab.route}"),
+                            selected = route == tab.route,
+                            onClick = { navigateDrawer(tab.route) },
+                            icon = { Icon(tab.icon, null) },
+                            label = { Text(tab.label) },
+                        )
+                    }
+                }
+            },
             floatingActionButton = {
                 if (route == "files") ExtendedFloatingActionButton(onClick = { if (uploadAllowed()) documents.launch(arrayOf("*/*")) }, icon = { Icon(Icons.Default.Add, null) }, text = { Text("Upload files") })
             },
@@ -170,17 +199,30 @@ fun TeleVaultApp(vm: VaultViewModel, prefs: Preferences) {
             Column(Modifier.fillMaxSize().padding(insets).imePadding()) {
                 if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
                 NavHost(nav, startDestination = "photos", modifier = Modifier.weight(1f)) {
-                    composable("photos") { PhotosScreen(vm, auth, onConnect = { settings() }, onCloudFile = { detail = it }, selectionModeRequested = requestPhotosSelectionMode, onSelectionModeHandled = { requestPhotosSelectionMode = false }, freeUpWorkflowRequested = requestFreeUpWorkflow, onFreeUpWorkflowHandled = { requestFreeUpWorkflow = false }) }
-                    composable("files") { DriveScreen(files, managedFolders, destination, auth, vm, onConnect = { settings() }, onFile = { file -> onDriveFileSelected(file, showMedia = { detail = null; driveViewerFile = it }, showDetails = { detail = it }) }) }
+                    composable("photos") { PhotosScreen(vm, auth, onConnect = { settings() }, onCloudFile = { detail = it }, selectionModeRequested = requestPhotosSelectionMode, onSelectionModeHandled = { requestPhotosSelectionMode = false }, freeUpWorkflowRequested = requestFreeUpWorkflow, onFreeUpWorkflowHandled = { requestFreeUpWorkflow = false }, onAddPhotos = {
+                        if (uploadAllowed()) picker.launch(androidx.activity.result.PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
+                    }) }
+                    composable("files") {
+                        key(auth.accountId, destination?.id) {
+                            DriveScreen(files, managedFolders, destination, auth, vm, onConnect = { settings() }, onFile = { file -> onDriveFileSelected(file, showMedia = { detail = null; driveViewerFile = it }, showDetails = { detail = it }) }, onDetails = { detail = it })
+                        }
+                    }
                     composable("backup") {
                         val indexedTransfers by vm.backupTransfers.collectAsStateWithLifecycle()
-                        val transfers = remember(indexedTransfers, auth.accountId) { indexedTransfers.filter { it.accountId == auth.accountId } }
-                        BackupScreen(transfers, vm, auth, destination, busy)
+                        val transfers = remember(indexedTransfers, auth.accountId, destination?.id) {
+                            com.allen.televault.feature.backup.TransferFilter.forStorage(indexedTransfers, auth.accountId, destination?.id)
+                        }
+                        BackupScreen(transfers, vm, auth, destination, busy, onSetupStorage = { settings() })
                     }
                     composable("settings") {
                         SettingsScreen(
                             vm, prefs, auth, destination, busy,
-                            initialSection = if (destination == null) "Account" else null,
+                            initialSection = when { auth.step != AuthStep.READY -> "Account"; destination == null -> "Private Storage"; else -> null },
+                            requestedSection = settingsSectionRequest,
+                            onSectionRequestHandled = { settingsSectionRequest = null },
+                            onSetupFinished = { backup ->
+                                vm.completeSetup { navigateDrawer(if (backup) "backup" else "photos") }
+                            },
                         )
                     }
                 }
@@ -199,7 +241,7 @@ fun TeleVaultApp(vm: VaultViewModel, prefs: Preferences) {
             } }, confirmButton = { TextButton(onClick = { detail = null }) { Text("Done") } })
         }
         DriveMediaViewerLayer(driveViewerFile, files, vm, onDismiss = { driveViewerFile = null }, onDownload = { selected -> driveViewerFile = null; detail = selected })
-        AccountPanelOverlay(visible = showAccountPanel, onDismiss = { showAccountPanel = false }, vm = vm, onNavigateToPhotosAndSelect = { showAccountPanel = false; nav.navigate("photos") { popUpTo(nav.graph.startDestinationId) { saveState = true }; restoreState = true; launchSingleTop = true }; requestFreeUpWorkflow = true; requestPhotosSelectionMode = false }, onNavigateToBackupSettings = { showAccountPanel = false; nav.navigate("backup") { popUpTo(nav.graph.startDestinationId) { saveState = true }; restoreState = true; launchSingleTop = true } })
+        AccountPanelOverlay(visible = showAccountPanel, onDismiss = { showAccountPanel = false }, vm = vm, onNavigateToPhotosAndSelect = { showAccountPanel = false; navigateDrawer("photos"); requestFreeUpWorkflow = true; requestPhotosSelectionMode = false }, onNavigateToBackupSettings = { showAccountPanel = false; navigateDrawer("backup") })
     }
 }
 

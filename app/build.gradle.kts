@@ -21,9 +21,11 @@ android {
     defaultConfig {
         applicationId = "com.allen.televault"
         minSdk = 26
+        // Match the existing verified TDLib binaries; optional ML must not add unsupported ABIs.
+        ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
         targetSdk = 37
-        versionCode = 11
-        versionName = "2.0"
+        versionCode = 12
+        versionName = "2.1"
         buildConfigField("String", "TDLIB_VERSION", quoted(tdlibProperties.getProperty("version")))
         buildConfigField("String", "TDLIB_COMMIT", quoted(tdlibProperties.getProperty("commit")))
 
@@ -31,6 +33,12 @@ android {
     }
 
     buildTypes {
+        debug {
+            // Device regression checks must not upgrade the user's installed vault/database.
+            if (providers.gradleProperty("isolatedDeviceTests").orNull == "true") {
+                applicationIdSuffix = ".devicecheck"
+            }
+        }
         release {
             optimization {
                 enable = false
@@ -45,9 +53,16 @@ android {
         compose = true
         buildConfig = true
     }
+    sourceSets.getByName("androidTest").assets.directories.add(layout.projectDirectory.dir("schemas").asFile.absolutePath)
+    if (providers.gradleProperty("isolatedDeviceTests").orNull == "true") {
+        // Optional verified fixtures belong to the isolated test APK only.
+        sourceSets.getByName("androidTest").assets.directories.add(layout.buildDirectory.dir("face-models").get().asFile.absolutePath)
+    }
 }
 
 dependencies {
+    implementation(libs.onnx.android)
+    testImplementation(libs.onnx.desktop)
     implementation(libs.room.runtime)
     ksp(libs.room.compiler)
     implementation(libs.datastore)

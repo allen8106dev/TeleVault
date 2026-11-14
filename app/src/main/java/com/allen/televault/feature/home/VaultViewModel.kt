@@ -6,6 +6,9 @@ import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
 import com.allen.televault.data.local.*
 import com.allen.televault.data.preferences.*
+import com.allen.televault.data.people.PeopleRepository
+import com.allen.televault.data.people.PeopleSnapshot
+import com.allen.televault.data.people.PeopleProgress
 import com.allen.televault.data.repository.VaultRepository
 import com.allen.televault.data.repository.BackupRepository
 import com.allen.televault.data.repository.CollectionsRepository
@@ -27,17 +30,68 @@ import javax.inject.Inject
 @HiltViewModel
 class VaultViewModel @Inject constructor(val repository: VaultRepository, private val preferences: VaultPreferences, private val media: DeviceMediaRepository,
     private val backup: BackupRepository, private val collections: CollectionsRepository, private val savedStateHandle: SavedStateHandle,
-    private val telegramApiCredentials: TelegramApiCredentialsStore) : ViewModel() {
-    data class FilesSnapshot(val loaded: Boolean = false, val items: List<CloudFileEntity> = emptyList())
+    private val telegramApiCredentials: TelegramApiCredentialsStore, private val peopleRepository: PeopleRepository, private val peopleAutomation: com.allen.televault.data.people.PeopleAutomation) : ViewModel() {
+    val people = combine(repository.provider.auth, repository.destination) { account, chat -> account.accountId to (chat?.id ?: 0L) }
+        .distinctUntilChanged().flatMapLatest { (account, chat) -> peopleRepository.observe(account, chat).onStart { emit(PeopleSnapshot(account, chat)) } }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), PeopleSnapshot())
+    val peopleProgress = peopleRepository.progress.asStateFlow()
+    val peopleReview = MutableStateFlow<com.allen.televault.data.people.PeopleReview?>(null)
+    private var reviewJob: Job? = null
+    fun reviewPeople(visible: Set<String>) {
+        reviewJob?.cancel()
+        val account = auth.value.accountId; val chat = destination.value?.id ?: 0L
+        peopleReview.value = null
+        reviewJob = viewModelScope.launch {
+            try {
+                val candidate = peopleRepository.review(account, chat, visible)
+                if (auth.value.accountId == account && destination.value?.id == chat) peopleReview.value = candidate
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { /* A suggestion failure never prevents browsing. */ }
+        }
+    }
+    fun answerPeopleReview(same: Boolean) {
+        val pair = peopleReview.value ?: return
+        peopleReview.value = null
+        action {
+            check(auth.value.accountId == pair.first.accountId && destination.value?.id == pair.first.chatId)
+            if (same) peopleRepository.merge(pair.first.accountId, pair.first.chatId, pair.second.personId, pair.first.personId)
+            else peopleRepository.reject(pair.first.accountId, pair.first.chatId, pair.first.personId, pair.second.personId)
+        }
+    }
+    fun peopleCover(face: FaceSampleEntity, deviceUri: String?): Flow<ByteArray?> = flow {
+        fun current() = auth.value.accountId == face.accountId && destination.value?.id == face.chatId
+        if (!current()) { emit(null); return@flow }
+        emitAll(peopleRepository.cover(face, deviceUri).map { if (current()) it else null })
+    }
+    fun enablePeople(includeCloud: Boolean) = action {
+        peopleAutomation.enable(auth.value.accountId, destination.value?.id ?: 0L, includeCloud)
+    }
+    fun pausePeople(paused: Boolean) = action {
+        peopleAutomation.pause(auth.value.accountId, destination.value?.id ?: 0L, paused)
+    }
+    fun renamePerson(id: String, name: String) = action { peopleRepository.rename(auth.value.accountId, destination.value?.id ?: 0L, id, name) }
+    fun separateFace(id: String) = action { peopleRepository.separate(auth.value.accountId, destination.value?.id ?: 0L, id) }
+    fun mergePeople(source: String, target: String) = action { peopleRepository.merge(auth.value.accountId, destination.value?.id ?: 0L, source, target) }
+    fun forgetPeople() {
+        val account = auth.value.accountId; val chat = destination.value?.id ?: 0L
+        action { peopleAutomation.forget(account, chat) }
+    }
+    data class FilesSnapshot(val loaded: Boolean = false, val items: List<CloudFileEntity> = emptyList(), val accountId: Long = 0, val chatId: Long = 0) {
+        fun loadedFor(account: Long, chat: Long) = loaded && accountId == account && chatId == chat
+    }
     val auth = repository.provider.auth
     val accountInfo = repository.provider.accountInfo
     val prefs = preferences.values.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
     val destination = repository.destination.asStateFlow()
+    val starredFiles = combine(auth, destination) { account, chat -> account.accountId to (chat?.id ?: 0L) }
+        .flatMapLatest { (account, chat) -> repository.starredFiles(account, chat).onStart { emit(emptySet()) } }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptySet())
+    fun starFile(file: CloudFileEntity, starred: Boolean) = action { repository.starFile(file, starred) }
     val storageStats = combine(auth, destination) { a, d -> a.accountId to (d?.id ?: 0L) }.flatMapLatest { (account, chat) -> repository.storageStats(account, chat) }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), CloudStorageStats(0, 0L))
     val filesSnapshot = combine(auth, destination) { account, destination -> account.accountId to (destination?.id ?: 0) }
         .flatMapLatest { (account, chat) ->
-            repository.files(account, chat).map { FilesSnapshot(loaded = true, items = it) }
-                .onStart { emit(FilesSnapshot()) }
+            repository.files(account, chat).map { FilesSnapshot(loaded = true, items = it, accountId = account, chatId = chat) }
+                .onStart { emit(FilesSnapshot(accountId = account, chatId = chat)) }
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), FilesSnapshot())
     val files = filesSnapshot.map { it.items }
@@ -112,6 +166,12 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
     private var mediaChangeRegistration: AutoCloseable? = null
 
     init {
+        viewModelScope.launch {
+            combine(auth, destination) { account, chat -> account.accountId to (chat?.id ?: 0L) }.distinctUntilChanged().collect {
+                reviewJob?.cancel()
+                peopleReview.value = null
+            }
+        }
         mediaChangeRegistration = runCatching { media.observeChanges { mediaChangeVersion.incrementAndGet() } }.getOrNull()
         viewModelScope.launch {
             auth.map { it.accountId }.distinctUntilChanged().collectLatest { account ->
@@ -180,6 +240,7 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
         }
     }
     fun completeOnboarding() = action { preferences.completeOnboarding() }
+    fun completeSetup(onComplete: () -> Unit = {}) = action { preferences.completeSetup(); onComplete() }
     fun connect() { repository.provider.start() }
     fun configureTelegramApi(apiId: String, apiHash: String) {
         viewModelScope.launch(Dispatchers.IO) {
@@ -287,6 +348,21 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
     }
     fun removeItemsFromAlbum(albumId: String, mediaKeys: List<String>) = action("Removed from album.") { collections.removeItemsFromAlbum(auth.value.accountId, albumId, mediaKeys) }
     fun moveFile(file: CloudFileEntity, folderId: String?) = action("File moved without uploading it again.") { repository.moveFile(file, folderId) }
+    fun renameFile(file: CloudFileEntity, name: String) = action("File renamed in cloud metadata.") { repository.renameFile(file, name) }
+    fun moveFiles(files: List<CloudFileEntity>, folderId: String?) = action {
+        require(files.isNotEmpty() && files.size <= 50) { "Choose up to 50 files at a time." }
+        var completed = 0
+        try { for (file in files) { repository.moveFile(file, folderId); completed++ }; message.value = "Moved $completed files." }
+        catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: Exception) { message.value = "Moved $completed of ${files.size} files. The operation stopped; rebuild the cloud index before retrying unconfirmed moves." }
+    }
+    fun deleteFiles(files: List<CloudFileEntity>) = action {
+        require(files.isNotEmpty() && files.size <= 50) { "Choose up to 50 files at a time." }
+        var completed = 0
+        try { for (file in files) { repository.delete(file); completed++ }; message.value = "Deleted $completed cloud files. Device originals were kept." }
+        catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: Exception) { message.value = "Deleted $completed of ${files.size} cloud files. The operation stopped; rebuild the index before retrying unconfirmed deletions. Device originals were kept." }
+    }
     fun rebuild() = action("Cloud index rebuilt from verified message metadata.") { repository.rebuildIndex() }
     fun export(file: CloudFileEntity, uri: Uri) = action("Verified copy saved to your chosen location.") { repository.export(file, uri) }
     suspend fun prepareShareUri(file: CloudFileEntity): Uri = repository.prepareShareUri(file)
