@@ -3,6 +3,9 @@ package com.allen.televault.feature.photos
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.grid.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -21,10 +24,15 @@ import androidx.compose.ui.platform.LocalContext
 import coil3.request.ImageRequest
 import coil3.request.CachePolicy
 import com.allen.televault.data.local.FaceSampleEntity
-import com.allen.televault.domain.people.PeoplePolicy
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.distinctUntilChanged
+import com.allen.televault.core.common.InteractiveWorkBudget
+import com.allen.televault.core.common.TrackScrolling
 import coil3.compose.AsyncImage
 import com.allen.televault.data.local.PersonEntity
 import com.allen.televault.feature.home.VaultViewModel
@@ -34,27 +42,31 @@ internal fun PeopleScreen(vm: VaultViewModel, library: List<GalleryItem>, onBack
     val auth by vm.auth.collectAsStateWithLifecycle()
     val destination by vm.destination.collectAsStateWithLifecycle()
     val snapshot by vm.people.collectAsStateWithLifecycle()
-    val activity by vm.peopleProgress.collectAsStateWithLifecycle()
+    val runningFlow = remember(auth.accountId, destination?.id) { vm.peopleProgress.map { it.running && it.account == auth.accountId && it.chat == destination?.id }.distinctUntilChanged() }
+    val running by runningFlow.collectAsStateWithLifecycle(false)
     val review by vm.peopleReview.collectAsStateWithLifecycle()
     val busy by vm.busy.collectAsStateWithLifecycle()
     val current = snapshot.account == auth.accountId && snapshot.chat == destination?.id
-    val running = activity.running && activity.account == auth.accountId && activity.chat == destination?.id
-    val images = remember(library) { library.filter { !it.isVideo } }
-    val byKey = remember(images) { buildMap { images.forEach { item ->
-        put(item.key, item); item.cloud?.key?.let { put(it, item) }; item.deviceUri?.let { put(it, item) }
-    } } }
-    var includeCloud by rememberSaveable { mutableStateOf(true) }
+    val presentation by produceState(PeoplePresentation(), snapshot, library, current) {
+        if (!current) { value = PeoplePresentation(); return@produceState }
+        val next = withContext(Dispatchers.Default) { PeoplePresentation.build(snapshot, library) }
+        if (value.account == next.account && value.chat == next.chat) InteractiveWorkBudget.shared.awaitIdle()
+        value = next
+    }
+    val data = if (current && presentation.account == auth.accountId && presentation.chat == destination?.id) presentation else PeoplePresentation()
+    val images = data.images
+    val byKey = data.byKey
     val gridStates = rememberSaveableStateHolder()
-    val faces = remember(snapshot.faces, byKey, current) { if (current) snapshot.faces.filter { it.mediaKey in byKey } else emptyList() }
-    val facesByGroup = remember(faces) { faces.groupBy { it.personId } }
-    val covers = remember(facesByGroup) { facesByGroup.mapValues { (_, samples) ->
-        samples.maxBy { it.width * it.height }
-    } }
-    val photoCounts = remember(facesByGroup, byKey) { facesByGroup.mapValues { (_, samples) -> samples.mapNotNull { byKey[it.mediaKey]?.key }.distinct().size } }
-    val groups = remember(snapshot.people, photoCounts, current) { if (current)
-        PeoplePolicy.order(snapshot.people.filter { it.id in photoCounts }, { it.name }, { photoCounts[it.id] ?: 0 }, { it.id }) else emptyList() }
-    LaunchedEffect(current, snapshot.faces, running, byKey) {
-        if (current && !running) vm.reviewPeople(byKey.keys)
+    val covers = data.covers
+    val photoCounts = data.counts
+    val groups = data.groups
+    var includeCloud by rememberSaveable { mutableStateOf(true) }
+    LaunchedEffect(current, snapshot.pendingReview, snapshot.faces, byKey) {
+        if (current) {
+            kotlinx.coroutines.delay(350)
+            InteractiveWorkBudget.shared.awaitIdle()
+            vm.reviewPeople(byKey.keys)
+        }
     }
     var selected by rememberSaveable(auth.accountId, destination?.id) { mutableStateOf<String?>(null) }
     var consent by remember { mutableStateOf(false) }
@@ -64,10 +76,7 @@ internal fun PeopleScreen(vm: VaultViewModel, library: List<GalleryItem>, onBack
     var merge by remember { mutableStateOf(false) }
     var menu by remember { mutableStateOf(false) }
     val person = groups.firstOrNull { it.id == selected }
-    val displayedFaces = remember(facesByGroup, person?.id, byKey, covers, groups) {
-        if (person == null) groups.mapNotNull { covers[it.id] }
-        else facesByGroup[person.id].orEmpty().distinctBy { byKey[it.mediaKey]?.key }
-    }
+    val displayedFaces = if (person == null) data.overview else data.photos[person.id].orEmpty()
     DisposableEffect(Unit) { onDispose { vm.thumbnailWindow("people", emptyList()) } }
     BackHandler { if (selected != null) selected = null else onBack() }
     Column(Modifier.fillMaxSize()) {
@@ -86,8 +95,8 @@ internal fun PeopleScreen(vm: VaultViewModel, library: List<GalleryItem>, onBack
                 }
             }
             if (person != null) {
-                IconButton(onClick = { rename = person; name = person.name }, enabled = !running && !busy) { Icon(Icons.Default.Edit, "Name this person") }
-                IconButton(onClick = { merge = true }, enabled = !running && !busy && groups.size > 1) { Icon(Icons.Default.Merge, "Merge duplicate groups") }
+                IconButton(onClick = { rename = person; name = person.name }, enabled = !busy) { Icon(Icons.Default.Edit, "Name this person") }
+                IconButton(onClick = { merge = true }, enabled = !busy && groups.size > 1) { Icon(Icons.Default.Merge, "Merge duplicate groups") }
             }
         }
         if (person == null) {
@@ -96,7 +105,7 @@ internal fun PeopleScreen(vm: VaultViewModel, library: List<GalleryItem>, onBack
             if (running) LinearProgressIndicator(Modifier.fillMaxWidth())
             val candidate = review?.takeIf { it.first.accountId == auth.accountId && it.first.chatId == destination?.id &&
                 it.first.personId in groups.map { group -> group.id } && it.second.personId in groups.map { group -> group.id } }
-            if (candidate != null && !running) Surface(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceContainerLow) {
+            if (candidate != null) Surface(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceContainerLow) {
                 Column(Modifier.padding(16.dp)) {
                     Text("Are these two the same person?", style = MaterialTheme.typography.titleSmall)
                     Row(Modifier.padding(vertical = 12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -106,6 +115,7 @@ internal fun PeopleScreen(vm: VaultViewModel, library: List<GalleryItem>, onBack
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         TextButton(onClick = { vm.answerPeopleReview(true) }, enabled = !busy) { Text("Same") }
                         TextButton(onClick = { vm.answerPeopleReview(false) }, enabled = !busy) { Text("Different") }
+                        TextButton(onClick = vm::deferPeopleReview, enabled = !busy) { Text("Not sure") }
                     }
                 }
             }
@@ -113,15 +123,16 @@ internal fun PeopleScreen(vm: VaultViewModel, library: List<GalleryItem>, onBack
         if (displayedFaces.isNotEmpty()) {
             gridStates.SaveableStateProvider(person?.id?.let { "person:$it" } ?: "overview") {
                 val grid = rememberLazyGridState()
+                TrackScrolling(grid)
                 LaunchedEffect(displayedFaces, byKey, grid) {
-                    snapshotFlow { grid.layoutInfo.visibleItemsInfo.map { it.index } }.collect { indices ->
+                    snapshotFlow { grid.layoutInfo.visibleItemsInfo.map { it.index } }.distinctUntilChanged().collect { indices ->
                         val visible = indices.mapNotNull { displayedFaces.getOrNull(it) }.mapNotNull { byKey[it.mediaKey] }
                         vm.thumbnailWindow("people", visible.filter { it.deviceUri == null }.mapNotNull { it.cloud })
                     }
                 }
                 LazyVerticalGrid(state = grid, columns = if (person == null) GridCells.Fixed(3) else GridCells.Adaptive(150.dp), modifier = Modifier.weight(1f), contentPadding = PaddingValues(16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     if (person == null) {
-                        items(groups, key = { it.id }) { group ->
+                        items(groups, key = { it.id }, contentType = { "person" }) { group ->
                             Surface(onClick = { selected = group.id }, shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceContainerLow) {
                                 Column {
                                     PeopleImage(vm, covers[group.id]?.let { byKey[it.mediaKey] }, covers[group.id], Modifier.fillMaxWidth().aspectRatio(1f))
@@ -131,12 +142,12 @@ internal fun PeopleScreen(vm: VaultViewModel, library: List<GalleryItem>, onBack
                             }
                         }
                     } else {
-                        items(displayedFaces, key = { it.id }) { face ->
+                        items(displayedFaces, key = { it.id }, contentType = { "person-photo" }) { face ->
                             val photo = byKey.getValue(face.mediaKey)
                             Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceContainerLow) {
                                 Column {
                                     PeopleImage(vm, photo, null, Modifier.fillMaxWidth().aspectRatio(1f).clickable { onPhoto(photo) })
-                                    TextButton(onClick = { vm.separateFace(face.id) }, enabled = !running && !busy) { Text("Different person") }
+                                    TextButton(onClick = { vm.separateFace(face.id) }, enabled = !busy) { Text("Different person") }
                                 }
                             }
                         }
@@ -148,7 +159,7 @@ internal fun PeopleScreen(vm: VaultViewModel, library: List<GalleryItem>, onBack
         }
     }
     if (consent) AlertDialog(onDismissRequest = { consent = false }, title = { Text("Find people in your photos?") }, text = {
-        Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
+        Column(Modifier.heightIn(max = 420.dp).verticalScroll(com.allen.televault.core.common.rememberTrackedScrollState())) {
             Text("Group people automatically on this device. Recognition models download once (about 37 MB). Face data stays here. You can correct a match or forget the index at any time.")
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Checkbox(includeCloud, { includeCloud = it })
@@ -156,8 +167,7 @@ internal fun PeopleScreen(vm: VaultViewModel, library: List<GalleryItem>, onBack
             }
             Text("Cloud-only photos use temporary verified downloads and may use substantial data. Background checks follow your Wi-Fi and charging settings.")
             if (current && snapshot.paused) Text("Grouping is paused.", Modifier.padding(top = 12.dp))
-            if (activity.account == auth.accountId && activity.chat == destination?.id && activity.stage.isNotBlank())
-                Text(activity.stage, Modifier.padding(top = 12.dp), style = MaterialTheme.typography.bodySmall)
+            PeopleAnalysisDetails(vm)
 
         }
     }, confirmButton = { TextButton(onClick = {
@@ -167,9 +177,22 @@ internal fun PeopleScreen(vm: VaultViewModel, library: List<GalleryItem>, onBack
     if (forget) AlertDialog(onDismissRequest = { forget = false }, title = { Text("Forget the People index?") }, text = { Text("Stop analysis and remove face features, names, and groups for this account and storage on this device. Original photos and cloud files stay unchanged.") }, confirmButton = { TextButton(onClick = { forget = false; selected = null; vm.forgetPeople() }) { Text("Forget index") } }, dismissButton = { TextButton(onClick = { forget = false }) { Text("Cancel") } })
     rename?.let { target -> AlertDialog(onDismissRequest = { rename = null }, title = { Text("Name this person") }, text = { OutlinedTextField(name, { name = it }, singleLine = true, label = { Text("Name (optional)") }) }, confirmButton = { TextButton(onClick = { vm.renamePerson(target.id, name); rename = null }, enabled = name.length <= 80) { Text("Save") } }, dismissButton = { TextButton(onClick = { rename = null }) { Text("Cancel") } }) }
     if (merge && person != null) AlertDialog(onDismissRequest = { merge = false }, title = { Text("Same person in another group?") }, text = {
-        Column(Modifier.heightIn(max = 400.dp).verticalScroll(rememberScrollState())) {
-            Text("Choose the group to keep, including its name.")
-            groups.filter { it.id != person.id }.forEach { target -> TextButton(onClick = { vm.mergePeople(person.id, target.id); selected = target.id; merge = false }) { Text(target.name.ifBlank { "Unnamed person · ${groups.indexOf(target) + 1}" }) } }
+        val mergeScroll = rememberLazyListState()
+        TrackScrolling(mergeScroll)
+        LazyColumn(state = mergeScroll, modifier = Modifier.heightIn(max = 400.dp)) {
+            item { Text("Choose the group to keep, including its name.") }
+            items(groups.filter { it.id != person.id }, key = { it.id }) { target ->
+                Row(Modifier.fillMaxWidth().clickable(enabled = !busy) {
+                    vm.mergePeople(person.id, target.id); selected = target.id; merge = false
+                }.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    val face = covers[target.id]
+                    PeopleImage(vm, face?.let { byKey[it.mediaKey] }, face, Modifier.size(48.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(target.name.ifBlank { "Unnamed person" })
+                        Text("${photoCounts[target.id] ?: 0} photos", style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            }
         }
     }, confirmButton = { TextButton(onClick = { merge = false }) { Text("Cancel") } })
 }
@@ -190,7 +213,7 @@ private fun PeopleImage(vm: VaultViewModel, photo: GalleryItem?, face: FaceSampl
                 diskCachePolicy(CachePolicy.DISABLED)
             }
             // The fallback is a whole image: preserve detail before the face transform is applied.
-            size(if (cover != null || face == null) 512 else 2048)
+            size(512)
         }.build()
     }
     Box(modifier.clip(RoundedCornerShape(16.dp)), contentAlignment = Alignment.Center) {
@@ -203,4 +226,13 @@ private fun PeopleImage(vm: VaultViewModel, photo: GalleryItem?, face: FaceSampl
             }
         }, contentScale = if (face != null && cover == null) ContentScale.FillBounds else ContentScale.Crop)
     }
+}
+
+@Composable
+private fun PeopleAnalysisDetails(vm: VaultViewModel) {
+    val activity by vm.peopleProgress.collectAsStateWithLifecycle()
+    val auth by vm.auth.collectAsStateWithLifecycle()
+    val destination by vm.destination.collectAsStateWithLifecycle()
+    if (activity.account == auth.accountId && activity.chat == destination?.id && activity.stage.isNotBlank())
+        Text(activity.stage, Modifier.padding(top = 12.dp), style = MaterialTheme.typography.bodySmall)
 }

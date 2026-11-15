@@ -88,19 +88,26 @@ class GallerySelectionModel {
         selectKeys: Set<String>? = null,
     ) {
         val context = currentCoroutineContext()
+        // Formatting dates and indexing the whole library must not hold the lock used by
+        // visible grid cells on the UI thread. Publish only the finished indexes under it.
+        val grouped = items.mapIndexed { index, item ->
+            if (index % 256 == 0) context.ensureActive()
+            groupOf(item) to item
+        }
+        val nextItems = grouped.associate { it.second.key to it.second }
+        val nextGroups = grouped.groupBy({ it.first }, { it.second.key }).mapValues { (_, keys) -> keys.toSet() }
+        val nextGroupByUri = grouped.associate { it.second.key to it.first }
+        context.ensureActive()
         synchronized(lock) {
+            context.ensureActive()
             if (items.isEmpty() && selected.isNotEmpty() && itemsByKey.isNotEmpty()) {
                 // A transient empty snapshot must not wipe an active selection.
                 return
             }
-            val grouped = items.mapIndexed { index, item ->
-                if (index % 256 == 0) context.ensureActive()
-                groupOf(item) to item
-            }
-            itemsByKey = grouped.associate { it.second.key to it.second }
+            itemsByKey = nextItems
             photosByUri = photos
-            groupUris = grouped.groupBy({ it.first }, { it.second.key }).mapValues { (_, keys) -> keys.toSet() }
-            groupByUri = grouped.associate { it.second.key to it.first }
+            groupUris = nextGroups
+            groupByUri = nextGroupByUri
             if (selectKeys == null) selected.retainAll(itemsByKey.keys)
             else selected = HashSet(selectKeys.filter(itemsByKey::containsKey))
             selectedByGroup = HashMap()

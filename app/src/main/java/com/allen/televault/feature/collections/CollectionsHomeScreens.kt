@@ -48,6 +48,7 @@ internal fun CollectionsHomeView(
 ) {
     val itemsByKey = remember(galleryItems) { galleryItems.associateBy { it.key } }
     val gridState = rememberLazyGridState()
+    com.allen.televault.core.common.TrackScrolling(gridState)
     // Eagerly seed all album cover thumbnails so they are visible even before the lazy
     // grid measures its first frame. Without this, snapshotFlow emits an empty
     // visible-items list on first composition, which would remove the window and cancel

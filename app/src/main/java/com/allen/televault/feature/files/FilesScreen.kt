@@ -8,6 +8,8 @@ import androidx.compose.animation.*
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
+import kotlinx.coroutines.flow.first
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.grid.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -86,6 +88,8 @@ internal fun DriveScreen(files: List<CloudFileEntity>, folders: List<ManagedFold
     var grid by rememberSaveable { mutableStateOf(false) }
     var sort by rememberSaveable { mutableStateOf("Newest") }
     var kind by rememberSaveable { mutableStateOf(FileKind.ALL) }
+    var sortMenu by remember { mutableStateOf(false) }
+    var typeMenu by remember { mutableStateOf(false) }
     val starred by vm.starredFiles.collectAsStateWithLifecycle()
     val busy by vm.busy.collectAsStateWithLifecycle()
     var starredOnly by rememberSaveable { mutableStateOf(false) }
@@ -131,14 +135,22 @@ internal fun DriveScreen(files: List<CloudFileEntity>, folders: List<ManagedFold
             if (query.isBlank()) it.parentId == folderId else it.name.contains(query.trim(), ignoreCase = true)
         }.sortedBy { it.name.lowercase() }
     }
+    val listState = rememberLazyListState()
+    com.allen.televault.core.common.TrackScrolling(listState)
+    val browsingScope = listOf(query, kind, folderId, currentPath, sort, starredOnly)
+    var resolvedScope by remember { mutableStateOf<List<Any?>?>(null) }
     val visibleSnapshot by produceState<List<CloudFileEntity>?>(null, files, query, kind, folderId, currentPath, sort, starredOnly, starred) {
-        value = null
+        if (resolvedScope != browsingScope) value = null
         if (query.isNotBlank()) kotlinx.coroutines.delay(180)
-        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+        val next = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
             FileBrowsing.visible(if (starredOnly) files.filter { it.key in starred } else files, query, kind, folderId, currentPath, sort, global = starredOnly)
         }
+        if (resolvedScope == browsingScope) snapshotFlow { listState.isScrollInProgress }.first { !it }
+        value = next
+        resolvedScope = browsingScope
     }
     val visible = visibleSnapshot.orEmpty()
+    val gridRows = remember(visible) { visible.chunked(2) }
     LaunchedEffect(query, kind, folderId, starredOnly) { selected = emptySet() }
     LaunchedEffect(files) { val keys = files.map { it.key }.toSet(); selected = selected.intersect(keys) }
     BackHandler(enabled = folderId != null || query.isNotEmpty() || kind != FileKind.ALL || selected.isNotEmpty() || starredOnly) {
@@ -150,10 +162,20 @@ internal fun DriveScreen(files: List<CloudFileEntity>, folders: List<ManagedFold
             else -> folderId = current?.parentId
         }
     }
-    val totalBytes = remember(files) { files.sumOf { it.size } }
+    val breadcrumbs = remember(folders, folderId) {
+        buildList {
+            var node = current
+            val visited = mutableSetOf<String>()
+            while (node != null && visited.add(node.id)) {
+                add(node)
+                val parentId = node.parentId
+                node = folders.firstOrNull { it.id == parentId }
+            }
+        }.asReversed()
+    }
     Column(Modifier.fillMaxSize()) {
     if (sharing) { LinearProgressIndicator(Modifier.fillMaxWidth()); Text("Preparing verified file for sharing…", Modifier.padding(horizontal = 20.dp), style = MaterialTheme.typography.bodySmall) }
-    if (selected.isNotEmpty()) Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+    if (selected.isNotEmpty()) Row(Modifier.fillMaxWidth().horizontalScroll(com.allen.televault.core.common.rememberTrackedScrollState()).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
         Text("${selected.size} selected", Modifier.padding(horizontal = 8.dp))
         TextButton(onClick = { selected = emptySet() }) { Text("Cancel") }
         TextButton(onClick = { selected = visible.take(50).map { it.key }.toSet() }) { Text("Select up to 50") }
@@ -161,7 +183,7 @@ internal fun DriveScreen(files: List<CloudFileEntity>, folders: List<ManagedFold
         TextButton(onClick = { vm.downloadAll(files.filter { it.key in selected }); selected = emptySet() }, enabled = !busy) { Text("Download") }
         TextButton(onClick = { deleting = files.filter { it.key in selected } }, enabled = !busy) { Text("Delete") }
     }
-    LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(bottom = 96.dp)) {
+    LazyColumn(Modifier.weight(1f), state = listState, contentPadding = PaddingValues(bottom = 96.dp)) {
         item {
             OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp), singleLine = true,
                 placeholder = { Text("Search all files and folders") }, leadingIcon = { Icon(Icons.Default.Search, null) },
@@ -170,8 +192,7 @@ internal fun DriveScreen(files: List<CloudFileEntity>, folders: List<ManagedFold
         item {
             Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
-                    Text(if (folderId == null) "My Drive" else current?.name ?: "My Drive", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
-                    Text("${files.size} files across all folders · ${humanSize(totalBytes)}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(if (starredOnly) "Starred" else if (query.isNotBlank()) "Search results" else if (folderId == null) "My Drive" else current?.name ?: "My Drive", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 if (folderId != null) IconButton(onClick = { folderId = current?.parentId }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back to parent folder") }
                 TextButton(onClick = { folderName = ""; createDialog = true }, enabled = destination != null && auth.step == AuthStep.READY) {
@@ -179,20 +200,36 @@ internal fun DriveScreen(files: List<CloudFileEntity>, folders: List<ManagedFold
                 }
             }
         }
-        if (folderId != null) item { Text(currentPath, Modifier.padding(horizontal = 20.dp, vertical = 4.dp), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant) }
-        item {
-            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf("Newest", "Name", "Size").forEach { value -> FilterChip(sort == value, onClick = { sort = value }, label = { Text(value) }) }
-                IconButton(onClick = { grid = !grid }) { Icon(if (grid) Icons.AutoMirrored.Filled.ViewList else Icons.Default.GridView, "Toggle file layout") }
+        if (folderId != null && query.isBlank() && !starredOnly) item {
+            Row(Modifier.horizontalScroll(com.allen.televault.core.common.rememberTrackedScrollState()).padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = { folderId = null }) { Text("My Drive") }
+                breadcrumbs.forEach { folder ->
+                    Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, Modifier.size(16.dp))
+                    TextButton(onClick = { folderId = folder.id }) { Text(folder.name, maxLines = 1) }
+                }
             }
         }
         item {
-            Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FileKind.entries.forEach { value -> FilterChip(kind == value, { kind = value }, label = { Text(value.label) }) }
-                FilterChip(starredOnly, { starredOnly = !starredOnly }, label = { Text("Starred · this device") }, leadingIcon = { Icon(Icons.Default.Star, null, Modifier.size(16.dp)) })
+            Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+              Row(Modifier.weight(1f).horizontalScroll(com.allen.televault.core.common.rememberTrackedScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Box {
+                    FilterChip(kind != FileKind.ALL, { typeMenu = true }, label = { Text(kind.label) }, trailingIcon = { Icon(Icons.Default.ArrowDropDown, null) })
+                    DropdownMenu(typeMenu, { typeMenu = false }) {
+                        FileKind.entries.forEach { value -> DropdownMenuItem(text = { Text(value.label) }, leadingIcon = { if (kind == value) Icon(Icons.Default.Check, null) }, onClick = { kind = value; typeMenu = false }) }
+                    }
+                }
+                FilterChip(starredOnly, { starredOnly = !starredOnly }, label = { Text("Starred") }, leadingIcon = { Icon(Icons.Default.Star, null, Modifier.size(16.dp)) })
+              }
+                Box {
+                    IconButton(onClick = { sortMenu = true }) { Icon(Icons.AutoMirrored.Filled.Sort, "Sort files: $sort") }
+                    DropdownMenu(sortMenu, { sortMenu = false }) {
+                        listOf("Newest", "Name", "Size").forEach { value -> DropdownMenuItem(text = { Text(value) }, leadingIcon = { if (sort == value) Icon(Icons.Default.Check, null) }, onClick = { sort = value; sortMenu = false }) }
+                    }
+                }
+                IconButton(onClick = { grid = !grid }) { Icon(if (grid) Icons.AutoMirrored.Filled.ViewList else Icons.Default.GridView, if (grid) "Switch to list view" else "Switch to grid view") }
             }
         }
-        if (query.isNotBlank()) item { Text("Searching across your vault · ${visible.size} files", Modifier.padding(horizontal = 20.dp, vertical = 8.dp), style = MaterialTheme.typography.bodySmall) }
+        if (query.isNotBlank() && visibleSnapshot != null) item { Text("${visible.size} files · ${children.size} folders", Modifier.padding(horizontal = 20.dp, vertical = 8.dp), style = MaterialTheme.typography.bodySmall) }
         if (visibleSnapshot == null) item { LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 20.dp)) }
         items(children, key = { "folder:${it.id}" }, contentType = { "folder" }) { child ->
             ListItem(modifier = Modifier.clickable { folderId = child.id; query = "" }, headlineContent = { Text(child.name) },
@@ -207,19 +244,16 @@ internal fun DriveScreen(files: List<CloudFileEntity>, folders: List<ManagedFold
                     if (auth.step != AuthStep.READY || destination == null) OutlinedButton(onClick = onConnect) { Text("Set up storage") }
                 })
         } else if (grid) {
-            items(visible.chunked(2), key = { row -> row.joinToString { it.key } }, contentType = { "file-grid-row" }) { row ->
+            items(gridRows, key = { row -> row.joinToString { it.key } }, contentType = { "file-grid-row" }) { row ->
                 Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     row.forEach { file ->
-                        Surface(shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        Surface(shape = RoundedCornerShape(12.dp), color = if (file.key in selected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
                             modifier = Modifier.weight(1f).combinedClickable(onClick = { open(file) }, onLongClick = { toggle(file) })) {
                             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                                 Icon(if (file.key in selected) Icons.Default.CheckCircle else if (file.key in starred) Icons.Default.Star else fileIcon(file.mimeType), null, Modifier.size(34.dp), tint = MaterialTheme.colorScheme.primary)
                                 Text(file.name, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleSmall)
                                 Text(humanSize(file.size), style = MaterialTheme.typography.bodySmall)
-                                Row {
-                                    TextButton(onClick = { moveTarget = file }) { Text("Move") }
-                                    IconButton(onClick = { actionFile = file }) { Icon(Icons.Default.MoreVert, "File details and actions") }
-                                }
+                                IconButton(onClick = { actionFile = file }, modifier = Modifier.align(Alignment.End)) { Icon(Icons.Default.MoreVert, "Actions for ${file.name}") }
                             }
                         }
                     }
@@ -232,23 +266,22 @@ internal fun DriveScreen(files: List<CloudFileEntity>, folders: List<ManagedFold
                     headlineContent = { Text(file.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                     supportingContent = { Text("${humanSize(file.size)} · ${date(file.uploadedAt)}${if (query.isNotBlank() && file.folder.isNotBlank()) " · ${file.folder}" else ""}") },
                     leadingContent = { Surface(color = MaterialTheme.colorScheme.primaryContainer, shape = RoundedCornerShape(10.dp)) { Icon(if (file.key in selected) Icons.Default.CheckCircle else if (file.key in starred) Icons.Default.Star else fileIcon(file.mimeType), null, Modifier.padding(12.dp), tint = MaterialTheme.colorScheme.primary) } },
-                    trailingContent = { Row { IconButton(onClick = { moveTarget = file }) { Icon(Icons.AutoMirrored.Filled.DriveFileMove, "Move ${file.name}") }; IconButton(onClick = { actionFile = file }) { Icon(Icons.Default.MoreVert, "File details and actions") } } },
-                    colors = ListItemDefaults.colors(containerColor = MaterialTheme.colorScheme.surface))
-                HorizontalDivider(Modifier.padding(start = 76.dp, end = 20.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .5f))
+                    trailingContent = { IconButton(onClick = { actionFile = file }) { Icon(Icons.Default.MoreVert, "Actions for ${file.name}") } },
+                    colors = ListItemDefaults.colors(containerColor = if (file.key in selected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surface))
             }
         }
     }
     }
     actionFile?.let { file -> ModalBottomSheet(onDismissRequest = { actionFile = null }) {
-        Column(Modifier.verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
+        Column(Modifier.verticalScroll(com.allen.televault.core.common.rememberTrackedScrollState()).padding(bottom = 24.dp)) {
         Text(file.name, Modifier.padding(horizontal = 24.dp, vertical = 12.dp), style = MaterialTheme.typography.titleMedium)
         Text("${humanSize(file.size)} · Cloud file", Modifier.padding(horizontal = 24.dp), style = MaterialTheme.typography.bodySmall)
-        TextButton(onClick = { actionFile = null; onDetails(file) }, modifier = Modifier.fillMaxWidth()) { Text("Details & verified export") }
+        TextButton(onClick = { actionFile = null; onDetails(file) }, modifier = Modifier.fillMaxWidth()) { Text("Details") }
         TextButton(onClick = { actionFile = null; vm.starFile(file, file.key !in starred) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text(if (file.key in starred) "Remove star" else "Star on this device") }
         TextButton(onClick = { actionFile = null; renameFile = file; newFileName = file.name }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Rename") }
         TextButton(onClick = { actionFile = null; moveTarget = file }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Move") }
-        TextButton(onClick = { actionFile = null; vm.download(file) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Download & verify") }
-        TextButton(onClick = { actionFile = null; share(file) }, enabled = !busy && !sharing, modifier = Modifier.fillMaxWidth()) { Text("Share a verified copy") }
+        TextButton(onClick = { actionFile = null; vm.download(file) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Download") }
+        TextButton(onClick = { actionFile = null; share(file) }, enabled = !busy && !sharing, modifier = Modifier.fillMaxWidth()) { Text("Share") }
         TextButton(onClick = { actionFile = null; toggle(file) }, modifier = Modifier.fillMaxWidth()) { Text("Select for batch actions") }
         TextButton(onClick = { actionFile = null; deleting = listOf(file) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Delete from cloud", color = MaterialTheme.colorScheme.error) }
         Spacer(Modifier.height(16.dp))
@@ -261,7 +294,7 @@ internal fun DriveScreen(files: List<CloudFileEntity>, folders: List<ManagedFold
         Text("This permanently removes the selected Telegram messages and their cloud originals. It cannot be undone. Device originals are kept.\n\n" + deleting.take(5).joinToString("\n") { it.name } + if (deleting.size > 5) "\n…and ${deleting.size - 5} more" else "")
     }, confirmButton = { TextButton(onClick = { val confirmed = deleting; deleting = emptyList(); selected = emptySet(); vm.deleteFiles(confirmed) }, enabled = !busy) { Text("Delete permanently") } }, dismissButton = { TextButton(onClick = { deleting = emptyList() }) { Text("Keep files") } })
     if (bulkMove.isNotEmpty()) AlertDialog(onDismissRequest = { bulkMove = emptyList() }, title = { Text("Move ${bulkMove.size} files") }, text = {
-        Column(Modifier.heightIn(max = 400.dp).verticalScroll(rememberScrollState())) {
+        Column(Modifier.heightIn(max = 400.dp).verticalScroll(com.allen.televault.core.common.rememberTrackedScrollState())) {
             fun move(id: String?) { val chosen = bulkMove; bulkMove = emptyList(); selected = emptySet(); vm.moveFiles(chosen, id) }
             TextButton(onClick = { move(null) }, enabled = !busy) { Text("My Drive") }
             folders.sortedBy { managedPath(folders, it.id) }.forEach { folder -> TextButton(onClick = { move(folder.id) }, enabled = !busy) { Text(managedPath(folders, folder.id)) } }
@@ -276,7 +309,7 @@ internal fun DriveScreen(files: List<CloudFileEntity>, folders: List<ManagedFold
         confirmButton = { TextButton(onClick = { renameTarget = null; vm.renameFolder(target.id, folderName) }, enabled = folderName.isNotBlank()) { Text("Save") } },
         dismissButton = { TextButton(onClick = { renameTarget = null }) { Text("Cancel") } }) }
     moveTarget?.let { file -> AlertDialog(onDismissRequest = { moveTarget = null }, title = { Text("Move ${file.name}") },
-        text = { Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
+        text = { Column(Modifier.heightIn(max = 420.dp).verticalScroll(com.allen.televault.core.common.rememberTrackedScrollState())) {
             TextButton(onClick = { moveTarget = null; vm.moveFile(file, null) }) { Text("My Drive") }
             folders.sortedBy { managedPath(folders, it.id) }.forEach { target ->
                 TextButton(onClick = { moveTarget = null; vm.moveFile(file, target.id) }) { Text(managedPath(folders, target.id)) }

@@ -12,12 +12,14 @@ internal class FaceEngine(detectorFile: File, recognizerFile: File) : AutoClosea
     private val options = OrtSession.SessionOptions().apply { setIntraOpNumThreads(1); setInterOpNumThreads(1); setSessionLogLevel(OrtLoggingLevel.ORT_LOGGING_LEVEL_ERROR) }
     private val detector = try { environment.createSession(detectorFile.path, options) } catch (error: Throwable) { options.close(); throw error }
     private val recognizer = try { environment.createSession(recognizerFile.path, options) } catch (error: Throwable) { detector.close(); options.close(); throw error }
+    private val detectorInput = FloatArray(3 * 640 * 640)
+    private val recognizerInput = FloatArray(3 * 112 * 112)
 
-    fun features(pixels: IntArray, width: Int, height: Int): List<Pair<FaceBox, FloatArray>> {
+    @Synchronized fun features(pixels: IntArray, width: Int, height: Int): List<Pair<FaceBox, FloatArray>> {
         require(width in 1..2048 && height in 1..2048 && pixels.size == width * height)
         val scale = min(640f / width, 640f / height)
         val w = (width * scale).roundToInt().coerceIn(1, 640); val h = (height * scale).roundToInt().coerceIn(1, 640)
-        val input = FloatArray(3 * 640 * 640)
+        val input = detectorInput.apply { fill(0f) }
         for (y in 0 until h) for (x in 0 until w) for (c in 0..2) {
             input[c * 640 * 640 + y * 640 + x] = FaceMath.sample(pixels, width, height, x / scale, y / scale, c * 8)
         }
@@ -47,7 +49,7 @@ internal class FaceEngine(detectorFile: File, recognizerFile: File) : AutoClosea
         }
         return boxes.mapNotNull { box ->
             val transform = runCatching { FaceMath.alignment(box.landmarks) }.getOrNull() ?: return@mapNotNull null
-            val crop = FloatArray(3 * 112 * 112)
+            val crop = recognizerInput
             for (y in 0 until 112) for (x in 0 until 112) {
                 val sx = transform[0] * x + transform[1] * y + transform[2]
                 val sy = transform[3] * x + transform[4] * y + transform[5]

@@ -24,9 +24,12 @@ import kotlinx.coroutines.sync.withPermit
 import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
+import com.allen.televault.core.common.InteractiveWorkBudget
+import java.util.concurrent.Executors
 
 data class PeopleSnapshot(val account: Long = 0, val chat: Long = 0, val enabled: Boolean = false,
-    val people: List<PersonEntity> = emptyList(), val faces: List<FaceSampleEntity> = emptyList(), val paused: Boolean = false, val includeCloud: Boolean = false)
+    val people: List<PersonEntity> = emptyList(), val faces: List<FaceSampleEntity> = emptyList(), val paused: Boolean = false,
+    val includeCloud: Boolean = false, val pendingReview: String? = null)
 data class PeopleReview(val first: FaceSampleEntity, val second: FaceSampleEntity)
 data class PeopleProgress(val account: Long = 0, val chat: Long = 0, val running: Boolean = false,
     val stage: String = "", val done: Int = 0, val total: Int = 0, val skipped: Int = 0)
@@ -38,7 +41,11 @@ class PeopleRepository @Inject constructor(@param:ApplicationContext private val
     private val previews: FacePreviewStore, private val previewRenderer: FacePreviewRenderer) {
     private val dao get() = database.dao()
     val progress = MutableStateFlow(PeopleProgress())
-    private val gate = Mutex()
+    private val gate = PeopleMutationGate()
+    private val analysisGate = Mutex()
+    private val analysisDispatcher: ExecutorCoroutineDispatcher = Executors.newSingleThreadExecutor { task ->
+        Thread({ android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND); task.run() }, "People-analysis")
+    }.asCoroutineDispatcher()
     private val previewWork = Semaphore(2)
     private fun setting(account: Long, chat: Long) = "people_enabled_${account}_$chat"
 
@@ -63,124 +70,139 @@ class PeopleRepository @Inject constructor(@param:ApplicationContext private val
     }
 
     fun observe(account: Long, chat: Long): Flow<PeopleSnapshot> = combine(
-        dao.observePeople(account, chat), dao.observeFaces(account, chat), dao.observeMetadataPrefix("people_").map { rows ->
-            rows.filter { it.key in setOf(setting(account, chat), pausedKey(account, chat), cloudKey(account, chat)) }
-        }.distinctUntilChanged()
+        dao.observePeople(account, chat), dao.observeFaces(account, chat), dao.observePeopleSettings(account, chat, includeReview = true).distinctUntilChanged()
     ) { people, faces, settings ->
         withContext(Dispatchers.IO) {
             previews.prioritize(account, chat, faces.groupBy { it.personId }.values.map { samples -> samples.maxBy { it.width * it.height } })
         }
-        PeopleSnapshot(account, chat, settings.any { it.key == setting(account, chat) && it.value == "1" }, people, faces, settings.any { it.key == pausedKey(account, chat) && it.value == "1" }, settings.any { it.key == cloudKey(account, chat) && it.value == "1" })
+        PeopleSnapshot(account, chat, settings.any { it.key == setting(account, chat) && it.value == "1" }, people, faces, settings.any { it.key == pausedKey(account, chat) && it.value == "1" }, settings.any { it.key == cloudKey(account, chat) && it.value == "1" }, settings.firstOrNull { it.key == reviewKey(account, chat) }?.value)
     }
 
-    suspend fun scan(account: Long, chat: Long, sources: List<PeoplePhotoSource>, stillCurrent: () -> Boolean, report: (PeopleProgress) -> Unit = { progress.value = it }) = gate.withLock {
+    suspend fun scan(account: Long, chat: Long, sources: List<PeoplePhotoSource>, stillCurrent: () -> Boolean,
+        report: (PeopleProgress) -> Unit = { progress.value = it }): Boolean = analysisGate.withLock {
       try {
         withContext(Dispatchers.IO) {
-            require(account != 0L && chat != 0L && stillCurrent()) { "Connect Telegram and choose storage before setting up People." }
+            require(account != 0L && chat != 0L && stillCurrent())
             if (!active(account, chat)) return@withContext false
-            val existing = dao.observeFaces(account, chat).first()
             val scans = dao.faceScans(account, chat).associate { it.mediaKey to it.signature }
-            val retryRows = dao.observeMetadataPrefix(retryPrefix(account, chat)).first()
-            for (row in retryRows) if ((row.value.toLongOrNull() ?: 0L) <= System.currentTimeMillis()) dao.deleteMetadata(row.key)
-            val retry = retryRows.associate { it.key to it.value }
+            val retry = dao.observeMetadataPrefix(retryPrefix(account, chat)).first().associate { it.key to (it.value.toLongOrNull() ?: 0L) }
             fun retryKey(source: PeoplePhotoSource) = retryPrefix(account, chat) + java.security.MessageDigest.getInstance("SHA-256")
                 .digest((source.key + source.signature).toByteArray()).joinToString("") { "%02x".format(it) }
-            fun coverKey(source: PeoplePhotoSource) = coverPrefix(account, chat) + java.security.MessageDigest.getInstance("SHA-256")
-                .digest(source.key.toByteArray()).joinToString("") { "%02x".format(it) }
-            val coverChecks = dao.observeMetadataPrefix(coverPrefix(account, chat)).first().associate { it.key to it.value }
-            val missingGroupCovers = existing.groupBy { it.personId }.values.map { faces -> faces.maxBy { it.width * it.height } }
-                .filterNot(previews::contains).map { it.mediaKey }.toSet()
-            val existingByMedia = existing.groupBy { it.mediaKey }
-            val candidates = sources.distinctBy { it.key }.filter { (scans[it.key] != it.signature || (it.key in missingGroupCovers && coverChecks[coverKey(it)] != it.signature)) &&
-                (retry[retryKey(it)]?.toLongOrNull() ?: 0L) <= System.currentTimeMillis() }
-                .sortedBy { PeoplePolicy.priority(scans[it.key], it.signature) }.take(80)
+            // Checkpoints include zero-face images. Cover eviction never schedules recognition again.
+            val batch = PeopleScanPlanner.next(sources, scans, { (retry[retryKey(it)] ?: 0L) <= System.currentTimeMillis() })
+            val candidates = batch.sources
             if (candidates.isEmpty()) return@withContext false
-            val indexed = existing.associate { it.id to (it to cipher.decrypt(it.features)) }.toMutableMap()
-            val prototypes = indexed.values.groupBy { it.first.personId }.mapValues { (_, samples) -> samples.map { it.second } }.toMutableMap()
-            report(PeopleProgress(account, chat, true, "Preparing recognition models"))
+            report(PeopleProgress(account, chat, true, "Preparing recognition models", total = batch.pending))
             val (detector, recognizer) = models.prepare { bytes, total ->
-                report(PeopleProgress(account, chat, true, "Downloading verified models: ${bytes * 100 / total}%"))
+                report(PeopleProgress(account, chat, true, "Downloading verified models: ${bytes * 100 / total}%", total = batch.pending))
             }
-            currentCoroutineContext().ensureActive()
-            check(stillCurrent() && active(account, chat))
-
-            val existingCounts = existing.groupingBy { it.mediaKey }.eachCount().toMutableMap()
-            var done = 0; var skipped = 0; var count = existing.size; var limited = false
-            FaceEngine(detector, recognizer).use { engine ->
+            val decoded = mutableMapOf<String, FloatArray>()
+            var done = 0; var skipped = 0
+            withContext(analysisDispatcher) {
+              FaceEngine(detector, recognizer).use { engine ->
                 for (source in candidates) {
+                    InteractiveWorkBudget.shared.awaitIdle()
                     currentCoroutineContext().ensureActive()
                     check(stillCurrent() && active(account, chat)) { "People analysis paused or storage changed." }
-                    val replacing = (existingCounts[source.key] ?: 0) + (source.device?.uri?.takeIf { it != source.key }?.let { existingCounts[it] } ?: 0)
-                    if (count - replacing >= 5000) { limited = true; skipped++; done++; continue }
-                    report(PeopleProgress(account, chat, true, if (source.device != null) "Analyzing device photos" else "Verifying a backed-up photo for local analysis", done, candidates.size, skipped))
+                    report(PeopleProgress(account, chat, true, "Finding people in new photos", done, batch.pending, skipped))
                     if (source.device == null) {
-                        if (dao.metadata(cloudKey(account, chat))?.value != "1") return@withContext false
-                        if (dao.orphanCandidates(account).isNotEmpty()) {
-                            report(PeopleProgress(account, chat, stage = "Waiting for your queued transfers before cloud face analysis."))
-                            return@withContext true
-                        }
+                        if (dao.metadata(cloudKey(account, chat))?.value != "1") return@withContext
+                        if (dao.orphanCandidates(account).isNotEmpty()) return@withContext
                         vault.requirePeopleCloudAccess(account, chat)
                     }
                     try {
-                        val photo = source.device
-                        if (scans[source.key] == source.signature) {
-                            val covers = withSource(source, account, chat, stillCurrent) { uri ->
-                                existingByMedia[source.key].orEmpty().filterNot(previews::contains).mapNotNull { face ->
-                                    renderCover(uri, face)?.let { face to it }
-                                }
-                            }
-                            for ((face, bytes) in covers) saveCover(face, bytes)
-                            // One automatic upgrade per signature; cache eviction must not cause repeated original downloads.
-                            dao.metadata(AppMetadataEntity(coverKey(source), source.signature))
-                            done++; continue
-                        }
+                        // Identical cloud bytes and a local-to-cloud promotion reuse encrypted features,
+                        // including an empty scan. No image inference is repeated for those identities.
+                        if (reuseCloudScan(account, chat, source, stillCurrent)) { done++; continue }
                         val features = withSource(source, account, chat, stillCurrent) { uri -> analyze(engine, uri) }
-                        currentCoroutineContext().ensureActive()
-                        check(stillCurrent() && active(account, chat)) { "Storage changed or analysis paused." }
-                        // Never mark a partly indexed photo as finished when the local limit is reached.
-                        if (features.size > 5000 - count + replacing) { limited = true; skipped++; done++; continue }
-                        val matching = prototypes.toMutableMap()
-                        val used = mutableSetOf<String>()
-                        val people = mutableListOf<PersonEntity>(); val faces = mutableListOf<FaceSampleEntity>()
-                        for ((box, vector) in features.map { it.box to it.vector }) {
-                            val id = PeoplePolicy.match(vector, matching, used) ?: UUID.randomUUID().toString()
-                            used += id
-                            people += PersonEntity(id, account, chat)
-                            faces += FaceSampleEntity(UUID.randomUUID().toString(), account, chat, id, source.key,
-                                cipher.encrypt(vector), box.x, box.y, box.width, box.height)
-                            matching[id] = matching[id].orEmpty() + listOf(vector)
-                        }
-                        dao.commitFaceScan(FaceScanEntity(account, chat, source.key, source.signature), people.distinctBy { it.id }, faces, photo?.uri?.takeIf { it != source.key })
-                        for ((face, result) in faces.zip(features)) {
+                        var saved: List<FaceSampleEntity>? = null
+                        while (saved == null) {
+                            InteractiveWorkBudget.shared.awaitIdle()
                             currentCoroutineContext().ensureActive()
-                            result.preview?.let { saveCover(face, it) }
+                            val version = gate.version()
+                            val live = dao.observeFaces(account, chat).first()
+                            val liveIds = live.mapTo(hashSetOf()) { it.id }
+                            decoded.keys.retainAll(liveIds)
+                            val matching = live.groupBy { it.personId }.mapValues { (_, samples) ->
+                                samples.map { decoded.getOrPut(it.id) { cipher.decrypt(it.features) } }
+                            }.toMutableMap()
+                            val used = mutableSetOf<String>()
+                            val persons = mutableListOf<PersonEntity>()
+                            val faces = features.map { result ->
+                                val id = PeoplePolicy.match(result.vector, matching, used) ?: UUID.randomUUID().toString()
+                                used += id
+                                persons += PersonEntity(id, account, chat)
+                                matching[id] = matching[id].orEmpty() + listOf(result.vector)
+                                FaceSampleEntity(UUID.randomUUID().toString(), account, chat, id, source.key,
+                                    cipher.encrypt(result.vector), result.box.x, result.box.y, result.box.width, result.box.height)
+                            }
+                            if (gate.commit(version) {
+                                check(stillCurrent() && active(account, chat))
+                                dao.commitFaceScan(FaceScanEntity(account, chat, source.key, source.signature), persons.distinctBy { it.id }, faces,
+                                    source.device?.uri?.takeIf { it != source.key })
+                            }) saved = faces else yield()
                         }
-                        count += faces.size - replacing
-                        existingCounts[source.key] = faces.size
-                        photo?.uri?.takeIf { it != source.key }?.let { existingCounts.remove(it) }
-                        // Rebuild from committed rows so replaced/aliased faces cannot remain ghost exemplars.
-                        indexed.entries.removeAll { (_, entry) -> entry.first.mediaKey == source.key ||
-                            (photo != null && entry.first.mediaKey == photo.uri) }
-                        for ((face, result) in faces.zip(features)) indexed[face.id] = face to result.vector
-                        prototypes.clear()
-                        prototypes.putAll(indexed.values.groupBy { it.first.personId }.mapValues { (_, samples) -> samples.map { it.second } })
+                        for ((face, result) in saved.zip(features)) result.preview?.let { saveCover(face, it) }
                         dao.deleteMetadata(retryKey(source))
-                        if (faces.isNotEmpty()) dao.metadata(AppMetadataEntity(coverKey(source), source.signature))
                     } catch (cancelled: CancellationException) { throw cancelled }
-                    catch (error: CloudOperationException) { if (error.rateLimited) throw error else { skipped++; dao.metadata(AppMetadataEntity(retryKey(source), (System.currentTimeMillis() + 6 * 60 * 60 * 1000L).toString())) } }
-                    catch (_: Exception) { skipped++; dao.metadata(AppMetadataEntity(retryKey(source), (System.currentTimeMillis() + 6 * 60 * 60 * 1000L).toString())) } // Partial/unreadable photos never erase the prior index.
+                    catch (error: CloudOperationException) {
+                        if (!stillCurrent() || !active(account, chat)) throw CancellationException("People analysis scope changed.")
+                        if (error.rateLimited) throw error
+                        skipped++; dao.metadata(AppMetadataEntity(retryKey(source), (System.currentTimeMillis() + 6 * 60 * 60 * 1000L).toString()))
+                    } catch (_: Exception) {
+                        if (!stillCurrent() || !active(account, chat)) throw CancellationException("People analysis scope changed.")
+                        skipped++; dao.metadata(AppMetadataEntity(retryKey(source), (System.currentTimeMillis() + 6 * 60 * 60 * 1000L).toString()))
+                    }
                     done++
                     yield()
                 }
+              }
             }
-            report(PeopleProgress(account, chat, false, if (limited) "The 5,000-face index limit was reached. Some photos were not indexed; finished groups are kept." else "Up to date for this batch. New photos are checked automatically; cloud originals use only temporary verified cache copies.", done, candidates.size, skipped))
-            candidates.size == 80 && !limited
+            report(PeopleProgress(account, chat, false, "Finished this batch. New photos are checked automatically.", done, batch.pending, skipped))
+            batch.continueAfter(done)
         }
       } finally {
         val last = progress.value
         if (last.account == account && last.chat == chat && last.running)
-            progress.value = last.copy(running = false, stage = "Analysis paused. Finished photos are kept; automatic checks will resume when allowed.")
+            progress.value = last.copy(running = false, stage = "Finished photos are kept. Automatic analysis will continue when allowed.")
       }
+    }
+
+    /** Called only with exact completed-upload/source-version evidence from the scheduler. */
+    suspend fun promoteDeviceScan(account: Long, chat: Long, source: PeoplePhotoSource): Unit = gate.withLock {
+        withContext(Dispatchers.IO) {
+            val device = source.device ?: return@withContext
+            val cloud = source.cloud ?: return@withContext
+            if (cloud.accountId != account || cloud.chatId != chat) return@withContext
+            if (vault.provider.auth.value.accountId != account || vault.destination.value?.id != chat) return@withContext
+            database.withTransaction {
+                if (!active(account, chat) || dao.faceScan(account, chat, source.key) != null) return@withTransaction
+                val old = dao.faceScan(account, chat, device.uri) ?: return@withTransaction
+                if (old.signature != PeoplePhotoSource(device, null).signature) return@withTransaction
+                val faces = dao.observeFaces(account, chat).first().filter { it.mediaKey == device.uri }
+                val people = dao.observePeople(account, chat).first().filter { person -> faces.any { it.personId == person.id } }
+                dao.deletePhotoFaces(account, chat, device.uri)
+                dao.commitFaceScan(FaceScanEntity(account, chat, source.key, source.signature), people,
+                    faces.map { it.copy(mediaKey = source.key) }, device.uri)
+            }
+        }
+    }
+
+    private suspend fun reuseCloudScan(account: Long, chat: Long, source: PeoplePhotoSource, current: () -> Boolean): Boolean {
+        if (source.cloud == null) return false
+        if (dao.faceScanWithSignature(account, chat, source.signature) == null) return false
+        return gate.withLock { withContext(Dispatchers.IO) {
+            if (!current() || !active(account, chat)) return@withContext false
+            val prior = dao.faceScanWithSignature(account, chat, source.signature) ?: return@withContext false
+            if (prior.mediaKey == source.key) return@withContext true
+            database.withTransaction {
+                val faces = dao.observeFaces(account, chat).first().filter { it.mediaKey == prior.mediaKey }
+                val people = dao.observePeople(account, chat).first().filter { person -> faces.any { it.personId == person.id } }
+                dao.commitFaceScan(FaceScanEntity(account, chat, source.key, source.signature), people,
+                    faces.map { it.copy(id = UUID.randomUUID().toString(), mediaKey = source.key) }, source.device?.uri?.takeIf { it != source.key })
+            }
+            true
+        } }
     }
 
     private fun renderCover(uri: String, face: FaceSampleEntity): ByteArray? {
@@ -251,7 +273,8 @@ class PeopleRepository @Inject constructor(@param:ApplicationContext private val
             catch (_: Exception) { /* Existing low-resolution preview remains available while offline. */ }
           }
         }
-        emitAll(previews.revision.map { previews.read(current) }.distinctUntilChanged())
+        // A face ID's crop is immutable. Stop watching unrelated cover writes once it exists.
+        emit(previews.revision.map { previews.read(current) }.first { it != null })
     }.flowOn(Dispatchers.IO)
 
     private suspend fun analyze(engine: FaceEngine, uri: String): List<AnalyzedFace> {
@@ -260,7 +283,8 @@ class PeopleRepository @Inject constructor(@param:ApplicationContext private val
             val width = bitmap.width; val height = bitmap.height
             val pixels = IntArray(width * height)
             bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
-            val found = withContext(Dispatchers.Default) { engine.features(pixels, width, height) }
+            InteractiveWorkBudget.shared.awaitIdle()
+            val found = withContext(analysisDispatcher) { engine.features(pixels, width, height) }
             found.map { (box, vector) ->
                 val side = maxOf(box.width, box.height) * 1.25f
                 val crop = box.copy(x = (box.x + box.width / 2 - side / 2) / width,
@@ -298,63 +322,126 @@ class PeopleRepository @Inject constructor(@param:ApplicationContext private val
         catch (error: Exception) { image.recycle(); throw error }
     }
 
-    private fun reviewKey(account: Long, chat: Long) = "people_last_review_${account}_$chat"
-    private data class Reconciliation(val review: PeopleReview? = null, val more: Boolean = false)
+    private fun reviewKey(account: Long, chat: Long) = "people_review_pending_${account}_$chat"
+    private fun cursorKey(account: Long, chat: Long) = "people_group_cursor_${account}_$chat"
+    private fun aliasPrefix(account: Long, chat: Long) = "people_alias_${account}_${chat}_"
+    private fun deferredPrefix(account: Long, chat: Long) = "people_deferred_${account}_${chat}_"
 
-    suspend fun review(account: Long, chat: Long, visible: Set<String>): PeopleReview? =
-        reconcile(account, chat, visible, true) { vault.provider.auth.value.accountId == account && vault.destination.value?.id == chat }.review
-
-    /** Runs even when no new images need inference, so old duplicate groups also improve automatically. */
-    suspend fun consolidate(account: Long, chat: Long, current: () -> Boolean): Boolean =
-        reconcile(account, chat, null, false, current).more
-
-    private suspend fun reconcile(account: Long, chat: Long, visible: Set<String>?, offerReview: Boolean, current: () -> Boolean): Reconciliation =
-      gate.withLock { withContext(Dispatchers.Default) {
-        var merged = 0
-        val decoded = mutableMapOf<String, FloatArray>()
-        while (current()) {
-            currentCoroutineContext().ensureActive()
-            val all = withContext(Dispatchers.IO) { dao.observeFaces(account, chat).first() }
-            val people = withContext(Dispatchers.IO) { dao.observePeople(account, chat).first().associateBy { it.id } }
-            val rejected = withContext(Dispatchers.IO) { dao.observeMetadataPrefix(rejectionPrefix(account, chat)).first()
-                .map { it.key.removePrefix(rejectionPrefix(account, chat)) }.toSet() }
-            val grouped = all.groupBy { it.personId }
-            val groups = grouped.entries.filter { (_, faces) -> visible == null || faces.any { it.mediaKey in visible } }
-                .sortedWith(compareByDescending<Map.Entry<String, List<FaceSampleEntity>>> { people[it.key]?.name?.isNotBlank() == true }
-                    .thenByDescending { it.value.size }.thenBy { it.key }).take(200)
-            val samples = groups.associate { (id, faces) -> id to faces.filter { visible == null || it.mediaKey in visible }.sortedByDescending { it.width * it.height }.take(4) }
-            val evidence = groups.map { (id, _) -> FaceGroupEvidence(id, people[id]?.name.orEmpty(), samples.getValue(id).map { decoded.getOrPut(it.id) { cipher.decrypt(it.features) } }) }
-            val cooccurring = all.groupBy { it.mediaKey }.values.flatMap { faces -> faces.flatMap { a ->
-                faces.filter { it.personId != a.personId }.map { b -> PeoplePolicy.pair(a.personId, b.personId) }
-            } }.toSet()
-            val job = currentCoroutineContext()
-            val decision = FaceGroupPolicy.decide(evidence, rejected + cooccurring) { job.ensureActive() }
-            val automatic = decision.merge
-            if (automatic != null) {
-                if (!current() || !active(account, chat)) return@withContext Reconciliation()
-                val a = people.getValue(automatic.a); val b = people.getValue(automatic.b)
-                val target = PeoplePolicy.order(listOf(a, b), { it.name }, { grouped[it.id].orEmpty().map { face -> face.mediaKey }.distinct().size }, { it.id }).first()
-                val source = if (target.id == a.id) b else a
-                withContext(Dispatchers.IO) { database.withTransaction { mergeStored(account, chat, source.id, target.id) } }
-                merged++
-                if (merged == 12) return@withContext Reconciliation(more = true)
-                yield()
-                continue
-            }
-            if (!offerReview || !current()) return@withContext Reconciliation()
-            val candidate = decision.review ?: return@withContext Reconciliation()
-            val first = samples.getValue(candidate.a)[candidate.firstSample]
-            val second = samples.getValue(candidate.b)[candidate.secondSample]
-            // Review cards must show photos the user can currently open.
-            if (visible != null && (first.mediaKey !in visible || second.mediaKey !in visible)) return@withContext Reconciliation()
-            val last = withContext(Dispatchers.IO) { dao.metadata(reviewKey(account, chat))?.value?.toLongOrNull() }
-            val now = System.currentTimeMillis()
-            if (last != null && now - last < FaceGroupPolicy.REVIEW_INTERVAL_MS) return@withContext Reconciliation()
-            withContext(Dispatchers.IO) { dao.metadata(AppMetadataEntity(reviewKey(account, chat), now.toString())) }
-            return@withContext Reconciliation(PeopleReview(first, second))
+    suspend fun review(account: Long, chat: Long, visible: Set<String>): PeopleReview? = withContext(Dispatchers.IO) {
+        suspend fun pending(): PeopleReview? {
+            val ids = dao.metadata(reviewKey(account, chat))?.value?.split(":") ?: return null
+            if (ids.size != 2) return null
+            val first = dao.faceSample(account, chat, ids[0]) ?: return null
+            val second = dao.faceSample(account, chat, ids[1]) ?: return null
+            if (first.personId == second.personId || first.mediaKey !in visible || second.mediaKey !in visible ||
+                dao.metadata(rejectionPrefix(account, chat) + PeoplePolicy.pair(first.personId, second.personId)) != null ||
+                (dao.metadata(deferredPrefix(account, chat) + PeoplePolicy.pair(first.personId, second.personId))?.value?.toLongOrNull() ?: 0L) > System.currentTimeMillis()) return null
+            return PeopleReview(first, second)
         }
-        Reconciliation()
-      } }
+        pending()?.let { return@withContext it }
+        // This is a read-only comparison of stored features, never inference or a cloud download.
+        reconcile(account, chat, visible, offerReview = true) {
+            vault.provider.auth.value.accountId == account && vault.destination.value?.id == chat
+        }
+        pending()
+    }
+
+    /** Independent of new-photo inference; a durable cursor covers every group, not a fixed prefix. */
+    suspend fun consolidate(account: Long, chat: Long, current: () -> Boolean): Boolean = analysisGate.withLock {
+        reconcile(account, chat, null, offerReview = false, current)
+    }
+
+    private suspend fun reconcile(account: Long, chat: Long, visible: Set<String>?, offerReview: Boolean, current: () -> Boolean): Boolean =
+      withContext(analysisDispatcher) {
+        InteractiveWorkBudget.shared.awaitIdle()
+        if (!current() || (!offerReview && !active(account, chat))) return@withContext false
+        val version = gate.version()
+        val hidden = dao.binnedMedia(account).flatMap { listOfNotNull(it.mediaKey, it.deviceUri, it.cloudKey) }.toSet()
+        val all = dao.observeFaces(account, chat).first().filter { it.mediaKey !in hidden }
+        val people = dao.observePeople(account, chat).first().associateBy { it.id }
+        val rejected = dao.observeMetadataPrefix(rejectionPrefix(account, chat)).first()
+            .map { it.key.removePrefix(rejectionPrefix(account, chat)) }.toSet()
+        val grouped = all.groupBy { it.personId }.filterKeys { it in people }
+        val ids = grouped.keys.sorted()
+        if (ids.isEmpty()) return@withContext false
+        val cursor = if (offerReview) "" else dao.metadata(cursorKey(account, chat))?.value.orEmpty()
+        val anchors = PeoplePolicy.groupWindow(if (visible == null) ids else ids.filter { id -> grouped.getValue(id).any { it.mediaKey in visible } }, cursor)
+        val samples = mutableMapOf<String, List<FaceSampleEntity>>()
+        val evidence = grouped.map { (id, faces) ->
+            InteractiveWorkBudget.shared.awaitIdle()
+            currentCoroutineContext().ensureActive()
+            val available = if (visible != null && faces.any { it.mediaKey in visible }) faces.filter { it.mediaKey in visible } else faces
+            val ordered = available.sortedWith(compareByDescending<FaceSampleEntity> { it.width * it.height }.thenBy { it.id })
+            val vectors = ordered.map { cipher.decrypt(it.features) }
+            val chosen = PeoplePolicy.diverseSamples(vectors)
+            samples[id] = chosen.map { ordered[it] }
+            FaceGroupEvidence(id, people.getValue(id).name, chosen.map { vectors[it] })
+        }
+        val cooccurring = all.groupBy { it.mediaKey }.values.flatMap { faces -> faces.flatMap { a ->
+            faces.filter { it.personId != a.personId }.map { b -> PeoplePolicy.pair(a.personId, b.personId) }
+        } }.toSet()
+        val job = currentCoroutineContext()
+        val deferred = dao.observeMetadataPrefix(deferredPrefix(account, chat)).first()
+            .filter { (it.value.toLongOrNull() ?: 0L) > System.currentTimeMillis() }
+            .mapTo(hashSetOf()) { it.key.removePrefix(deferredPrefix(account, chat)) }
+        val decision = FaceGroupPolicy.decide(evidence, rejected + cooccurring, anchors.toSet(), deferred) { job.ensureActive() }
+        InteractiveWorkBudget.shared.awaitIdle()
+        if (!current()) return@withContext false
+        val automatic = decision.merge
+        if (automatic != null && !offerReview) {
+            val a = people.getValue(automatic.a); val b = people.getValue(automatic.b)
+            val target = PeoplePolicy.order(listOf(a, b), { it.name }, { grouped[it.id].orEmpty().map { face -> face.mediaKey }.distinct().size }, { it.id }).first()
+            val source = if (target.id == a.id) b else a
+            gate.commit(version) {
+                check(current() && active(account, chat))
+                database.withTransaction { mergeStored(account, chat, source.id, target.id) }
+            }
+            return@withContext true
+        }
+        val candidate = decision.review
+        if (offerReview && candidate == null) return@withContext false
+        val first = candidate?.let { samples.getValue(it.a)[it.firstSample] }
+        val second = candidate?.let { samples.getValue(it.b)[it.secondSample] }
+        val more = anchors.lastOrNull() != ids.lastOrNull()
+        val committed = gate.check(version) {
+            if (!current() || (!offerReview && !active(account, chat))) return@check
+            database.withTransaction {
+                if (!offerReview) dao.metadata(AppMetadataEntity(cursorKey(account, chat), if (more) anchors.last() else ""))
+                if (first != null && second != null && (visible == null || (first.mediaKey in visible && second.mediaKey in visible))) {
+                    val old = dao.metadata(reviewKey(account, chat))?.value?.split(":").orEmpty()
+                    val a = old.getOrNull(0)?.let { dao.faceSample(account, chat, it) }
+                    val b = old.getOrNull(1)?.let { dao.faceSample(account, chat, it) }
+                    val oldPair = if (a != null && b != null) PeoplePolicy.pair(a.personId, b.personId) else null
+                    if (a == null || b == null || a.personId == b.personId || oldPair in rejected || oldPair in cooccurring || oldPair in deferred ||
+                        (visible != null && (a.mediaKey !in visible || b.mediaKey !in visible)))
+                        dao.metadata(AppMetadataEntity(reviewKey(account, chat), "${first.id}:${second.id}"))
+                }
+            }
+        }
+        !committed || (!offerReview && more)
+      }
+
+    suspend fun answerReview(account: Long, chat: Long, review: PeopleReview, same: Boolean) = gate.withLock {
+        withContext(Dispatchers.IO) { database.withTransaction {
+            val first = dao.faceSample(account, chat, review.first.id)
+            val second = dao.faceSample(account, chat, review.second.id)
+            if (first != null && second != null && first.personId != second.personId) {
+                if (same) mergeStored(account, chat, second.personId, first.personId)
+                else dao.metadata(AppMetadataEntity(rejectionPrefix(account, chat) + PeoplePolicy.pair(first.personId, second.personId), "1"))
+            }
+            if (dao.metadata(reviewKey(account, chat))?.value == "${review.first.id}:${review.second.id}") dao.deleteMetadata(reviewKey(account, chat))
+        } }
+    }
+
+    suspend fun deferReview(account: Long, chat: Long, review: PeopleReview) = gate.withLock {
+        withContext(Dispatchers.IO) { database.withTransaction {
+            val a = dao.faceSample(account, chat, review.first.id); val b = dao.faceSample(account, chat, review.second.id)
+            if (a != null && b != null && a.personId != b.personId)
+                dao.metadata(AppMetadataEntity(deferredPrefix(account, chat) + PeoplePolicy.pair(a.personId, b.personId),
+                    (System.currentTimeMillis() + FaceGroupPolicy.REVIEW_INTERVAL_MS).toString()))
+            dao.deleteMetadata(reviewKey(account, chat))
+        } }
+    }
 
     suspend fun reject(account: Long, chat: Long, a: String, b: String) = gate.withLock { withContext(Dispatchers.IO) {
         val ids = dao.observePeople(account, chat).first().map { it.id }.toSet()
@@ -364,7 +451,7 @@ class PeopleRepository @Inject constructor(@param:ApplicationContext private val
 
     suspend fun rename(account: Long, chat: Long, id: String, name: String) = gate.withLock { withContext(Dispatchers.IO) {
         require(name.trim().length <= 80 && name.none(Char::isISOControl)) { "Use a name up to 80 characters." }
-        dao.namePerson(account, chat, id, name.trim())
+        dao.namePerson(account, chat, resolvePerson(account, chat, id), name.trim())
     } }
     suspend fun separate(account: Long, chat: Long, face: String) = gate.withLock { withContext(Dispatchers.IO) {
         database.withTransaction {
@@ -375,8 +462,21 @@ class PeopleRepository @Inject constructor(@param:ApplicationContext private val
         }
     } }
     suspend fun merge(account: Long, chat: Long, source: String, target: String) = gate.withLock { withContext(Dispatchers.IO) {
-        database.withTransaction { mergeStored(account, chat, source, target) }
+        database.withTransaction {
+            val from = resolvePerson(account, chat, source); val to = resolvePerson(account, chat, target)
+            if (from != to) mergeStored(account, chat, from, to)
+        }
     } }
+
+    private suspend fun resolvePerson(account: Long, chat: Long, id: String): String {
+        var current = id
+        val visited = mutableSetOf<String>()
+        while (visited.add(current)) {
+            current = dao.metadata(aliasPrefix(account, chat) + current)?.value ?: break
+        }
+        require(dao.observePeople(account, chat).first().any { it.id == current }) { "This group changed. Reopen People and try again." }
+        return current
+    }
 
     private suspend fun mergeStored(account: Long, chat: Long, source: String, target: String) {
         val people = dao.observePeople(account, chat).first()
@@ -394,11 +494,13 @@ class PeopleRepository @Inject constructor(@param:ApplicationContext private val
         if (people.first { it.id == target }.name.isBlank())
             dao.namePerson(account, chat, target, people.first { it.id == source }.name)
         dao.reassignPerson(account, chat, source, target)
+        dao.metadata(AppMetadataEntity(aliasPrefix(account, chat) + source, target))
         dao.deleteEmptyPeople(account, chat)
     }
     suspend fun forget(account: Long, chat: Long) = gate.withLock { withContext(Dispatchers.IO) {
         database.withTransaction { dao.forgetPeople(account, chat); dao.metadata(AppMetadataEntity(setting(account, chat), "0")); dao.deleteMetadata(reviewKey(account, chat));
-            for (prefix in listOf(rejectionPrefix(account, chat), retryPrefix(account, chat), coverPrefix(account, chat)))
+            dao.deleteMetadata(cursorKey(account, chat)); dao.deleteMetadata("people_last_review_${account}_$chat")
+            for (prefix in listOf(rejectionPrefix(account, chat), retryPrefix(account, chat), coverPrefix(account, chat), aliasPrefix(account, chat), deferredPrefix(account, chat)))
                 dao.observeMetadataPrefix(prefix).first().forEach { dao.deleteMetadata(it.key) }
         }
         previews.forget(account, chat)

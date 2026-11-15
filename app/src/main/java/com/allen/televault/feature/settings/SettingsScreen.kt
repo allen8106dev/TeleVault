@@ -8,6 +8,7 @@ import androidx.compose.animation.*
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.grid.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -80,7 +81,9 @@ internal fun SettingsScreen(
         Triple("Storage", Icons.Default.Storage, "Local cache and space"),
         Triple("About", Icons.Default.Info, "Version, privacy, and licenses"),
     )
-    LazyColumn(contentPadding = PaddingValues(bottom = 28.dp)) {
+    val pageScroll = rememberLazyListState()
+    com.allen.televault.core.common.TrackScrolling(pageScroll)
+    LazyColumn(state = pageScroll, contentPadding = PaddingValues(bottom = 28.dp)) {
         if (prefs.setupPending) item {
             Surface(Modifier.fillMaxWidth().padding(16.dp), shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.primaryContainer) {
                 Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -189,7 +192,7 @@ internal fun SettingsScreen(
                         )
                     }
                     item { Text("Cache limit", Modifier.padding(start = 20.dp, top = 8.dp), style = MaterialTheme.typography.titleSmall) }
-                    item { Row(Modifier.padding(horizontal = 20.dp).horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    item { Row(Modifier.padding(horizontal = 20.dp).horizontalScroll(com.allen.televault.core.common.rememberTrackedScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         listOf(64, 128).forEach { mb -> FilterChip(prefs.cacheMb == mb, onClick = { vm.cacheLimit(mb) }, label = { Text("$mb MB") }, enabled = !busy) }
                     } }
                     item { Text("This is local device cache usage. It does not measure your Telegram cloud library.", Modifier.padding(horizontal = 20.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
@@ -218,7 +221,7 @@ internal fun SettingsScreen(
         confirmButton = { TextButton(onClick = { create = false; vm.createDestination() }) { Text("Create channel") } }, dismissButton = { TextButton(onClick = { create = false }) { Text("Cancel") } })
     if (logout) AlertDialog(onDismissRequest = { logout = false }, title = { Text("Sign out of Telegram?") }, text = { Text("Active transfers will stop. Cloud files stay in your private channel. Reconnect the same account to access them again.") },
         confirmButton = { TextButton(onClick = { logout = false; vm.logout() }) { Text("Sign out") } }, dismissButton = { TextButton(onClick = { logout = false }) { Text("Stay connected") } })
-    info?.let { text -> AlertDialog(onDismissRequest = { info = null }, title = { Text("About TeleVault") }, text = { Text(text, Modifier.verticalScroll(rememberScrollState())) }, confirmButton = { TextButton(onClick = { info = null }) { Text("Done") } }) }
+    info?.let { text -> AlertDialog(onDismissRequest = { info = null }, title = { Text("About TeleVault") }, text = { Text(text, Modifier.verticalScroll(com.allen.televault.core.common.rememberTrackedScrollState())) }, confirmButton = { TextButton(onClick = { info = null }) { Text("Done") } }) }
 }
 
 @Composable

@@ -23,20 +23,26 @@ import org.junit.Test
 class NavigationTest {
     @get:Rule val compose = createAndroidComposeRule<MainActivity>()
     @Test fun primaryNavigationWorksWithoutTelegramCredentials() {
-        compose.waitUntil(15_000) { compose.onAllNodesWithText("Skip").fetchSemanticsNodes().isNotEmpty() || compose.onAllNodesWithTag("nav_photos").fetchSemanticsNodes().isNotEmpty() }
+        compose.waitUntil(15_000) { compose.onAllNodesWithText("Skip").fetchSemanticsNodes().isNotEmpty() || compose.onAllNodesWithTag("hamburger_button").fetchSemanticsNodes().isNotEmpty() }
         if (compose.onAllNodesWithText("Skip").fetchSemanticsNodes().isNotEmpty()) compose.onNodeWithText("Skip").performClick()
-        compose.waitUntil(15_000) { compose.onAllNodesWithTag("nav_photos").fetchSemanticsNodes().isNotEmpty() }
+        compose.waitUntil(15_000) { compose.onAllNodesWithTag("hamburger_button").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("hamburger_button").performClick()
         compose.onNodeWithTag("nav_photos").performClick()
         compose.onNodeWithText("Search names, dates, or years").assertIsDisplayed()
         // Revisit the start tab after Settings has a saved back stack. It must not restore Settings.
+        compose.onNodeWithTag("hamburger_button").performClick()
         compose.onNodeWithTag("nav_settings").performClick()
+        compose.onNodeWithTag("hamburger_button").performClick()
         compose.onNodeWithTag("nav_photos").performClick()
         compose.onNodeWithText("Search names, dates, or years").assertIsDisplayed()
+        compose.onNodeWithTag("hamburger_button").performClick()
         compose.onNodeWithTag("nav_files").performClick()
         compose.waitUntil(5_000) { compose.onAllNodesWithText("A home for every file").fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithText("A home for every file").assertIsDisplayed()
+        compose.onNodeWithTag("hamburger_button").performClick()
         compose.onNodeWithTag("nav_backup").performClick()
         compose.onNodeWithText("Automatic backup is off").assertIsDisplayed()
+        compose.onNodeWithTag("hamburger_button").performClick()
         compose.onNodeWithTag("nav_settings").performClick()
         compose.onNodeWithText("Connect your Telegram").assertIsDisplayed()
     }
@@ -61,7 +67,7 @@ class NavigationTest {
         compose.onNodeWithText("trip.jpg").performClick()
         compose.onNodeWithContentDescription("Close photo").performClick()
         compose.onNodeWithText("trip.jpg").assertIsDisplayed()
-        compose.onNodeWithText("Trips").assertIsDisplayed()
+        compose.onAllNodesWithText("Trips").onFirst().assertIsDisplayed()
     }
 
     @Test fun videoSurfaceIsAttachedWhilePreparationOverlayIsVisible() {
@@ -70,7 +76,9 @@ class NavigationTest {
         }
 
         compose.onNodeWithTag("shared-video-player").assertExists()
-        compose.onNodeWithText("Preparing local video playback...").assertIsDisplayed()
+        compose.onNodeWithTag("video-loading-overlay").assertIsDisplayed()
+        compose.onNodeWithTag("media-loading-preview").assertIsDisplayed()
+        compose.onNodeWithText("Preparing local video playback...").assertDoesNotExist()
     }
 
     @Test fun preparedVideoRemovesPreparationOverlayAndKeepsPlayerSurface() {
@@ -79,6 +87,7 @@ class NavigationTest {
         }
 
         compose.onNodeWithTag("shared-video-player").assertExists()
+        compose.onNodeWithTag("video-loading-overlay").assertDoesNotExist()
         compose.onNodeWithText("Preparing local video playback...").assertDoesNotExist()
     }
 

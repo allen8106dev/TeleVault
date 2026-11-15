@@ -3,8 +3,10 @@ package com.allen.televault.feature.photos
 import com.allen.televault.data.local.CloudFileEntity
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 
@@ -18,7 +20,6 @@ class PhotosThumbnailState(
 
     private val states = mutableMapOf<String, MutableStateFlow<UiState>>()
     private val jobs = mutableMapOf<String, Job>()
-    private val fallbackJobs = mutableSetOf<String>()
     private val windows = mutableMapOf<String, Pair<List<CloudFileEntity>, Set<String>>>()
 
     fun state(key: String): MutableStateFlow<UiState> = synchronized(states) {
@@ -28,56 +29,72 @@ class PhotosThumbnailState(
     fun window(files: List<CloudFileEntity>, visibleKeys: Set<String> = emptySet()) = window("photos", files, visibleKeys)
 
     fun window(consumer: String, files: List<CloudFileEntity>, visibleKeys: Set<String> = emptySet()) {
+        val previousKeys = windows.values.flatMap { it.first }.map { it.key }.toSet()
         if (files.isEmpty()) windows.remove(consumer)
         else windows[consumer] = files.distinctBy { it.key } to visibleKeys
         val wanted = windows.values.flatMap { it.first }.associateBy { it.key }
         val visible = windows.values.flatMap { it.second }.toSet()
-        jobs.keys.filter { it !in wanted }.forEach { key -> jobs.remove(key)?.cancel(); fallbackJobs.remove(key) }
-        synchronized(states) { states.keys.retainAll(wanted.keys) }
-        wanted.forEach { (key, file) ->
-            val allowFallback = key in visible
-            if (key in jobs && allowFallback != (key in fallbackJobs)) {
-                jobs.remove(key)?.cancel()
-                fallbackJobs.remove(key)
+        jobs.keys.filter { it !in wanted }.forEach { key -> jobs.remove(key)?.cancel() }
+        // Composed/prefetched tiles can still hold these flows after leaving the request
+        // window. Replacing them strands those tiles on a flow that never receives results.
+        // Keep the lightweight flow identities until the account/destination is reset.
+        synchronized(states) {
+            (previousKeys - wanted.keys).forEach { key ->
+                states[key]?.let { flow ->
+                    if (flow.subscriptionCount.value == 0) flow.value = UiState()
+                }
             }
+        }
+        // Visible requests take the available loader slots before speculative neighbors.
+        wanted.entries.sortedByDescending { it.key in visible }.forEach { (key, file) ->
+            val allowFallback = key in visible
             val current = state(key).value
-            if (current.path != null || key in jobs || current.error != null) return@forEach
+            // Re-entering a window revalidates the disk cache off the UI thread: an older
+            // retained flow may reference a thumbnail evicted by the bounded file cache.
+            if ((current.path != null && key in previousKeys) || key in jobs || current.error != null) return@forEach
             queue(file, allowFallback)
         }
     }
 
     private fun queue(file: CloudFileEntity, allowFallback: Boolean) {
         val key = file.key
-        if (allowFallback) fallbackJobs.add(key) else fallbackJobs.remove(key)
-        val job = scope.launch {
+        val target = state(key)
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            var promote = false
             try {
                 val path = loadThumbnail(file, allowFallback)
-                if (path != null) state(key).value = UiState(path = path.path)
+                currentCoroutineContext().ensureActive()
+                if (path != null) target.value = UiState(path = path.path)
+                else {
+                    target.value = UiState()
+                    promote = !allowFallback
+                }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                state(key).value = UiState(error = describeError(error))
+                target.value = UiState(error = describeError(error))
             } finally {
                 if (jobs[key] == currentCoroutineContext()[Job]) {
                     jobs.remove(key)
-                    fallbackJobs.remove(key)
+                    // A preload may have become visible during retrieval. Finish the native
+                    // thumbnail first; only retry with full fallback if it produced no preview.
+                    if (promote && windows.values.any { key in it.second }) queue(file, true)
                 }
             }
         }
         jobs[key] = job
+        job.start()
     }
 
     fun retry(file: CloudFileEntity) {
         state(file.key).value = UiState()
         jobs.remove(file.key)?.cancel()
-        fallbackJobs.remove(file.key)
         queue(file, allowFallback = true)
     }
 
     fun cancelAndReset() {
         jobs.values.forEach(Job::cancel)
         jobs.clear()
-        fallbackJobs.clear()
         synchronized(states) {
             states.values.forEach { it.value = UiState() }
             states.clear()

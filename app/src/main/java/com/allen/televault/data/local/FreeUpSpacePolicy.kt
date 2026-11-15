@@ -4,6 +4,21 @@ import com.allen.televault.domain.model.DevicePhoto
 
 /** Pure, fail-closed checks shared by the review flow and its regression tests. */
 object FreeUpSpacePolicy {
+    /** Button eligibility uses persisted evidence; deletion still needs fresh hash/live checks. */
+    fun canOffer(photo: DevicePhoto?, file: CloudFileEntity?, account: Long, chat: Long,
+        upload: GalleryTransferRecord?, backupCloudKey: String?, unresolved: Boolean): Boolean {
+        if (photo == null || file == null || upload == null || unresolved || account == 0L || chat == 0L) return false
+        val transfer = upload.transfer
+        return GalleryLocalCopyPolicy.isDeviceMediaUri(photo.uri) && photo.size > 0 &&
+            file.accountId == account && file.chatId == chat && file.size == photo.size &&
+            file.mimeType == photo.mimeType && isSha256(file.sha256) && backupCloudKey == file.key &&
+            transfer.accountId == account && transfer.chatId == chat && transfer.direction == "UPLOAD" &&
+            transfer.state == "COMPLETED" && transfer.cloudKey == file.key && transfer.totalBytes == photo.size &&
+            transfer.mimeType == photo.mimeType && transfer.sha256.equals(file.sha256, true) &&
+            (transfer.sourceUri != photo.uri || photo.modifiedAt <= transfer.createdAt + 1_000L) &&
+            uploadSourceVersionMatches(photo, transfer.sourceUri,
+                upload.candidateSize, upload.candidateModifiedAt, upload.candidateGeneration)
+    }
     enum class SkipReason(val userLabel: String) {
         LOCAL_CHANGED("Local item changed during scan"),
         LOCAL_IDENTITY_UNAVAILABLE("Local item no longer resolves"),

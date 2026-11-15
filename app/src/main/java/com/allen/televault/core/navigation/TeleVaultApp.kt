@@ -134,7 +134,7 @@ fun TeleVaultApp(vm: VaultViewModel, prefs: Preferences) {
                 }
                 HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
                 drawerTabs.forEach { tab ->
-                    NavigationDrawerItem(label = { Text(tab.label, style = MaterialTheme.typography.labelLarge) }, selected = route == tab.route, onClick = { navigateDrawer(tab.route) }, icon = { Icon(tab.icon, contentDescription = tab.label) }, modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp))
+                    NavigationDrawerItem(label = { Text(tab.label, style = MaterialTheme.typography.labelLarge) }, selected = route == tab.route, onClick = { navigateDrawer(tab.route) }, icon = { Icon(tab.icon, contentDescription = null) }, modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp).testTag("nav_${tab.route}"))
                 }
                 Spacer(Modifier.height(16.dp))
             }
@@ -179,19 +179,6 @@ fun TeleVaultApp(vm: VaultViewModel, prefs: Preferences) {
                     actions = { AccountProfileButton(accountInfo = accountInfo, onClick = { showAccountPanel = true }, modifier = Modifier.padding(end = 8.dp)) }
                 )
             },
-            bottomBar = {
-                NavigationBar {
-                    drawerTabs.forEach { tab ->
-                        NavigationBarItem(
-                            modifier = Modifier.testTag("nav_${tab.route}"),
-                            selected = route == tab.route,
-                            onClick = { navigateDrawer(tab.route) },
-                            icon = { Icon(tab.icon, null) },
-                            label = { Text(tab.label) },
-                        )
-                    }
-                }
-            },
             floatingActionButton = {
                 if (route == "files") ExtendedFloatingActionButton(onClick = { if (uploadAllowed()) documents.launch(arrayOf("*/*")) }, icon = { Icon(Icons.Default.Add, null) }, text = { Text("Upload files") })
             },
@@ -230,14 +217,19 @@ fun TeleVaultApp(vm: VaultViewModel, prefs: Preferences) {
         }
         detail?.let { file ->
             val current = files.firstOrNull { it.key == file.key } ?: file
-            AlertDialog(onDismissRequest = { detail = null }, icon = { Icon(fileIcon(current.mimeType), null) }, title = { Text(current.name, maxLines = 3, overflow = TextOverflow.Ellipsis) }, text = { Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            var showVerification by remember(file.key) { mutableStateOf(false) }
+            AlertDialog(onDismissRequest = { detail = null }, icon = { Icon(fileIcon(current.mimeType), null) }, title = { Text(current.name, maxLines = 3, overflow = TextOverflow.Ellipsis) }, text = { Column(Modifier.verticalScroll(com.allen.televault.core.common.rememberTrackedScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text("${humanSize(current.size)} \u00b7 ${current.mimeType}")
-                Text("Stored ${date(current.uploadedAt)}\nPrivate Telegram channel \u00b7 message ${current.messageId}", style = MaterialTheme.typography.bodySmall)
+                Text("Stored ${date(current.uploadedAt)}", style = MaterialTheme.typography.bodySmall)
                 Text(if (current.folder.isBlank()) "My Drive" else current.folder, style = MaterialTheme.typography.bodySmall)
-                Text("SHA-256\n${current.sha256 ?: "Unavailable"}", style = MaterialTheme.typography.labelSmall)
-                Button(onClick = { vm.download(current) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Icon(Icons.Default.Download, null); Spacer(Modifier.width(8.dp)); Text("Download & verify") }
-                if (current.localPath != null) OutlinedButton(onClick = { vm.open(current) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Icon(Icons.AutoMirrored.Filled.OpenInNew, null); Spacer(Modifier.width(8.dp)); Text("Open verified file") }
-                if (current.localPath != null) OutlinedButton(onClick = { saving = current; export.launch(current.name); detail = null }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Save a verified copy\u2026") }
+                Button(onClick = { vm.download(current) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Icon(Icons.Default.Download, null); Spacer(Modifier.width(8.dp)); Text("Download") }
+                if (current.localPath != null) OutlinedButton(onClick = { vm.open(current) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Icon(Icons.AutoMirrored.Filled.OpenInNew, null); Spacer(Modifier.width(8.dp)); Text("Open") }
+                if (current.localPath != null) OutlinedButton(onClick = { saving = current; export.launch(current.name); detail = null }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Save a copy\u2026") }
+                TextButton(onClick = { showVerification = !showVerification }) { Text(if (showVerification) "Hide verification details" else "Verification details") }
+                if (showVerification) {
+                    Text("Downloads are checked against the original size and SHA-256 before opening or sharing.", style = MaterialTheme.typography.bodySmall)
+                    Text("Message ${current.messageId}\nSHA-256\n${current.sha256 ?: "Unavailable"}", style = MaterialTheme.typography.labelSmall)
+                }
             } }, confirmButton = { TextButton(onClick = { detail = null }) { Text("Done") } })
         }
         DriveMediaViewerLayer(driveViewerFile, files, vm, onDismiss = { driveViewerFile = null }, onDownload = { selected -> driveViewerFile = null; detail = selected })

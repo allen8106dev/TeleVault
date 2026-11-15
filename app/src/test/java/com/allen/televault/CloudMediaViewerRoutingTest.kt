@@ -3,7 +3,8 @@ package com.allen.televault
 import com.allen.televault.data.local.CloudFileEntity
 import com.allen.televault.feature.home.MediaViewPhase
 import com.allen.televault.feature.home.MediaViewState
-import com.allen.televault.feature.home.mediaViewProgressText
+import com.allen.televault.feature.home.forViewer
+import com.allen.televault.feature.home.readyPathFor
 import com.allen.televault.feature.home.supportsInAppMediaViewer
 import com.allen.televault.feature.files.onDriveFileSelected
 import org.junit.Assert.*
@@ -54,11 +55,22 @@ class CloudMediaViewerRoutingTest {
         assertFalse("recording.mp4 should not route to document details", openedDoc)
     }
 
-    @Test fun viewerExplainsPreparationDownloadAndIntegrityVerification() {
-        assertEquals("Preparing video for local playback...",
-            mediaViewProgressText(true, MediaViewState(phase = MediaViewPhase.PREPARING)))
-        assertTrue(mediaViewProgressText(true, MediaViewState(bytes = 512, total = 1024,
-            phase = MediaViewPhase.DOWNLOADING)).contains("Downloading video"))
-        assertTrue(mediaViewProgressText(false, MediaViewState(phase = MediaViewPhase.VERIFYING)).contains("SHA-256"))
+    @Test fun byteTicksDoNotChangeViewerRenderingButVerificationAndErrorsDo() {
+        val state = MediaViewState(key = "item", bytes = 512, total = 1024, phase = MediaViewPhase.DOWNLOADING)
+        assertEquals(state.forViewer(), state.copy(bytes = 900).forViewer())
+        assertEquals(0L, state.forViewer().bytes)
+        assertEquals(0L, state.forViewer().total)
+        assertNotEquals(state.forViewer(), state.copy(phase = MediaViewPhase.VERIFYING).forViewer())
+        assertEquals("retry", state.copy(error = "retry").forViewer().error)
+    }
+
+    @Test fun originalsAreUsableOnlyAfterVerificationForTheExactCurrentItem() {
+        val state = MediaViewState(key = "item", path = "/verified/media", phase = MediaViewPhase.VERIFYING)
+        assertNull(state.readyPathFor("item"))
+        assertNull(state.copy(phase = MediaViewPhase.READY).readyPathFor("other"))
+        assertNull(state.copy(phase = MediaViewPhase.READY).readyPathFor(null))
+        assertNull(state.copy(path = " ", phase = MediaViewPhase.READY).readyPathFor("item"))
+        assertNull(state.copy(error = "failed", phase = MediaViewPhase.READY).readyPathFor("item"))
+        assertEquals("/verified/media", state.copy(phase = MediaViewPhase.READY).readyPathFor("item"))
     }
 }

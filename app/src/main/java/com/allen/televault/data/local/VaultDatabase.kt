@@ -117,14 +117,28 @@ data class BinnedMediaEntity(
 
 @Dao
 interface VaultDao {
+    // Picker reads are scoped and exclude the Bin in SQL, including device/cloud aliases.
+    @Query("""SELECT * FROM cloud_files AS f WHERE f.accountId = :account AND f.chatId = :chat
+        AND f.messageId > 0 AND f.size >= 0 AND LENGTH(f.sha256) = 64
+        AND (:photos = 0 OR f.mimeType LIKE 'image/%' OR f.mimeType LIKE 'video/%')
+        AND (:query = '' OR INSTR(LOWER(f.name), LOWER(:query)) > 0)
+        AND NOT EXISTS (SELECT 1 FROM binned_media AS b WHERE b.accountId = :account AND b.chatId = :chat
+            AND (b.cloudKey = f.`key` OR b.mediaKey = f.`key` OR b.mediaKey = 'cloud:' || f.`key`))
+        ORDER BY f.createdAt DESC, f.messageId DESC LIMIT :limit OFFSET :offset""")
+    suspend fun pickerFiles(account: Long, chat: Long, photos: Boolean, query: String, limit: Int, offset: Int): List<CloudFileEntity>
+
     @Query("SELECT * FROM people WHERE accountId = :account AND chatId = :chat ORDER BY name, id")
     fun observePeople(account: Long, chat: Long): Flow<List<PersonEntity>>
     @Query("SELECT * FROM face_samples WHERE accountId = :account AND chatId = :chat")
     fun observeFaces(account: Long, chat: Long): Flow<List<FaceSampleEntity>>
+    @Query("SELECT id, personId FROM face_samples WHERE accountId = :account AND chatId = :chat")
+    fun observePeopleMembership(account: Long, chat: Long): Flow<List<PeopleMembership>>
     @Query("SELECT * FROM face_scans WHERE accountId = :account AND chatId = :chat")
     suspend fun faceScans(account: Long, chat: Long): List<FaceScanEntity>
     @Query("SELECT * FROM face_scans WHERE accountId = :account AND chatId = :chat AND mediaKey = :mediaKey")
     suspend fun faceScan(account: Long, chat: Long, mediaKey: String): FaceScanEntity?
+    @Query("SELECT * FROM face_scans WHERE accountId = :account AND chatId = :chat AND signature = :signature LIMIT 1")
+    suspend fun faceScanWithSignature(account: Long, chat: Long, signature: String): FaceScanEntity?
     @Query("SELECT * FROM face_samples WHERE accountId = :account AND chatId = :chat AND id = :id")
     suspend fun faceSample(account: Long, chat: Long, id: String): FaceSampleEntity?
     @Insert(onConflict = OnConflictStrategy.IGNORE) suspend fun insertPeople(people: List<PersonEntity>)

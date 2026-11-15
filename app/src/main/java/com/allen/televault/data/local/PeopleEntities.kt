@@ -2,6 +2,9 @@ package com.allen.televault.data.local
 
 import androidx.room.*
 
+/** Lightweight change observation: background scheduling never needs encrypted feature blobs. */
+data class PeopleMembership(val id: String, val personId: String)
+
 @Entity(tableName = "people", indices = [Index(value = ["accountId", "chatId"])])
 data class PersonEntity(@PrimaryKey val id: String, val accountId: Long, val chatId: Long, val name: String = "")
 

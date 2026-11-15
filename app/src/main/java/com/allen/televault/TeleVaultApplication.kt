@@ -10,6 +10,7 @@ import androidx.work.WorkManager
 import coil3.ImageLoader
 import coil3.SingletonImageLoader
 import coil3.video.VideoFrameDecoder
+import com.allen.televault.data.local.DeviceGridThumbnail
 import com.allen.televault.domain.repository.CloudStorageProvider
 import dagger.hilt.android.HiltAndroidApp
 import javax.inject.Inject
@@ -38,5 +39,11 @@ class TeleVaultApplication : Application(), SingletonImageLoader.Factory {
         )
     }
     override fun newImageLoader(context: Context): ImageLoader = ImageLoader.Builder(context)
-        .components { add(VideoFrameDecoder.Factory()) }.build()
+        .components {
+            add(VideoFrameDecoder.Factory())
+            if (android.os.Build.VERSION.SDK_INT >= 28) add(coil3.gif.AnimatedImageDecoder.Factory())
+            else add(coil3.gif.GifDecoder.Factory())
+            add(DeviceGridThumbnail.CacheKey())
+            add(DeviceGridThumbnail.Factory())
+        }.build()
 }

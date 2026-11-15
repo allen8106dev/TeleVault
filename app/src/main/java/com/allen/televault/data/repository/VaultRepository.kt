@@ -82,6 +82,44 @@ private val media: DeviceMediaRepository,) {
     }
     suspend fun viewMedia(file: CloudFileEntity, progress: (Long) -> Unit, verifying: () -> Unit = {}, ready: suspend (File) -> Unit) =
     cloudMedia.viewMedia(file, progress, verifying, ready)
+    /** External readers receive a descriptor only after the original passes full verification. */
+    suspend fun pickerMedia(file: CloudFileEntity, ready: suspend (File) -> Unit) = withContext(Dispatchers.IO) {
+        preparePeopleDestination(file.accountId, file.chatId)
+        suspend fun checkSelected() {
+            check(provider.currentAccountId() == file.accountId && preferences.destination(file.accountId) == file.chatId)
+            val current = dao.file(file.key)
+            check(current?.accountId == file.accountId && current.chatId == file.chatId &&
+                current.messageId == file.messageId && current.sha256 == file.sha256 && current.size == file.size)
+            check(dao.binnedMedia(file.accountId).none { it.chatId == file.chatId &&
+                (it.cloudKey == file.key || it.mediaKey == file.key || it.mediaKey == "cloud:${file.key}") })
+        }
+        checkSelected()
+        suspend fun handOver(verified: File) {
+            currentCoroutineContext().ensureActive(); checkSelected(); ready(verified)
+        }
+        val cached = mediaCache.useIfPresent(file.model(), preferences.values.first().cacheMb * 1024L * 1024) {
+            handOver(it); true
+        } ?: false
+        if (!cached) operationGate.withPermit {
+            checkSelected()
+            val retained = verifiedRetainedDownload(file, dao.file(file.key)?.localPath)
+            // Open under the operation gate so Telegram-cache cleanup cannot race verification/open.
+            // A seekable descriptor keeps the inode alive after the gate/lease ends, even if unlinked.
+            val source = retained ?: try { provider.download(file.model()) {} }
+            catch (error: CloudOperationException) {
+                if (error.rateLimited) persistCooldown(file.accountId, error.retryAfterSeconds)
+                throw error
+            }
+            check(VerifiedMediaCache.valid(source, file.model())) { "File verification failed." }
+            handOver(source)
+        }
+    }
+    suspend fun pickerThumbnail(file: CloudFileEntity): File? = withContext(Dispatchers.IO) {
+        preparePeopleDestination(file.accountId, file.chatId)
+        thumbnail(file, allowFullFallback = false).also {
+            check(provider.currentAccountId() == file.accountId && preferences.destination(file.accountId) == file.chatId)
+        }
+    }
     /** Local bytes only: opening People must never start an original download. */
     suspend fun cachedPeopleMedia(file: CloudFileEntity, ready: suspend (File) -> Unit): Boolean = withContext(Dispatchers.IO) {
         check(provider.currentAccountId() == file.accountId && destination.value?.id == file.chatId)
@@ -822,6 +860,22 @@ private val media: DeviceMediaRepository,) {
             ttlSeconds = TelegramCacheCleanupPolicy.TTL_SECONDS,
             immunityDelaySeconds = TelegramCacheCleanupPolicy.IMMUNITY_SECONDS,
         )
+    }
+
+    /** Read-only button availability, without hashing originals or issuing Telegram requests. */
+    suspend fun canOfferFreeUpSpace(photo: DevicePhoto, expected: CloudFileEntity): Boolean = withContext(Dispatchers.IO) {
+        val account = provider.currentAccountId()
+        if (account != expected.accountId || destination.value?.id != expected.chatId ||
+            preferences.destination(account) != expected.chatId) return@withContext false
+        val current = dao.file(expected.key) ?: return@withContext false
+        if (FreeUpSpacePolicy.refreshedReference(expected, current.model()) == null) return@withContext false
+        val hash = current.sha256?.lowercase() ?: return@withContext false
+        val upload = dao.completedUploadForFreeUpSpace(account, current.chatId, photo.uri, current.key, hash, photo.size)
+            ?: dao.completedUploadEvidenceForCloudFile(account, current.chatId, current.key, hash, photo.size)
+        val backup = dao.backupRecord(account, current.chatId, hash)
+        FreeUpSpacePolicy.canOffer(photo, current, account, current.chatId, upload, backup?.cloudKey,
+            dao.hasUnresolvedUpload(account, current.chatId, photo.uri)) &&
+            provider.currentAccountId() == account && destination.value?.id == current.chatId
     }
 
     /** Rechecks the completed source upload evidence and current Telegram message identity. */

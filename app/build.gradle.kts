@@ -24,8 +24,8 @@ android {
         // Match the existing verified TDLib binaries; optional ML must not add unsupported ABIs.
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
         targetSdk = 37
-        versionCode = 12
-        versionName = "2.1"
+        versionCode = 13
+        versionName = "2.2"
         buildConfigField("String", "TDLIB_VERSION", quoted(tdlibProperties.getProperty("version")))
         buildConfigField("String", "TDLIB_COMMIT", quoted(tdlibProperties.getProperty("commit")))
 
@@ -72,6 +72,10 @@ dependencies {
     ksp(libs.hilt.compiler)
     implementation(libs.coil.compose)
     implementation(libs.coil.video)
+    implementation(libs.coil.gif)
+    implementation(libs.media3.transformer)
+    implementation(libs.media3.effect)
+    implementation(libs.media3.exoplayer)
     implementation(libs.lifecycle.viewmodel.compose)
     implementation(libs.lifecycle.runtime.compose)
     implementation(libs.material.icons)

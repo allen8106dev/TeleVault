@@ -18,6 +18,56 @@ class FreeUpSpacePolicyTest {
         42, 1, 2, hash, localPath = "/verified/copy")
     private val live = CloudFile("upload-1", 7, -100, 55, 88, "family.jpg", "image/jpeg", 42, 1, 2, hash)
 
+    private fun evidence() = GalleryTransferRecord(TransferEntity("upload-1", 7, -100, "UPLOAD", "COMPLETED",
+        photo.name, photo.uri, photo.mimeType, photo.size, cloudKey = row.key, sha256 = hash, createdAt = 50),
+        photo.size, photo.modifiedAt, photo.generationModified)
+
+    @Test fun freeUpButtonRequiresBothLocalMediaAndCompletedBackupEvidence() {
+        val proof = evidence()
+        assertTrue(FreeUpSpacePolicy.canOffer(photo, row, 7, -100, proof, row.key, false))
+        assertFalse(FreeUpSpacePolicy.canOffer(null, row, 7, -100, proof, row.key, false))
+        assertFalse(FreeUpSpacePolicy.canOffer(photo, null, 7, -100, proof, row.key, false))
+        assertFalse(FreeUpSpacePolicy.canOffer(photo, row, 7, -100, null, row.key, false))
+        assertFalse(FreeUpSpacePolicy.canOffer(photo, row, 7, -100, proof, null, false))
+    }
+
+    @Test fun freeUpButtonRejectsPrivateCachesOtherAccountsAndDestinations() {
+        val proof = evidence()
+        assertFalse(FreeUpSpacePolicy.canOffer(photo.copy(uri = "file:///private/cached.jpg"), row, 7, -100, proof, row.key, false))
+        assertFalse(FreeUpSpacePolicy.canOffer(photo, row, 8, -100, proof, row.key, false))
+        assertFalse(FreeUpSpacePolicy.canOffer(photo, row, 7, -200, proof, row.key, false))
+        assertFalse(FreeUpSpacePolicy.canOffer(photo, row, 0, 0, proof, row.key, false))
+    }
+
+    @Test fun freeUpButtonRejectsUnresolvedOrFailedUploadsAndUntrustworthyHashes() {
+        val proof = evidence()
+        assertFalse(FreeUpSpacePolicy.canOffer(photo, row, 7, -100, proof, row.key, true))
+        for (state in listOf("UPLOADING", "VERIFYING", "FAILED", "CANCELLED")) {
+            assertFalse(FreeUpSpacePolicy.canOffer(photo, row, 7, -100,
+                proof.copy(transfer = proof.transfer.copy(state = state)), row.key, false))
+        }
+        assertFalse(FreeUpSpacePolicy.canOffer(photo, row.copy(sha256 = "bad"), 7, -100, proof, row.key, false))
+        assertFalse(FreeUpSpacePolicy.canOffer(photo, row, 7, -100,
+            proof.copy(transfer = proof.transfer.copy(sha256 = "cd".repeat(32))), row.key, false))
+    }
+
+    @Test fun freeUpButtonRejectsChangedLocalVersionsAndMissingMatchingBackupRecord() {
+        val proof = evidence()
+        assertFalse(FreeUpSpacePolicy.canOffer(photo.copy(modifiedAt = 3), row, 7, -100, proof, row.key, false))
+        assertFalse(FreeUpSpacePolicy.canOffer(photo.copy(generationModified = 10), row, 7, -100, proof, row.key, false))
+        assertFalse(FreeUpSpacePolicy.canOffer(photo.copy(size = 43), row, 7, -100, proof, row.key, false))
+        assertFalse(FreeUpSpacePolicy.canOffer(photo, row, 7, -100, proof, "other-backup", false))
+        assertFalse(FreeUpSpacePolicy.canOffer(photo.copy(modifiedAt = 2_000), row, 7, -100,
+            proof.copy(candidateModifiedAt = null, candidateSize = null, candidateGeneration = null), row.key, false))
+    }
+
+    @Test fun restoredPublicCopyCanOfferVerificationWithoutTreatingACacheAsAnOriginal() {
+        assertTrue(FreeUpSpacePolicy.canOffer(photo.copy(uri = "content://media/external/images/media/999"),
+            row, 7, -100, evidence(), row.key, false))
+        assertFalse(FreeUpSpacePolicy.canOffer(photo, row, 7, -100,
+            evidence().copy(transfer = evidence().transfer.copy(direction = "DOWNLOAD")), row.key, false))
+    }
+
     @Test fun exactScopedHashAndSizeAreRequiredForUniqueMatch() {
         assertEquals(row, FreeUpSpacePolicy.uniqueCloudMatch(photo, hash, 7, -100, listOf(row)))
         assertNull(FreeUpSpacePolicy.uniqueCloudMatch(photo, "cd".repeat(32), 7, -100, listOf(row)))

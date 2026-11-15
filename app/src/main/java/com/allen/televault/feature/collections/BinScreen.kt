@@ -59,6 +59,7 @@ internal fun BinDetailView(
         }
     }
     val gridState = rememberLazyGridState()
+    com.allen.televault.core.common.TrackScrolling(gridState)
     ThumbnailWindowEffect("bin", displayItems, gridState, vm)
     val selectedKeys = remember { mutableStateListOf<String>() }
     var confirmDelete by remember { mutableStateOf(false) }

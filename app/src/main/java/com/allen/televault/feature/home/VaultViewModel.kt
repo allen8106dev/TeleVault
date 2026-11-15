@@ -40,10 +40,10 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
     fun reviewPeople(visible: Set<String>) {
         reviewJob?.cancel()
         val account = auth.value.accountId; val chat = destination.value?.id ?: 0L
-        peopleReview.value = null
         reviewJob = viewModelScope.launch {
             try {
                 val candidate = peopleRepository.review(account, chat, visible)
+                com.allen.televault.core.common.InteractiveWorkBudget.shared.awaitIdle()
                 if (auth.value.accountId == account && destination.value?.id == chat) peopleReview.value = candidate
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (_: Exception) { /* A suggestion failure never prevents browsing. */ }
@@ -54,8 +54,17 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
         peopleReview.value = null
         action {
             check(auth.value.accountId == pair.first.accountId && destination.value?.id == pair.first.chatId)
-            if (same) peopleRepository.merge(pair.first.accountId, pair.first.chatId, pair.second.personId, pair.first.personId)
-            else peopleRepository.reject(pair.first.accountId, pair.first.chatId, pair.first.personId, pair.second.personId)
+            peopleRepository.answerReview(pair.first.accountId, pair.first.chatId, pair, same)
+            peopleAutomation.requestGrouping(pair.first.accountId, pair.first.chatId)
+        }
+    }
+    fun deferPeopleReview() {
+        val pair = peopleReview.value ?: return
+        peopleReview.value = null
+        action {
+            check(auth.value.accountId == pair.first.accountId && destination.value?.id == pair.first.chatId)
+            peopleRepository.deferReview(pair.first.accountId, pair.first.chatId, pair)
+            peopleAutomation.requestGrouping(pair.first.accountId, pair.first.chatId)
         }
     }
     fun peopleCover(face: FaceSampleEntity, deviceUri: String?): Flow<ByteArray?> = flow {
@@ -114,13 +123,17 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
     val mediaIndexRefreshFailed = MutableStateFlow(false)
     data class FreeSpaceItem(val photo: DevicePhoto, val cloud: CloudFileEntity, val sha256: String)
     data class FreeSpaceState(
+        val scanId: Long = 0,
         val scanning: Boolean = false, val scanned: Int = 0, val total: Int = 0,
         val eligible: List<FreeSpaceItem> = emptyList(), val skipped: Int = 0,
         val skipReasons: Map<FreeUpSpacePolicy.SkipReason, Int> = emptyMap(),
         val selectedUris: Set<String> = emptySet(), val result: String? = null,
-    )
+    ) {
+        fun finishedScan(requestId: Long?): Boolean = requestId != null && scanId == requestId && !scanning && result != null
+    }
     val freeSpace = MutableStateFlow(FreeSpaceState())
     private var freeSpaceJob: Job? = null
+    private var freeSpaceScanId = 0L
     /** Session-only, cryptographically verified local/cloud matches; no Room or file state is changed. */
     val galleryContentMatches = MutableStateFlow<Map<String, DevicePhoto>>(emptyMap())
     private val galleryReconciliationJobs = mutableMapOf<String, Job>()
@@ -157,6 +170,7 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
     private val photosThumbnails = PhotosThumbnailState(viewModelScope, repository::thumbnail, VaultRepository::friendlyError)
     fun thumbnailState(key: String) = photosThumbnails.state(key)
     private var viewerJob: Job? = null
+    @Volatile private var viewerGeneration = 0L
     private var devicePhotosJob: Job? = null
     private var galleryIndexCheckpoint: MediaGenerationCheckpoint? = null
     private var galleryIndexAccess: MediaAccess? = null
@@ -446,8 +460,17 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
 
     /** Free up space must wait for an in-flight resume refresh before trusting the gallery snapshot. */
     suspend fun refreshDevicePhotosForFreeUp(): Boolean {
+        val accountId = auth.value.accountId
+        val destinationId = destination.value?.id ?: 0L
         loadDevicePhotos()
         mediaIndexRefreshing.first { !it }
+        // The first account-panel request can arrive before the cloud index collector has
+        // emitted its initial value. Do not interpret that temporary empty snapshot as proof
+        // that none of the selected device originals have verified cloud copies.
+        combine(filesSnapshot, auth, destination) { snapshot, account, chat ->
+            snapshot.loadedFor(accountId, destinationId) || account.accountId != accountId || (chat?.id ?: 0L) != destinationId
+        }.first { it }
+        if (auth.value.accountId != accountId || (destination.value?.id ?: 0L) != destinationId) return false
         return GalleryIndexRefreshPolicy.canStartFreeUpWorkflow(
             snapshotReady = mediaIndexState.value == MediaIndexState.READY,
             refreshing = mediaIndexRefreshing.value,
@@ -455,9 +478,19 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
         )
     }
 
-    fun scanFreeUpSpace(cloudSnapshot: List<CloudFileEntity>, selectedItems: List<DevicePhoto>? = null) {
+    suspend fun canOfferFreeUpSpace(photo: DevicePhoto?, cloud: CloudFileEntity?): Boolean {
+        if (Build.VERSION.SDK_INT < 30 || photo == null || cloud == null || auth.value.step != AuthStep.READY ||
+            mediaIndexRefreshFailed.value || !filesSnapshot.value.loadedFor(auth.value.accountId, destination.value?.id ?: 0L)) return false
+        return try {
+            media.current(photo.uri) == photo && repository.canOfferFreeUpSpace(photo, cloud)
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: Exception) { false }
+    }
+
+    fun scanFreeUpSpace(cloudSnapshot: List<CloudFileEntity>, selectedItems: List<DevicePhoto>? = null): Long {
         freeSpaceJob?.cancel()
-        freeSpace.value = FreeSpaceState(scanning = true)
+        val scanId = ++freeSpaceScanId
+        freeSpace.value = FreeSpaceState(scanId = scanId, scanning = true)
         freeSpaceJob = viewModelScope.launch {
             try {
                 val account = auth.value.accountId
@@ -466,7 +499,7 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
                 val photos = if (selectedItems != null) selectedItems.distinctBy { it.uri }
                     else mutableListOf<DevicePhoto>().also { all -> media.scan(videos = true) { page -> all.addAll(page) } }
                 if (Build.VERSION.SDK_INT < 30) {
-                    freeSpace.value = FreeSpaceState(scanned = photos.size, total = photos.size, skipped = photos.size,
+                    freeSpace.value = FreeSpaceState(scanId = scanId, scanned = photos.size, total = photos.size, skipped = photos.size,
                         result = "Analysis complete. Android 10 and earlier do not support this feature's scoped deletion flow; no items are eligible for removal.")
                     return@launch
                 }
@@ -527,18 +560,26 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
                     selectedUris = eligible.mapTo(linkedSetOf()) { it.photo.uri }, result = "Analysis complete.")
             } catch (cancelled: CancellationException) {
                 if (freeSpaceJob == coroutineContext[Job]) {
-                    freeSpace.value = FreeSpaceState(result = "Scan cancelled. No files were changed.")
+                    freeSpace.value = FreeSpaceState(scanId = scanId, result = "Scan cancelled. No files were changed.")
                 }
                 throw cancelled
             } catch (error: Exception) {
                 if (freeSpaceJob == coroutineContext[Job]) {
-                    freeSpace.value = FreeSpaceState(result = "Scan stopped safely: ${VaultRepository.friendlyError(error)}")
+                    freeSpace.value = FreeSpaceState(scanId = scanId, result = "Scan stopped safely: ${VaultRepository.friendlyError(error)}")
                 }
             }
         }
+        return scanId
     }
 
-    fun cancelFreeUpScan() { freeSpaceJob?.cancel(); freeSpaceJob = null }
+    fun cancelFreeUpScan() {
+        freeSpaceJob?.cancel()
+        freeSpaceJob = null
+        if (freeSpace.value.scanning) freeSpace.value = freeSpace.value.copy(
+            scanning = false, eligible = emptyList(), selectedUris = emptySet(),
+            result = "Scan cancelled. No files were changed.",
+        )
+    }
     fun toggleFreeUpSelection(uri: String) {
         val current = freeSpace.value
         if (current.eligible.none { it.photo.uri == uri }) return
@@ -674,22 +715,33 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
     }
     fun cacheLimit(mb: Int) = action { preferences.cacheLimit(mb); repository.trimCache(); cacheBytes.value = repository.cacheBytes() }
     fun openMedia(file: CloudFileEntity) {
+        val generation = ++viewerGeneration
         viewerJob?.cancel()
         viewing.value = MediaViewState(key = file.key, total = file.size, phase = MediaViewPhase.PREPARING)
         viewerJob = viewModelScope.launch {
             try {
                 repository.viewMedia(file,
-                    progress = { viewing.value = viewing.value.copy(bytes = it, phase = MediaViewPhase.DOWNLOADING) },
-                    verifying = { viewing.value = viewing.value.copy(phase = MediaViewPhase.VERIFYING) }) {
-                    viewing.value = MediaViewState(file.key, it.path, bytes = file.size, total = file.size, phase = MediaViewPhase.READY)
+                    progress = { bytes -> viewing.update { state ->
+                        if (viewerGeneration == generation) state.copy(bytes = bytes, phase = MediaViewPhase.DOWNLOADING) else state
+                    } },
+                    verifying = { viewing.update { state ->
+                        if (viewerGeneration == generation) state.copy(phase = MediaViewPhase.VERIFYING) else state
+                    } }) {
+                    if (viewerGeneration != generation) return@viewMedia
+                    viewing.update { state ->
+                        if (viewerGeneration == generation) MediaViewState(file.key, it.path, bytes = file.size, total = file.size, phase = MediaViewPhase.READY) else state
+                    }
                     awaitCancellation()
                 }
             } catch (cancelled: CancellationException) { throw cancelled }
-            catch (error: Exception) { viewing.value = MediaViewState(file.key, error = VaultRepository.friendlyError(error), total = file.size) }
+            catch (error: Exception) {
+                viewing.update { state -> if (viewerGeneration == generation)
+                    MediaViewState(file.key, error = VaultRepository.friendlyError(error), total = file.size) else state }
+            }
         }
     }
-    fun cancelMedia() { viewerJob?.cancel(); viewing.value = viewing.value.copy(error = "Download cancelled. Retry when ready.", phase = MediaViewPhase.PREPARING) }
-    fun closeMedia() { viewerJob?.cancel(); viewerJob = null; viewing.value = MediaViewState() }
+    fun cancelMedia() { viewerGeneration++; viewerJob?.cancel(); viewing.value = viewing.value.copy(error = "Download cancelled. Retry when ready.", phase = MediaViewPhase.PREPARING) }
+    fun closeMedia() { viewerGeneration++; viewerJob?.cancel(); viewerJob = null; viewing.value = MediaViewState() }
 
     override fun onCleared() {
         mediaChangeRegistration?.close()
@@ -742,9 +794,8 @@ internal fun CloudFileEntity.supportsInAppMediaViewer(): Boolean {
     return mime.startsWith("image/") || mime.startsWith("video/")
 }
 
-internal fun mediaViewProgressText(isVideo: Boolean, state: MediaViewState): String = when (state.phase) {
-    MediaViewPhase.PREPARING -> if (isVideo) "Preparing video for local playback..." else "Preparing verified image..."
-    MediaViewPhase.DOWNLOADING -> "Downloading ${if (isVideo) "video" else "image"} · ${humanSize(state.bytes)} / ${humanSize(state.total)}"
-    MediaViewPhase.VERIFYING -> "Verifying original size and SHA-256..."
-    MediaViewPhase.READY -> "Preparing playback..."
-}
+/** Viewer rendering ignores byte ticks while preserving verification and errors. */
+internal fun MediaViewState.forViewer(): MediaViewState = copy(bytes = 0, total = 0)
+
+internal fun MediaViewState.readyPathFor(expectedKey: String?): String? =
+    path?.takeIf { it.isNotBlank() && expectedKey != null && key == expectedKey && phase == MediaViewPhase.READY && error == null }

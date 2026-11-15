@@ -45,7 +45,7 @@ class PeopleAutomation @Inject constructor(
                 .filter { it.first.step != AuthStep.STARTING }
                 .flatMapLatest { (auth, destination, prefs) ->
                     val chat = destination?.id ?: if (auth.accountId != 0L) preferences.destination(auth.accountId) else 0L
-                    database.dao().observeMetadataPrefix("people_").map { rows ->
+                    database.dao().observePeopleSettings(auth.accountId, chat).map { rows ->
                         val enabled = rows.any { it.key == "people_enabled_${auth.accountId}_$chat" && it.value == "1" }
                         val paused = rows.any { it.key == "people_paused_${auth.accountId}_$chat" && it.value == "1" }
                         Schedule(auth.accountId, chat, auth.step == AuthStep.READY && enabled && !paused, prefs.wifiOnly, prefs.chargingOnly,
@@ -64,13 +64,24 @@ class PeopleAutomation @Inject constructor(
                     val input = workDataOf("account" to state.account, "chat" to state.chat)
                     work.enqueueUniquePeriodicWork(name(state.account, state.chat) + "-periodic", ExistingPeriodicWorkPolicy.UPDATE,
                         PeriodicWorkRequestBuilder<PeopleWorker>(15, TimeUnit.MINUTES).setConstraints(constraints).setInputData(input).addTag(TAG).addTag(scopeTag).addTag(policyTag).build())
-                    merge(changes.onStart { emit(Unit) }, database.dao().observeFiles(state.account, state.chat)
-                        .map { files -> files.map { it.key to it.sha256 } }.distinctUntilChanged().map { Unit })
-                        .debounce(2_000).collect {
-                            work.enqueueUniqueWork(name(state.account, state.chat), ExistingWorkPolicy.KEEP,
-                                OneTimeWorkRequestBuilder<PeopleWorker>().setConstraints(constraints).setInputData(input)
-                                    .setBackoffCriteria(BackoffPolicy.LINEAR, 30, TimeUnit.SECONDS).addTag(TAG).addTag(scopeTag).addTag(policyTag).build())
+                    val localConstraints = Constraints.Builder().setRequiresBatteryNotLow(true).setRequiresStorageNotLow(true).build()
+                    work.enqueueUniquePeriodicWork(name(state.account, state.chat) + "-grouping-periodic", ExistingPeriodicWorkPolicy.UPDATE,
+                        PeriodicWorkRequestBuilder<PeopleGroupingWorker>(15, TimeUnit.MINUTES).setConstraints(localConstraints)
+                            .setInputData(input).addTag(TAG).addTag(scopeTag).addTag(policyTag).build())
+                    requestGrouping(state.account, state.chat)
+                    coroutineScope {
+                        launch {
+                            database.dao().observePeopleMembership(state.account, state.chat).distinctUntilChanged()
+                                .debounce(2_000).collect { requestGrouping(state.account, state.chat) }
                         }
+                        merge(changes.onStart { emit(Unit) }, database.dao().observeFiles(state.account, state.chat)
+                            .map { files -> files.map { it.key to it.sha256 } }.distinctUntilChanged().map { Unit })
+                            .debounce(2_000).collect {
+                                work.enqueueUniqueWork(name(state.account, state.chat), ExistingWorkPolicy.KEEP,
+                                    OneTimeWorkRequestBuilder<PeopleWorker>().setConstraints(constraints).setInputData(input)
+                                        .setBackoffCriteria(BackoffPolicy.LINEAR, 30, TimeUnit.SECONDS).addTag(TAG).addTag(scopeTag).addTag(policyTag).build())
+                            }
+                    }
                 }
                 } catch (cancelled: CancellationException) { throw cancelled }
                 catch (_: Exception) { delay(30_000) } // Retry transient scheduler failures without losing the durable schedule.
@@ -79,6 +90,40 @@ class PeopleAutomation @Inject constructor(
     }
 
     suspend fun enable(account: Long, chat: Long, cloud: Boolean) = people.configure(account, chat, cloud)
+
+    suspend fun requestGrouping(account: Long, chat: Long, append: Boolean = false) {
+        if (!people.active(account, chat)) return
+        val prefs = preferences.values.first()
+        val cloud = database.dao().metadata("people_cloud_${account}_$chat")?.value == "1"
+        work.enqueueUniqueWork(name(account, chat) + "-grouping", if (append) ExistingWorkPolicy.APPEND_OR_REPLACE else ExistingWorkPolicy.KEEP,
+            OneTimeWorkRequestBuilder<PeopleGroupingWorker>()
+                .setConstraints(Constraints.Builder().setRequiresBatteryNotLow(true).setRequiresStorageNotLow(true).build())
+                .setInputData(workDataOf("account" to account, "chat" to chat)).addTag(TAG)
+                .addTag("people-scope-$account-$chat").addTag("people-policy-${prefs.wifiOnly}-${prefs.chargingOnly}-$cloud").build()).result.awaitCompletion()
+    }
+
+    suspend fun continueAnalysis(account: Long, chat: Long) {
+        if (!people.active(account, chat)) return
+        val prefs = preferences.values.first()
+        val cloud = database.dao().metadata("people_cloud_${account}_$chat")?.value == "1"
+        work.enqueueUniqueWork(name(account, chat), ExistingWorkPolicy.APPEND_OR_REPLACE,
+            OneTimeWorkRequestBuilder<PeopleWorker>().setConstraints(Constraints.Builder()
+                .setRequiredNetworkType(if (prefs.wifiOnly) NetworkType.UNMETERED else NetworkType.CONNECTED)
+                .setRequiresCharging(prefs.chargingOnly).setRequiresStorageNotLow(true).setRequiresBatteryNotLow(true).build())
+                .setInputData(workDataOf("account" to account, "chat" to chat)).addTag(TAG)
+                .addTag("people-scope-$account-$chat").addTag("people-policy-${prefs.wifiOnly}-${prefs.chargingOnly}-$cloud").build()).result.awaitCompletion()
+    }
+
+    suspend fun runGrouping(account: Long, chat: Long): Boolean {
+        val auth = withTimeoutOrNull(30_000) { vault.provider.auth.first { it.step != AuthStep.STARTING } } ?: return true
+        if (auth.step != AuthStep.READY || auth.accountId != account || preferences.destination(account) != chat || !people.active(account, chat)) return false
+        if (vault.destination.value?.id != chat) {
+            withTimeoutOrNull(30_000) { vault.destination.first { it?.id == chat } } ?: return false
+        }
+        fun current() = vault.provider.auth.value.accountId == account && vault.destination.value?.id == chat
+        repeat(4) { if (!people.consolidate(account, chat, ::current)) return false }
+        return true
+    }
     suspend fun pause(account: Long, chat: Long, paused: Boolean) {
         people.pause(account, chat, paused)
         if (paused) work.cancelAllWorkByTag(TAG).result.awaitCompletion()
@@ -106,6 +151,7 @@ class PeopleAutomation @Inject constructor(
         val files = database.dao().observeFiles(account, chat).first().filter { it.key !in hidden && it.mimeType.startsWith("image/") && it.sha256?.matches(Regex("[a-f0-9]{64}")) == true }
         val cloud = database.dao().metadata("people_cloud_${account}_$chat")?.value == "1"
         val localByUri = photos.associateBy { it.uri }
+        val completedScans = database.dao().faceScans(account, chat).mapTo(hashSetOf()) { it.mediaKey }
         val uploaded = database.dao().completedPeopleUploads(account, chat).groupBy { it.transfer.cloudKey }
         val linked = mutableSetOf<String>()
         val sources = mutableListOf<PeoplePhotoSource>()
@@ -117,15 +163,18 @@ class PeopleAutomation @Inject constructor(
                     evidence.candidateGeneration == it.generationModified
             }
             if (local != null) linked += local.uri
-            if (local != null || cloud) sources += PeoplePhotoSource(local, file)
+            if (local != null || cloud) {
+                val source = PeoplePhotoSource(local, file)
+                if (local != null && file.key !in completedScans && local.uri in completedScans)
+                    people.promoteDeviceScan(account, chat, source)
+                sources += source
+            }
         }
         sources += photos.filter { it.uri !in linked }.map { PeoplePhotoSource(it, null) }
         check(current() && preferences.destination(account) == chat)
         // Leave headroom under WorkManager's normal execution deadline. Commits are per complete image.
         withTimeoutOrNull(7 * 60_000L) {
-            val morePhotos = people.scan(account, chat, sources, ::current)
-            val moreGroups = people.consolidate(account, chat, ::current)
-            morePhotos || moreGroups
+            people.scan(account, chat, sources, ::current)
         } ?: true
     }
 
@@ -144,7 +193,11 @@ class PeopleWorker(context: Context, parameters: WorkerParameters) : CoroutineWo
         val dependencies = EntryPointAccessors.fromApplication(applicationContext, PeopleDependencies::class.java)
         val account = inputData.getLong("account", 0); val chat = inputData.getLong("chat", 0)
         return try {
-            if (withTimeoutOrNull(8 * 60_000L) { dependencies.peopleAutomation().runBatch(account, chat) } != false) Result.retry() else Result.success()
+            val more = withTimeoutOrNull(8 * 60_000L) { dependencies.peopleAutomation().runBatch(account, chat) }
+            if (more == null) Result.retry() else {
+                if (more) dependencies.peopleAutomation().continueAnalysis(account, chat)
+                Result.success()
+            }
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (_: Exception) {
             val progress = dependencies.peopleRepository().progress
@@ -153,5 +206,19 @@ class PeopleWorker(context: Context, parameters: WorkerParameters) : CoroutineWo
                 stage = "Automatic analysis will retry. Check photo access, connection and cloud recovery if it stays paused."))
             if (runAttemptCount < 3) Result.retry() else Result.success()
         }
+    }
+}
+
+/** Local stored-feature comparisons do not wait for Wi-Fi, charging, or a People screen. */
+class PeopleGroupingWorker(context: Context, parameters: WorkerParameters) : CoroutineWorker(context, parameters) {
+    override suspend fun doWork(): Result {
+        val automation = EntryPointAccessors.fromApplication(applicationContext, PeopleDependencies::class.java).peopleAutomation()
+        val account = inputData.getLong("account", 0L); val chat = inputData.getLong("chat", 0L)
+        return try {
+            val more = withTimeoutOrNull(7 * 60_000L) { automation.runGrouping(account, chat) } ?: return Result.retry()
+            if (more) automation.requestGrouping(account, chat, append = true)
+            Result.success()
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: Exception) { Result.retry() }
     }
 }

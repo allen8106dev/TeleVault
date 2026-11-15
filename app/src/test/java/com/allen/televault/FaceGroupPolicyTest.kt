@@ -50,4 +50,41 @@ class FaceGroupPolicyTest {
         assertEquals("person", PeoplePolicy.match(vector(.46f, .888f), mapOf("person" to listOf(vector(1f, 0f))), emptySet()))
         assertNull(PeoplePolicy.match(vector(.43f, .903f), mapOf("person" to listOf(vector(1f, 0f))), emptySet()))
     }
+
+    @Test fun batchedComparisonsCanFindDuplicatesOutsideTheOldTwoHundredGroupPrefix() {
+        val ids = (0..250).map { "person-%04d".format(it) }
+        val visited = mutableSetOf<String>()
+        var cursor = ""
+        do {
+            val window = PeoplePolicy.groupWindow(ids, cursor)
+            visited += window
+            cursor = if (window.last() == ids.last()) "" else window.last()
+        } while (cursor.isNotEmpty())
+        assertEquals(ids.toSet(), visited)
+        val groups = listOf(group("early", 1f, 0f), group("late", .99f, .01f))
+        assertNotNull(FaceGroupPolicy.decide(groups, emptySet(), setOf("late")).merge)
+    }
+
+    @Test fun aCompetitorOutsideTheAnchorBatchStillPreventsAnAmbiguousMerge() {
+        val groups = listOf(group("a", 1f, 0f), group("b", .6f, .8f), group("outside", .6f, -.8f))
+        val result = FaceGroupPolicy.decide(groups, emptySet(), setOf("a"))
+        assertNull(result.merge)
+        assertNotNull(result.review)
+    }
+
+    @Test fun samplingRetainsALearnedSidePoseInsteadOfOnlyRepeatedFrontViews() {
+        val front = vector(1f, 0f); val side = vector(0f, 1f)
+        val samples = List(20) { front } + side
+        val selected = PeoplePolicy.diverseSamples(samples)
+        assertEquals(6, selected.size)
+        assertTrue(20 in selected)
+    }
+
+    @Test fun deferringAQuestionDoesNotPermanentlyBlockAConfidentFutureMerge() {
+        val pair = setOf(PeoplePolicy.pair("a", "b"))
+        val uncertain = FaceGroupPolicy.decide(listOf(group("a", 1f, 0f), group("b", .42f, .9075f)), emptySet(), reviewBlocked = pair)
+        assertNull(uncertain.review)
+        val clear = FaceGroupPolicy.decide(listOf(group("a", 1f, 0f), group("b", 1f, 0f)), emptySet(), reviewBlocked = pair)
+        assertNotNull(clear.merge)
+    }
 }

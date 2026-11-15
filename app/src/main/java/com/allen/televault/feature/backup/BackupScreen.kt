@@ -9,6 +9,7 @@ import androidx.compose.animation.*
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.grid.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -54,7 +55,9 @@ internal fun BackupScreen(transfers: List<BackupTransferItem>, vm: VaultViewMode
     val visibleTransfers = remember(transfers, filter) { transfers.filter { filter.accepts(it.state) } }
     val backup by vm.backupPrefs.collectAsStateWithLifecycle()
     val automaticBackupIsCurrent = BackupPresentation.enabledForCurrentStorage(backup, auth.accountId, destination?.id)
-    LazyColumn(contentPadding = PaddingValues(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    val pageScroll = rememberLazyListState()
+    com.allen.televault.core.common.TrackScrolling(pageScroll)
+    LazyColumn(state = pageScroll, contentPadding = PaddingValues(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if ((auth.step != AuthStep.READY || destination == null) && onSetupStorage != null) item {
             Surface(Modifier.fillMaxWidth().padding(horizontal = 16.dp), shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.secondaryContainer) {
                 Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -72,7 +75,7 @@ internal fun BackupScreen(transfers: List<BackupTransferItem>, vm: VaultViewMode
         }
         item { Text("Recent transfers", Modifier.padding(start = 20.dp, top = 16.dp), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold) }
         item {
-            Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(Modifier.horizontalScroll(com.allen.televault.core.common.rememberTrackedScrollState()).padding(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 TransferFilter.entries.forEach { value ->
                     FilterChip(filter == value, { filter = value }, label = { Text(value.label) })
                 }
@@ -183,7 +186,7 @@ private fun BackupControls(
     }) { Text("Review library") } }, dismissButton = { TextButton(onClick = { setup = false }) { Text("Cancel") } })
     val preview by vm.backupPreview.collectAsStateWithLifecycle()
     preview?.let { p -> AlertDialog(onDismissRequest = { vm.backupPreview.value = null }, title = { Text("Confirm initial backup") }, text = {
-        Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(Modifier.verticalScroll(com.allen.televault.core.common.rememberTrackedScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("${p.count} accessible ${if (p.videos) "photos and videos" else "photos"} will be checked. Verified cloud copies are kept; new eligible media can be backed up automatically.")
             if (p.limited) Text("Access is limited. These counts do not cover your entire library.", color = MaterialTheme.colorScheme.error)
             Text("Folders (no selection means all):", fontWeight = FontWeight.SemiBold)

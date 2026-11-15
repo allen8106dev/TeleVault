@@ -13,6 +13,7 @@ import javax.inject.Singleton
 
 @Singleton
 class FaceFeatureCipher @Inject constructor() {
+    private var cachedKey: SecretKey? = null // Android Keystore handle, never exported key bytes.
     internal fun encryptPreview(bytes: ByteArray, identity: String): ByteArray {
         require(bytes.size in 1..524288)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply {
@@ -29,12 +30,13 @@ class FaceFeatureCipher @Inject constructor() {
         return cipher.doFinal(bytes, 12, bytes.size - 12)
     }
     @Synchronized private fun key(): SecretKey {
+        cachedKey?.let { return it }
         val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        (store.getKey("televault_people_features_v1", null) as? SecretKey)?.let { return it }
+        (store.getKey("televault_people_features_v1", null) as? SecretKey)?.let { cachedKey = it; return it }
         return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").apply {
             init(KeyGenParameterSpec.Builder("televault_people_features_v1", KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
                 .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build())
-        }.generateKey()
+        }.generateKey().also { cachedKey = it }
     }
     fun encrypt(vector: FloatArray): ByteArray {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, key()) }

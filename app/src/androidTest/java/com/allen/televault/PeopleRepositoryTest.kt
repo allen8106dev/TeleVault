@@ -85,7 +85,7 @@ class PeopleRepositoryTest {
         repository.configure(account, chat, false)
         seed("named", "one", vector(1f, 0f), "Alice")
         seed("duplicate", "two", vector(.99f, .01f))
-        assertFalse(repository.consolidate(account, chat) { true })
+        repeat(4) { repository.consolidate(account, chat) { true } }
         assertEquals("Alice", db.dao().observePeople(account, chat).first().single().name)
         assertEquals(2, db.dao().observeFaces(account, chat).first().size)
         assertNull(repository.review(account, chat, setOf("one", "two")))
@@ -104,13 +104,68 @@ class PeopleRepositoryTest {
         assertEquals(2, db.dao().observePeople(account, chat).first().size)
         Unit
     }
-    @Test fun ambiguousReviewIsLimitedToOnePerDay() = runBlocking {
+    @Test fun anUnansweredReviewSurvivesRefreshAndCanBeDeferredWithoutLearningANegative() = runBlocking {
         seed("a", "one", vector(1f, 0f))
         seed("b", "two", vector(.42f, .9075f))
-        assertNotNull(repository.review(account, chat, setOf("one", "two")))
+        val review = requireNotNull(repository.review(account, chat, setOf("one", "two")))
+        assertEquals(review.first.id, repository.review(account, chat, setOf("one", "two"))?.first?.id)
+        repository.deferReview(account, chat, review)
         assertNull(repository.review(account, chat, setOf("one", "two")))
-        db.dao().metadata(AppMetadataEntity("people_last_review_7_-100", (System.currentTimeMillis() - FaceGroupPolicy.REVIEW_INTERVAL_MS - 1).toString()))
-        assertNotNull(repository.review(account, chat, setOf("one", "two")))
+        assertTrue(db.dao().observeMetadataPrefix("people_rejected_7_-100_").first().isEmpty())
+        assertEquals(2, db.dao().observePeople(account, chat).first().size)
+        Unit
+    }
+
+    @Test fun aZeroFaceCheckpointPreventsOpeningTheImageOrPreparingModelsAgain() = runBlocking {
+        repository.configure(account, chat, false)
+        val photo = DevicePhoto("content://test/not-opened", "empty.jpg", "image/jpeg", 1, 100, 2)
+        val source = PeoplePhotoSource(photo, null)
+        db.dao().commitFaceScan(FaceScanEntity(account, chat, source.key, source.signature), emptyList(), emptyList())
+        var reported = false
+        assertFalse(repository.scan(account, chat, listOf(source), { true }) { reported = true })
+        assertFalse(reported)
+        assertEquals(source.signature, db.dao().faceScan(account, chat, source.key)?.signature)
+        Unit
+    }
+
+    @Test fun localToCloudPromotionKeepsFaceIdsNamesAndFeaturesWithoutInference() = runBlocking {
+        repository.configure(account, chat, false)
+        val photo = DevicePhoto("content://test/already-scanned", "photo.jpg", "image/jpeg", 1, 100, 2)
+        val face = seed("named", photo.uri, vector(1f, 0f), "Alice")
+        db.dao().insertFaceScan(FaceScanEntity(account, chat, photo.uri, PeoplePhotoSource(photo, null).signature))
+        val cloud = CloudFileEntity("7:-100:9", "id", account, chat, 9, 3, photo.name, photo.mimeType, photo.size, 1, 2, "a".repeat(64))
+        val source = PeoplePhotoSource(photo, cloud)
+        repository.promoteDeviceScan(account, chat, source)
+        val after = db.dao().observeFaces(account, chat).first().single()
+        assertEquals(face.id, after.id)
+        assertArrayEquals(face.features, after.features)
+        assertEquals(cloud.key, after.mediaKey)
+        assertEquals("Alice", db.dao().observePeople(account, chat).first().single().name)
+        assertNull(db.dao().faceScan(account, chat, photo.uri))
+        assertEquals(source.signature, db.dao().faceScan(account, chat, cloud.key)?.signature)
+        Unit
+    }
+
+    @Test fun aRenameFromAnOpenGroupFollowsItsBackgroundMergeAlias() = runBlocking {
+        seed("old", "one", vector(1f, 0f))
+        seed("kept", "two", vector(.99f, .01f))
+        repository.merge(account, chat, "old", "kept")
+        repository.rename(account, chat, "old", "Alice")
+        assertEquals("Alice", db.dao().observePeople(account, chat).first().single().name)
+        Unit
+    }
+
+    @Test fun consolidationEventuallyReachesGroupsBeyondTheOldPrefix() = runBlocking {
+        repository.configure(account, chat, false)
+        repeat(205) { i ->
+            val random = kotlin.random.Random(i)
+            seed("person-%04d".format(i), "photo-$i", FaceMath.normalized(FloatArray(128) { random.nextFloat() * 2 - 1 }), "Person $i")
+        }
+        seed("z-a", "last-a", vector(1f, 0f), "Alice")
+        seed("z-b", "last-b", vector(.99f, .01f), "Alice")
+        repeat(12) { repository.consolidate(account, chat) { true } }
+        assertEquals(206, db.dao().observePeople(account, chat).first().size)
+        assertEquals(2, db.dao().observeFaces(account, chat).first().count { it.personId in setOf("z-a", "z-b") })
         Unit
     }
     @Test fun cooccurringPeopleAreNeverSuggestedAsDuplicates() = runBlocking {

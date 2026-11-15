@@ -188,6 +188,7 @@ internal fun AlbumDetailView(
             }
         } else {
             val gridState = rememberLazyGridState()
+            com.allen.televault.core.common.TrackScrolling(gridState)
             ThumbnailWindowEffect("album:${albumWithCount.album.id}", resolvedItems, gridState, vm)
             LazyVerticalGrid(
                 state = gridState,
@@ -336,7 +337,10 @@ internal fun AddPhotosToAlbumDialog(
                 Text("All available library items are already in this album.")
             } else {
                 Box(modifier = Modifier.fillMaxWidth().heightIn(max = 400.dp)) {
+                    val pickerGrid = rememberLazyGridState()
+                    com.allen.televault.core.common.TrackScrolling(pickerGrid)
                     LazyVerticalGrid(
+                        state = pickerGrid,
                         columns = GridCells.Adaptive(80.dp),
                         modifier = Modifier.fillMaxSize(),
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -415,7 +419,7 @@ fun AddToAlbumSelectionDialog(
         title = { Text("Add to album") },
         text = {
             Column(
-                modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                modifier = Modifier.fillMaxWidth().verticalScroll(com.allen.televault.core.common.rememberTrackedScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 OutlinedButton(

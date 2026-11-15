@@ -4,12 +4,41 @@ import com.allen.televault.data.local.GallerySelectionModel
 import com.allen.televault.data.local.GallerySelectable
 import com.allen.televault.domain.model.DevicePhoto
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class GallerySelectionModelTest {
+    @Test fun datasetIndexingDoesNotBlockVisibleTileState() = runBlocking {
+        val model = GallerySelectionModel()
+        val indexing = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val reader = Executors.newSingleThreadExecutor()
+        val update = launch(Dispatchers.Default) {
+            model.updateMedia(listOf(GallerySelectable("photo", 100)), emptyMap()) {
+                indexing.countDown()
+                check(release.await(5, TimeUnit.SECONDS))
+                "month"
+            }
+        }
+        try {
+            assertTrue(indexing.await(3, TimeUnit.SECONDS))
+            // The old implementation held the selection lock while groupOf indexed media.
+            val tileState = reader.submit<Boolean> { model.itemState("photo").value }
+            assertFalse(tileState.get(2, TimeUnit.SECONDS))
+        } finally {
+            release.countDown()
+            update.join()
+            reader.shutdownNow()
+        }
+    }
+
     private fun photo(index: Int) = DevicePhoto("media:$index", "photo-$index.jpg", "image/jpeg", index.toLong(), 1024)
 
     @Test fun globalAndMonthSelectionCoverTenThousandItemsIncludingUnloadedOnes() = runBlocking {

@@ -44,6 +44,33 @@ class VaultDatabaseTest {
         }
     }
     @After fun close() = database.close()
+    @Test fun systemPickerProviderIsProtectedAndReadOnly() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val provider = context.packageManager.resolveContentProvider("${context.packageName}.documents", 0)
+        assertNotNull(provider)
+        assertTrue(provider!!.exported)
+        assertTrue(provider.grantUriPermissions)
+        assertEquals("android.permission.MANAGE_DOCUMENTS", provider.readPermission)
+        assertEquals("android.permission.MANAGE_DOCUMENTS", provider.writePermission)
+    }
+
+    @Test fun pickerCatalogIsScopedSearchablePagedAndExcludesBinnedAndUnverifiedFiles() = runBlocking {
+        val photo = CloudFileEntity.from(file)
+        val document = photo.copy(key = "7:-100:124", id = "doc", messageId = 124, name = "Notes.pdf", mimeType = "application/pdf", createdAt = 2)
+        val hidden = photo.copy(key = "7:-100:125", id = "hidden", messageId = 125)
+        dao.upsertFiles(listOf(photo, document, hidden,
+            photo.copy(key = "7:-100:126", id = "missing-hash", messageId = 126, sha256 = null),
+            photo.copy(key = "8:-100:127", id = "other-account", messageId = 127, accountId = 8),
+            photo.copy(key = "7:-200:128", id = "other-chat", messageId = 128, chatId = -200)))
+        database.openHelper.writableDatabase.execSQL("""INSERT INTO binned_media
+            (id,accountId,chatId,mediaKey,cloudKey,name,mimeType,size,createdAt,isVideo,binnedAt)
+            VALUES ('bin',7,-100,'device-alias','7:-100:125','Photo.jpg','image/jpeg',42,1,0,1)""")
+        assertEquals(listOf(document.key, photo.key), dao.pickerFiles(7, -100, false, "", 100, 0).map { it.key })
+        assertEquals(listOf(photo.key), dao.pickerFiles(7, -100, true, "", 100, 0).map { it.key })
+        assertEquals(listOf(document.key), dao.pickerFiles(7, -100, false, "NOTES", 100, 0).map { it.key })
+        assertEquals(listOf(photo.key), dao.pickerFiles(7, -100, false, "", 1, 1).map { it.key })
+        assertTrue(dao.pickerFiles(7, -100, false, "", 10, 2).isEmpty())
+    }
     @Test fun peopleUploadDiscoveryUsesOnlyCompletedMatchingScopedEvidence() = runBlocking {
         val cloud = CloudFileEntity.from(file)
         dao.upsertFiles(listOf(cloud))

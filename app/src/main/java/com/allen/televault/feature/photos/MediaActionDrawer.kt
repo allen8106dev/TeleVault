@@ -63,7 +63,7 @@ fun MediaActionDrawer(
                     .fillMaxWidth()
                     .navigationBarsPadding()
                     .heightIn(max = 280.dp)
-                    .verticalScroll(rememberScrollState())
+                    .verticalScroll(com.allen.televault.core.common.rememberTrackedScrollState())
                     .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = maxOf(navInsets.calculateBottomPadding(), 8.dp)),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
@@ -77,45 +77,59 @@ fun MediaActionDrawer(
                     TextButton(onClick = onSelectAll) { Text(if (summary.allSelected) "Deselect all" else "Select all") }
                     TextButton(onClick = onCancel) { Text("Cancel") }
                 }
-                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    DrawerAction(
-                        icon = Icons.Default.PhotoAlbum,
-                        label = "Add to album",
-                        enabled = addEnabled,
-                        selected = highlighted == VaultViewModel.MediaAction.AddToAlbum,
-                        onClick = onAddToAlbum,
-                    )
-                    DrawerAction(
-                        icon = Icons.Default.CleaningServices,
-                        label = "Free up space",
-                        enabled = freeUpEnabled,
-                        selected = highlighted == VaultViewModel.MediaAction.FreeUpSpace,
-                        onClick = onFreeUpSpace,
-                    )
-                    DrawerAction(
-                        icon = Icons.Default.Delete,
-                        label = "Bin",
-                        enabled = binEnabled,
-                        selected = highlighted == VaultViewModel.MediaAction.Bin,
-                        onClick = onBin,
-                    )
-                    DrawerAction(
-                        icon = Icons.Default.Download,
-                        label = "Download",
-                        enabled = downloadEnabled,
-                        selected = highlighted == VaultViewModel.MediaAction.Download,
-                        onClick = onDownload,
-                    )
-                    DrawerAction(
-                        icon = Icons.Default.Share,
-                        label = "Share",
-                        enabled = shareEnabled,
-                        selected = highlighted == VaultViewModel.MediaAction.Share,
-                        onClick = onShare,
-                    )
-                }
+                MediaActionButtons(highlighted, addEnabled, freeUpEnabled, binEnabled, downloadEnabled, shareEnabled,
+                    onAddToAlbum, onFreeUpSpace, onBin, onDownload, onShare)
             }
         }
+    }
+}
+
+@Composable
+internal fun MediaActionButtons(
+    highlighted: VaultViewModel.MediaAction? = null,
+    addEnabled: Boolean, freeUpEnabled: Boolean, binEnabled: Boolean,
+    downloadEnabled: Boolean, shareEnabled: Boolean,
+    onAddToAlbum: () -> Unit, onFreeUpSpace: () -> Unit, onBin: () -> Unit,
+    onDownload: () -> Unit, onShare: () -> Unit,
+    onEdit: (() -> Unit)? = null,
+) {
+    Row(Modifier.fillMaxWidth().horizontalScroll(com.allen.televault.core.common.rememberTrackedScrollState()), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        if (onEdit != null) DrawerAction(icon = Icons.Default.Edit, label = "Edit", enabled = true, selected = false, onClick = onEdit)
+        DrawerAction(
+            icon = Icons.Default.PhotoAlbum,
+            label = "Add to album",
+            enabled = addEnabled,
+            selected = highlighted == VaultViewModel.MediaAction.AddToAlbum,
+            onClick = onAddToAlbum,
+        )
+        DrawerAction(
+            icon = Icons.Default.CleaningServices,
+            label = "Free up space",
+            enabled = freeUpEnabled,
+            selected = highlighted == VaultViewModel.MediaAction.FreeUpSpace,
+            onClick = onFreeUpSpace,
+        )
+        DrawerAction(
+            icon = Icons.Default.Delete,
+            label = "Bin",
+            enabled = binEnabled,
+            selected = highlighted == VaultViewModel.MediaAction.Bin,
+            onClick = onBin,
+        )
+        DrawerAction(
+            icon = Icons.Default.Download,
+            label = "Download",
+            enabled = downloadEnabled,
+            selected = highlighted == VaultViewModel.MediaAction.Download,
+            onClick = onDownload,
+        )
+        DrawerAction(
+            icon = Icons.Default.Share,
+            label = "Share",
+            enabled = shareEnabled,
+            selected = highlighted == VaultViewModel.MediaAction.Share,
+            onClick = onShare,
+        )
     }
 }
 
