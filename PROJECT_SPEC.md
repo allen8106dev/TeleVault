@@ -1,5 +1,49 @@
 # TeleVault product and architecture
 
+## Release 2.3 (2026-11-17)
+
+Release metadata is `versionName = "2.3"`, `versionCode = 14`. Settings and the navigation version label derive from `BuildConfig.VERSION_NAME`. Photos, Collections, People matching, audio and document improvements remain subject to the device and live Telegram verification gaps documented below.
+
+Release validation: required debug assembly, 281 unit tests, lint and Android test APK assembly passed. Instrumented tests were not run.
+
+## Collection routes and saved-face consolidation follow-up (2026-11-17)
+
+Required debug assembly, all 281 host tests, lint and Android test APK assembly passed. Device execution and real-library performance remain unverified.
+
+Collections Favourites/Screenshots open direct galleries with scoped, Bin-filtered media and return to Collections. Preserve cloud-star semantics and screenshot filename/device-folder recognition. Animate photo tile placement, visual size and aspect ratio between density modes without fetching originals for layout.
+
+Expose an unobtrusive People percentage with detailed preparation/window/pass counts in the info dialog. Publish actual background as well as foreground matching progress. Before each automatic scan batch, allow at most two consolidation windows within 45 seconds, then continue discovery. Apply up to 16 disjoint clear merges from one full-index decision in a revision-checked transaction; preserve existing identity protections and named targets. Reuse unchanged feature decodes and bounded pair-score entries only within an account/destination scope, clear caches on Forget People, and invalidate score reuse when sample selection changes. Live throughput, background reliability and matching accuracy are not established by host tests.
+
+## Compact photo browsing and real progress (2026-11-16)
+
+Verification: required debug assembly, 277 host tests, lint and Android test APK assembly passed. Device execution and live Telegram behavior for these changes remain unverified.
+
+Keep primary Photos/Files/Backup/Settings navigation. Files uses internal visual/audio viewers and an ACTION_VIEW app chooser for documents, retaining explicit Details in the item menu. Document preparation must use the existing verified sharing path, preserve account/destination checks, support cancellation and grant read access only.
+
+Photos moves discovery into a page sliding in from the right, launched from a circular action alongside Photos/Collections. Provide text/date/person search, responsive People circles and videos/screenshots/favourites categories. Favourites reuse existing cloud stars. Remove the timeline toolbar. Pinch density transitions through four/three square columns and a two-column uncropped view with local-original or available-preview proportions; preserve scroll, selection, permissions, thumbnails and viewer behavior. Collections replaces source categories with Favourites/Screenshots/Bin, device folders with scoped backup switches, created albums and People. Preview only one fitting row per section, retaining full detail/View all routes and album management.
+
+People exposes progress through an info dialog instead of a persistent loading block. Scan completion counts exact current source signatures, including zero-face scans, and persists only committed progress; failed images remain incomplete. Comparison progress counts committed anchor windows using visited group IDs and current scoped eligibility, restarts passes after merges or incomplete coverage, and does not estimate elapsed time. Never present unknown totals as a completed percentage. Per-folder backup changes preserve global pause/video choices and interpret removal of the final folder as disabling backup, never the legacy empty/all selection.
+
+## Evidence-based People questions (2026-11-16)
+
+Group comparisons retain both peak similarity and the existing second-best bidirectional support. A near-identical peak (cosine at least 0.90), with support at or above the existing match threshold, can resolve weaker competitors when the peak leads all alternatives by the existing margin. Stronger corroborated near-identical competitors prevent a weaker match taking precedence. These are model-specific heuristics, not calibrated confidence percentages. Negative answers, co-occurrence, name compatibility and pause guards remain mandatory. Review samples represent the supporting comparison responsible for uncertainty. Revalidate durable pending questions against current evidence, consent and visibility before presenting them, including outside the current anchor window.
+
+## Independent scan and matching coordination (2026-11-16)
+
+Serialize photo scans with their own mutex, separately from saved-feature review/consolidation. Do not hold the matching mutex across model preparation, image downloads or an entire scan batch. Keep CPU work on the single analysis dispatcher and protect scan assignments and group edits with the existing revision gate and Room transactions. Existing groups can be checked before all new photos finish scanning; actual device latency remains unverified.
+
+## Incremental People questions (2026-11-16)
+
+Foreground review publishes existing valid questions before waiting for other People analysis and new questions after each committed comparison window. A clear merge can accompany a disjoint uncertain pair in the same transaction. Foreground windows advance fairly and repeat after actual merges; background consolidation retains its durable cursor and independent schedule. UI answers cancel outstanding comparison work before committing the correction. Session-only feature reuse avoids repeated decryption of unchanged samples; feature bytes and scope are checked on reuse. Match status reports waiting/comparing and actual committed merge counts, with no estimated percentage. Required debug assembly, all 266 host tests, lint and Android test APK assembly passed; no device responsiveness or accuracy result is claimed.
+
+## Continuous People consolidation and review (2026-11-16)
+
+Foreground People review now drains confident stored-feature merges and scans every eligible 32-group window before returning a question, using the complete index for competing identities. A pending question no longer blocks clear merges. Same/Different advances without a daily question cap; explicit Maybe later durably snoozes the scoped queue for 24 hours, independently of analysis/grouping pause. The page resumes expired questions on return or deadline and offers early resume. Automatic thresholds are unchanged; existing corrections, names, co-occurrence, consent and account/destination boundaries remain. Required debug assembly, all 264 host tests, lint and Android test APK assembly passed. Added policy regressions passed; the real Room/Keystore repository regressions compiled but did not run, so device/accuracy behavior remains unverified.
+
+## Audio playback and WhatsApp scope (2026-11-16)
+
+Files routes audio MIME types and recognized generic-MIME audio extensions to a dialog-scoped Media3 player. A ViewModel exposes playback StateFlow; the existing verified media repository retains account/destination checks, size/SHA-256 verification and cache leases. Controls include play/pause, replay, seek, ten-second skips and speed. Playback pauses outside the foreground and releases on dismissal; cloud playback requires a full verified local copy. Required debug assembly, 261 host tests, lint and Android test APK assembly passed; device behavior remains unverified pending execution. No dependency, permission or TDLib changes are needed. [Details and official-source WhatsApp feasibility assessment](docs/AUDIO_AND_WHATSAPP.md): the user chose audio only plus documentation, with no WhatsApp integration implementation.
+
 ## Viewer and selection follow-up (2026-11-15)
 
 Read the reconnected phone's Android crash buffer: after-save failures were `IndexOutOfBoundsException` in the viewer pager key lookup; an earlier refresh also caused an invalid `subList` range. The viewer now freezes one immutable media list for its open session so page count, keys, content and preview windows cannot disagree during a gallery refresh. The refreshed library is visible after closing the viewer. Editor cleanup also leaves published preview bitmaps for GC, and successful save removes editor/player content before finishing.

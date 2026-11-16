@@ -6,6 +6,7 @@ import com.allen.televault.feature.home.MediaViewState
 import com.allen.televault.feature.home.forViewer
 import com.allen.televault.feature.home.readyPathFor
 import com.allen.televault.feature.home.supportsInAppMediaViewer
+import com.allen.televault.feature.home.isAudio
 import com.allen.televault.feature.files.onDriveFileSelected
 import org.junit.Assert.*
 import org.junit.Test
@@ -28,7 +29,7 @@ class CloudMediaViewerRoutingTest {
         }
     }
 
-    @Test fun documentsKeepTheExistingDownloadAndOpenDetailsFlow() {
+    @Test fun documentsRequestAnExternalOpenerInsteadOfTheMediaViewer() {
         for (document in listOf(file("application/pdf"), file("application/octet-stream"))) {
             var openedInViewer = false
             var openedAsDocument = false
@@ -37,6 +38,21 @@ class CloudMediaViewerRoutingTest {
             assertFalse(openedInViewer)
             assertTrue(openedAsDocument)
         }
+    }
+
+    @Test fun audioAndVoiceNotesUseThePlayerIncludingGenericMimeExtensions() {
+        val audio = listOf(file("audio/mpeg"), file("audio/ogg"), file("audio/mp4")) +
+            listOf("MP3", "m4a", "aac", "ogg", "oga", "opus", "wav", "flac", "amr").map {
+                file("application/octet-stream").copy(name = "voice.$it")
+            }
+        for (item in audio) {
+            var opened: CloudFileEntity? = null
+            onDriveFileSelected(item, { opened = it }, { fail("Audio must open in the player") })
+            assertTrue(item.isAudio())
+            assertEquals(item, opened)
+        }
+        assertFalse(file("application/pdf").copy(name = "voice.mp3").isAudio())
+        assertFalse(file("application/octet-stream").copy(name = "voice.mp3.txt").isAudio())
     }
 
     @Test fun filesWithGenericOctetStreamMimeTypeResolveByExtension() {

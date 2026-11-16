@@ -24,8 +24,8 @@ android {
         // Match the existing verified TDLib binaries; optional ML must not add unsupported ABIs.
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
         targetSdk = 37
-        versionCode = 13
-        versionName = "2.2"
+        versionCode = 14
+        versionName = "2.3"
         buildConfigField("String", "TDLIB_VERSION", quoted(tdlibProperties.getProperty("version")))
         buildConfigField("String", "TDLIB_COMMIT", quoted(tdlibProperties.getProperty("commit")))
 

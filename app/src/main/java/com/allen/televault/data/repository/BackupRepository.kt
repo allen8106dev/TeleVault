@@ -172,6 +172,22 @@ class BackupRepository @Inject constructor(
         enqueue(backup.copy(enabled = true, paused = false), preferences.values.first(), ExistingWorkPolicy.KEEP)
     }
     suspend fun disable() { preferences.backup(settings.first().copy(enabled = false)); work.cancelAllWorkByTag(TAG) }
+    suspend fun setAlbumBackup(album: String, enabled: Boolean) = mutex.withLock {
+        val account = vault.provider.currentAccountId()
+        val chat = requireNotNull(vault.destination.value) { "Choose private storage before enabling backup." }.id
+        val old = settings.first()
+        val videos = if (old.account == account && old.chat == chat) old.videos else false
+        val reviewed = preview(videos, emptySet())
+        check(reviewed.account == account && reviewed.chat == chat &&
+            vault.provider.currentAccountId() == account && vault.destination.value?.id == chat) { "Storage changed. Try again." }
+        check(settings.first() == old) { "Backup settings changed. Try again." }
+        check(dao.metadata("last_index_$account:$chat") != null) { "Complete cloud recovery before enabling backup." }
+        val next = BackupAlbumSelection.change(old, account, chat, reviewed.albums.keys, album, enabled)
+        dao.metadata(AppMetadataEntity("backup_scan_$account:$chat", "0"))
+        preferences.backup(next)
+        // Empty means "all folders" to the scanner, so the last folder explicitly disables backup.
+        if (!next.enabled) work.cancelAllWorkByTag(TAG)
+    }
     suspend fun pause(paused: Boolean) { preferences.backup(settings.first().copy(paused = paused)); if (paused) work.cancelAllWorkByTag(TAG) }
     suspend fun now() {
         val backup = settings.first()

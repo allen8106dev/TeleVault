@@ -35,37 +35,75 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
         .distinctUntilChanged().flatMapLatest { (account, chat) -> peopleRepository.observe(account, chat).onStart { emit(PeopleSnapshot(account, chat)) } }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), PeopleSnapshot())
     val peopleProgress = peopleRepository.progress.asStateFlow()
+    val peopleScanStats = combine(repository.provider.auth, repository.destination) { account, chat -> account.accountId to (chat?.id ?: 0L) }
+        .distinctUntilChanged().flatMapLatest { (account, chat) -> peopleRepository.scanStats(account, chat).onStart { emit(com.allen.televault.data.people.PeopleScanStats()) } }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), com.allen.televault.data.people.PeopleScanStats())
     val peopleReview = MutableStateFlow<com.allen.televault.data.people.PeopleReview?>(null)
+    val peopleReviewLoading = MutableStateFlow(false)
+    val peopleReviewError = MutableStateFlow<String?>(null)
+    val peopleMatchProgress = peopleRepository.matchProgress.asStateFlow()
+    @Volatile private var peopleReviewRequest = 0L
     private var reviewJob: Job? = null
+    private var reviewVisible = emptySet<String>()
+    private var reviewScope: Pair<Long, Long>? = null
+    private var peopleReviewOpen = false
     fun reviewPeople(visible: Set<String>) {
-        reviewJob?.cancel()
+        peopleReviewOpen = true
         val account = auth.value.accountId; val chat = destination.value?.id ?: 0L
+        if (reviewJob?.isActive == true && reviewVisible == visible && reviewScope == (account to chat)) return
+        reviewJob?.cancel()
+        val request = ++peopleReviewRequest
+        reviewVisible = visible.toSet()
+        reviewScope = account to chat
+        peopleReviewLoading.value = true
+        peopleReviewError.value = null
         reviewJob = viewModelScope.launch {
             try {
-                val candidate = peopleRepository.review(account, chat, visible)
-                com.allen.televault.core.common.InteractiveWorkBudget.shared.awaitIdle()
-                if (auth.value.accountId == account && destination.value?.id == chat) peopleReview.value = candidate
+                val candidate = peopleRepository.review(account, chat, visible,
+                    onCandidate = { ready -> withContext(Dispatchers.Main.immediate) {
+                        if (peopleReviewRequest == request && peopleReviewOpen && auth.value.accountId == account && destination.value?.id == chat)
+                            peopleReview.value = ready
+                    } })
+                if (peopleReviewRequest == request && auth.value.accountId == account && destination.value?.id == chat) peopleReview.value = candidate
             } catch (cancelled: CancellationException) { throw cancelled }
-            catch (_: Exception) { /* A suggestion failure never prevents browsing. */ }
+            catch (_: Exception) {
+                if (auth.value.accountId == account && destination.value?.id == chat)
+                    peopleReviewError.value = "Could not check the remaining matches. Try again."
+            } finally { if (currentCoroutineContext().isActive && peopleReviewRequest == request) peopleReviewLoading.value = false }
         }
     }
     fun answerPeopleReview(same: Boolean) {
         val pair = peopleReview.value ?: return
+        reviewJob?.cancel()
         peopleReview.value = null
         action {
             check(auth.value.accountId == pair.first.accountId && destination.value?.id == pair.first.chatId)
             peopleRepository.answerReview(pair.first.accountId, pair.first.chatId, pair, same)
+            if (peopleReviewOpen) reviewPeople(reviewVisible)
             peopleAutomation.requestGrouping(pair.first.accountId, pair.first.chatId)
         }
     }
     fun deferPeopleReview() {
         val pair = peopleReview.value ?: return
+        reviewJob?.cancel()
         peopleReview.value = null
         action {
             check(auth.value.accountId == pair.first.accountId && destination.value?.id == pair.first.chatId)
             peopleRepository.deferReview(pair.first.accountId, pair.first.chatId, pair)
+            if (peopleReviewOpen) reviewPeople(reviewVisible)
             peopleAutomation.requestGrouping(pair.first.accountId, pair.first.chatId)
         }
+    }
+    fun resumePeopleReview() = action {
+        peopleRepository.resumeReview(auth.value.accountId, destination.value?.id ?: 0L)
+        reviewJob?.cancel()
+        if (peopleReviewOpen) reviewPeople(reviewVisible)
+    }
+    fun stopPeopleReview() {
+        peopleReviewRequest++
+        peopleReviewOpen = false
+        reviewJob?.cancel(); reviewJob = null
+        peopleReviewLoading.value = false
     }
     fun peopleCover(face: FaceSampleEntity, deviceUri: String?): Flow<ByteArray?> = flow {
         fun current() = auth.value.accountId == face.accountId && destination.value?.id == face.chatId
@@ -183,7 +221,11 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
         viewModelScope.launch {
             combine(auth, destination) { account, chat -> account.accountId to (chat?.id ?: 0L) }.distinctUntilChanged().collect {
                 reviewJob?.cancel()
+                peopleReviewRequest++
                 peopleReview.value = null
+                peopleReviewOpen = false
+                peopleReviewLoading.value = false
+                peopleReviewError.value = null
             }
         }
         mediaChangeRegistration = runCatching { media.observeChanges { mediaChangeVersion.incrementAndGet() } }.getOrNull()
@@ -704,6 +746,9 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
     }
     fun enableExistingBackup() = action("Automatic backup enabled.") { backup.enableExisting() }
     fun disableBackup() = action { backup.disable() }
+    fun setDeviceAlbumBackup(album: String, enabled: Boolean) = action(if (enabled) "Folder backup enabled." else "Folder backup disabled.") {
+        backup.setAlbumBackup(album, enabled)
+    }
     fun pauseBackup(paused: Boolean) = action { backup.pause(paused) }
     fun refreshBackupCooldown(accountId: Long) {
         if (accountId != 0L) viewModelScope.launch(Dispatchers.IO) { backup.refreshCooldown(accountId) }
@@ -779,6 +824,13 @@ internal fun CloudFileEntity.resolvedMimeType(): String {
         "webm" -> "video/webm"
         "3gp", "3gpp" -> "video/3gpp"
         "mov" -> "video/quicktime"
+        "mp3" -> "audio/mpeg"
+        "m4a" -> "audio/mp4"
+        "aac" -> "audio/aac"
+        "ogg", "oga", "opus" -> "audio/ogg"
+        "wav" -> "audio/wav"
+        "flac" -> "audio/flac"
+        "amr" -> "audio/amr"
         else -> runCatching { android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)?.lowercase() }.getOrNull() ?: cleanMime
     }
 }
@@ -789,9 +841,12 @@ internal fun CloudFileEntity.isVideo(): Boolean =
 internal fun CloudFileEntity.isImage(): Boolean =
     resolvedMimeType().startsWith("image/")
 
+internal fun CloudFileEntity.isAudio(): Boolean =
+    resolvedMimeType().startsWith("audio/")
+
 internal fun CloudFileEntity.supportsInAppMediaViewer(): Boolean {
     val mime = resolvedMimeType()
-    return mime.startsWith("image/") || mime.startsWith("video/")
+    return mime.startsWith("image/") || mime.startsWith("video/") || mime.startsWith("audio/")
 }
 
 /** Viewer rendering ignores byte ticks while preserving verification and errors. */

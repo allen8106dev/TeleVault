@@ -10,12 +10,14 @@ import com.allen.televault.domain.model.*
 import com.allen.televault.domain.people.*
 import com.allen.televault.domain.repository.CloudStorageProvider
 import kotlinx.coroutines.flow.*
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.*
 import org.junit.*
 import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
 import java.lang.reflect.Proxy
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /** Uses real Room transactions and Android Keystore; no network or installed personal vault mutations. */
 class PeopleRepositoryTest {
@@ -116,6 +118,208 @@ class PeopleRepositoryTest {
         Unit
     }
 
+    private fun plane(axis: Int, x: Float = 1f, y: Float = 0f) = FaceMath.normalized(FloatArray(128).apply {
+        this[axis] = x; this[axis + 1] = y
+    })
+
+    @Test fun savedGroupsMergeAndOfferQuestionsWhileAScanIsWaitingForModels() = runBlocking {
+        repository.configure(account, chat, false)
+        seed("clear-a", "clear-one", plane(0), "Alice")
+        seed("clear-b", "clear-two", plane(0, .99f, .01f))
+        seed("uncertain-a", "question-one", plane(2))
+        seed("uncertain-b", "question-two", plane(2, .42f, .9075f))
+        val preparing = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+        val scan = launch(Dispatchers.IO) {
+            repository.scan(account, chat,
+                listOf(PeoplePhotoSource(DevicePhoto("content://test/new-photo", "new.jpg", "image/jpeg", 1L), null)),
+                stillCurrent = { true }, report = {
+                    if (it.stage == "Preparing recognition models") {
+                        preparing.complete(Unit)
+                        check(release.await(20, TimeUnit.SECONDS))
+                        // Stop before model preparation; this regression requires no model/network access.
+                        throw CancellationException("Test scan released")
+                    }
+                })
+        }
+        try {
+            withTimeout(10_000) {
+                preparing.await()
+                val question = requireNotNull(repository.review(account, chat,
+                    setOf("clear-one", "clear-two", "question-one", "question-two")))
+                assertEquals(setOf("uncertain-a", "uncertain-b"),
+                    setOf(question.first.personId, question.second.personId))
+                assertTrue(scan.isActive)
+                val people = db.dao().observePeople(account, chat).first()
+                assertEquals(3, people.size)
+                assertEquals("Alice", people.single { it.id == "clear-a" }.name)
+            }
+        } finally {
+            release.countDown()
+            scan.cancelAndJoin()
+        }
+        Unit
+    }
+
+    @Test fun openingPeopleMergesClearDuplicatesEvenWithAnUnansweredQuestion() = runBlocking {
+        repository.configure(account, chat, false)
+        seed("uncertain-a", "question-a", plane(0))
+        seed("uncertain-b", "question-b", plane(0, .42f, .9075f))
+        val question = requireNotNull(repository.review(account, chat, setOf("question-a", "question-b")))
+        seed("clear-a", "clear-one", plane(2), "Alice")
+        seed("clear-b", "clear-two", plane(2, .99f, .01f))
+        val visible = setOf("question-a", "question-b", "clear-one", "clear-two")
+        val next = requireNotNull(repository.review(account, chat, visible))
+        assertEquals(question.first.id, next.first.id)
+        assertEquals(question.second.id, next.second.id)
+        assertEquals(3, db.dao().observePeople(account, chat).first().size)
+        assertEquals(2, db.dao().observeFaces(account, chat).first().count { it.personId == "clear-a" })
+        Unit
+    }
+
+    @Test fun anOldPeakPhotoQuestionIsReplacedWithTheActuallyUncertainSamples() = runBlocking {
+        repository.configure(account, chat, false)
+        val firstPeak = seed("a", "same-a", plane(0))
+        val secondPeak = seed("b", "same-b", plane(0))
+        val firstUncertain = seed("a", "pose-a", plane(2))
+        val secondUncertain = seed("b", "pose-b", plane(2, .42f, .9075f))
+        db.dao().metadata(AppMetadataEntity("people_review_pending_7_-100", "${firstPeak.id}:${secondPeak.id}"))
+        val offered = mutableListOf<PeopleReview>()
+        val question = requireNotNull(repository.review(account, chat,
+            setOf("same-a", "same-b", "pose-a", "pose-b"), onCandidate = { it?.let(offered::add) }))
+        assertEquals(setOf(firstUncertain.id, secondUncertain.id), setOf(question.first.id, question.second.id))
+        assertTrue(offered.isNotEmpty())
+        assertTrue(offered.all { setOf(it.first.id, it.second.id) == setOf(firstUncertain.id, secondUncertain.id) })
+        assertEquals(2, db.dao().observePeople(account, chat).first().size)
+        repository.answerReview(account, chat, question, same = false)
+        assertNull(repository.review(account, chat, setOf("same-a", "same-b", "pose-a", "pose-b")))
+        Unit
+    }
+
+    @Test fun answersContinueThroughEveryQuestionAndRememberTheResults() = runBlocking {
+        for (i in 0..2) {
+            seed("pair-$i-a", "photo-$i-a", plane(i * 2))
+            seed("pair-$i-b", "photo-$i-b", plane(i * 2, .42f, .9075f))
+        }
+        val visible = db.dao().observeFaces(account, chat).first().map { it.mediaKey }.toSet()
+        val answered = mutableSetOf<String>()
+        repeat(3) { index ->
+            val question = requireNotNull(repository.review(account, chat, visible))
+            assertTrue(answered.add(PeoplePolicy.pair(question.first.personId, question.second.personId)))
+            repository.answerReview(account, chat, question, same = index == 0)
+        }
+        assertNull(repository.review(account, chat, visible))
+        assertEquals(5, db.dao().observePeople(account, chat).first().size)
+        assertEquals(2, db.dao().observeMetadataPrefix("people_rejected_7_-100_").first().size)
+        Unit
+    }
+
+    @Test fun questionsReachBeyondThirtyTwoGroupsAndVisibleSubsetsTerminate() = runBlocking {
+        repeat(40) { seed("early-%02d".format(it), "filler-$it", plane(it + 4)) }
+        seed("z-a", "last-a", plane(0))
+        seed("z-b", "last-b", plane(0, .42f, .9075f))
+        seed("zz-hidden", "hidden", plane(80))
+        val visible = db.dao().observeFaces(account, chat).first().map { it.mediaKey }.toSet() - "hidden"
+        val question = kotlinx.coroutines.withTimeout(30_000) { requireNotNull(repository.review(account, chat, visible)) }
+        assertEquals(setOf("z-a", "z-b"), setOf(question.first.personId, question.second.personId))
+        val subset = kotlinx.coroutines.withTimeout(30_000) { repository.review(account, chat, setOf("last-a", "last-b")) }
+        assertNotNull(subset)
+        Unit
+    }
+
+    @Test fun maybeLaterPausesTheWholeQueueButNotClearMergesAndExpiryRestoresQuestions() = runBlocking {
+        repository.configure(account, chat, false)
+        seed("a", "one", plane(0))
+        seed("b", "two", plane(0, .42f, .9075f))
+        seed("c", "three", plane(2))
+        seed("d", "four", plane(2, .42f, .9075f))
+        val first = requireNotNull(repository.review(account, chat, setOf("one", "two", "three", "four")))
+        val before = System.currentTimeMillis()
+        repository.deferReview(account, chat, first)
+        val stored = requireNotNull(db.dao().metadata("people_review_resume_7_-100")).value.toLong()
+        assertTrue(stored >= before + FaceGroupPolicy.REVIEW_INTERVAL_MS)
+        assertTrue(repository.observe(account, chat).first().reviewResumeAt > before)
+        seed("clear-a", "clear-one", plane(4))
+        seed("clear-b", "clear-two", plane(4, .99f, .01f))
+        val visible = db.dao().observeFaces(account, chat).first().map { it.mediaKey }.toSet()
+        assertNull(repository.review(account, chat, visible))
+        assertEquals(5, db.dao().observePeople(account, chat).first().size)
+        assertTrue(db.dao().observeMetadataPrefix("people_rejected_7_-100_").first().isEmpty())
+        assertNull(db.dao().metadata("people_review_resume_8_-100"))
+        db.dao().metadata(AppMetadataEntity("people_review_resume_7_-100", (System.currentTimeMillis() - 1).toString()))
+        assertNotNull(repository.review(account, chat, visible))
+        repository.deferReview(account, chat, requireNotNull(repository.review(account, chat, visible)))
+        repository.resumeReview(account, chat)
+        assertNotNull(repository.review(account, chat, visible))
+        Unit
+    }
+
+    @Test fun foregroundReviewHonorsTheAutomaticGroupingPause() = runBlocking {
+        repository.configure(account, chat, false)
+        seed("a", "one", plane(0))
+        seed("b", "two", plane(0, .99f, .01f))
+        repository.pause(account, chat, true)
+        assertNotNull(repository.review(account, chat, setOf("one", "two")))
+        assertEquals(2, db.dao().observePeople(account, chat).first().size)
+        repository.pause(account, chat, false)
+        assertNull(repository.review(account, chat, setOf("one", "two")))
+        assertEquals(1, db.dao().observePeople(account, chat).first().size)
+        Unit
+    }
+
+    @Test fun readyQuestionsCanBeAnsweredBeforeTheRemainingMergesFinish() = runBlocking {
+        repository.configure(account, chat, false)
+        seed("clear-a", "clear-a-photo", plane(0), "Alice")
+        seed("clear-b", "clear-b-photo", plane(0, .99f, .01f))
+        seed("clear-c", "clear-c-photo", plane(2))
+        seed("clear-d", "clear-d-photo", plane(2, .99f, .01f))
+        seed("question-a", "question-a-photo", plane(4))
+        seed("question-b", "question-b-photo", plane(4, .42f, .9075f))
+        val visible = db.dao().observeFaces(account, chat).first().map { it.mediaKey }.toSet()
+        var offered: PeopleReview? = null
+        var committedMerges = 0
+        try {
+            repository.review(account, chat, visible, onCandidate = { candidate ->
+                if (candidate != null) {
+                    offered = candidate
+                    throw kotlinx.coroutines.CancellationException("User answers the ready question")
+                }
+            }, report = { committedMerges = it.mergedGroups })
+            fail("A question should be published before the complete pass returns")
+        } catch (_: kotlinx.coroutines.CancellationException) { }
+        assertNotNull(offered)
+        assertEquals(1, committedMerges)
+        assertEquals(5, db.dao().observePeople(account, chat).first().size)
+        repository.answerReview(account, chat, requireNotNull(offered), same = false)
+        assertNull(repository.review(account, chat, visible))
+        assertEquals(4, db.dao().observePeople(account, chat).first().size)
+        assertEquals(1, db.dao().observeMetadataPrefix("people_rejected_7_-100_").first().size)
+        Unit
+    }
+
+    @Test fun questionsArePublishedBeforeLaterGroupWindowsComplete() = runBlocking {
+        seed("a", "first-a", plane(0))
+        seed("b", "first-b", plane(0, .42f, .9075f))
+        repeat(40) { seed("z-%02d".format(it), "filler-$it", plane(it + 4)) }
+        val visible = db.dao().observeFaces(account, chat).first().map { it.mediaKey }.toSet()
+        var reports = 0
+        var question: PeopleReview? = null
+        try {
+            repository.review(account, chat, visible, onCandidate = { candidate ->
+                if (candidate != null) {
+                    question = candidate
+                    assertEquals(1, reports) // Just the first completed comparison window.
+                    throw kotlinx.coroutines.CancellationException("Display the first ready question")
+                }
+            }, report = { if (it.checkedGroups > 0) reports++ })
+            fail("The UI should receive the first question before all windows finish")
+        } catch (_: kotlinx.coroutines.CancellationException) { }
+        assertNotNull(question)
+        repository.answerReview(account, chat, requireNotNull(question), same = false)
+        assertNull(repository.review(account, chat, visible))
+        Unit
+    }
+
     @Test fun aZeroFaceCheckpointPreventsOpeningTheImageOrPreparingModelsAgain() = runBlocking {
         repository.configure(account, chat, false)
         val photo = DevicePhoto("content://test/not-opened", "empty.jpg", "image/jpeg", 1, 100, 2)
@@ -125,6 +329,45 @@ class PeopleRepositoryTest {
         assertFalse(repository.scan(account, chat, listOf(source), { true }) { reported = true })
         assertFalse(reported)
         assertEquals(source.signature, db.dao().faceScan(account, chat, source.key)?.signature)
+        val stats = repository.scanStats(account, chat).first()
+        assertEquals(1, stats.completed)
+        assertEquals(1, stats.total)
+        assertEquals(100, stats.percent)
+        assertEquals(0, repository.scanStats(8, chat).first().total)
+        Unit
+    }
+
+    @Test fun backgroundComparisonCommitsIndependentMergesAndPublishesProgress() = runBlocking {
+        repository.configure(account, chat, false)
+        seed("a", "a-photo", plane(0), "Alice")
+        seed("b", "b-photo", plane(0, .999f, .001f))
+        seed("c", "c-photo", plane(4), "Bob")
+        seed("d", "d-photo", plane(4, .999f, .001f))
+        repository.consolidate(account, chat) { true }
+        assertEquals(2, db.dao().observePeople(account, chat).first().size)
+        assertEquals(4, db.dao().observeFaces(account, chat).first().size)
+        val progress = repository.matchProgress.value
+        assertEquals(account, progress.account)
+        assertEquals(chat, progress.chat)
+        assertEquals(2, progress.mergedGroups)
+        assertEquals(progress.indexGroups, progress.preparedGroups)
+        assertEquals(progress.windowGroups, progress.scoredGroups)
+        assertEquals(setOf("Alice", "Bob"), db.dao().observePeople(account, chat).first().map { it.name }.toSet())
+        Unit
+    }
+
+    @Test fun comparisonProgressCountsCommittedWindowsAndReachesTheActualTotal() = runBlocking {
+        repository.configure(account, chat, false)
+        repeat(40) { seed("person-%02d".format(it), "photo-$it", plane(it * 2), "Person $it") }
+        val visible = db.dao().observeFaces(account, chat).first().mapTo(hashSetOf()) { it.mediaKey }
+        val reports = mutableListOf<PeopleMatchProgress>()
+        assertNull(repository.review(account, chat, visible, report = { reports += it }))
+        val measured = reports.filter { !it.waitingForAnalysis && it.totalGroups > 0 }
+        assertEquals(0, measured.first().checkedGroups)
+        assertTrue(measured.any { it.checkedGroups == 32 && it.totalGroups == 40 })
+        assertEquals(40, measured.last().checkedGroups)
+        assertEquals(40, measured.last().totalGroups)
+        assertTrue(measured.all { it.checkedGroups in 0..it.totalGroups && it.pass == 1 })
         Unit
     }
 

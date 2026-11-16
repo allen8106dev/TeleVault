@@ -38,13 +38,15 @@ import com.allen.televault.data.local.PersonEntity
 import com.allen.televault.feature.home.VaultViewModel
 
 @Composable
-internal fun PeopleScreen(vm: VaultViewModel, library: List<GalleryItem>, onBack: () -> Unit, onPhoto: (GalleryItem) -> Unit, onConnect: () -> Unit) {
+internal fun PeopleScreen(vm: VaultViewModel, library: List<GalleryItem>, onBack: () -> Unit, onPhoto: (GalleryItem) -> Unit, onConnect: () -> Unit, initialPersonId: String? = null) {
     val auth by vm.auth.collectAsStateWithLifecycle()
     val destination by vm.destination.collectAsStateWithLifecycle()
     val snapshot by vm.people.collectAsStateWithLifecycle()
     val runningFlow = remember(auth.accountId, destination?.id) { vm.peopleProgress.map { it.running && it.account == auth.accountId && it.chat == destination?.id }.distinctUntilChanged() }
     val running by runningFlow.collectAsStateWithLifecycle(false)
+    val matchingProgress by vm.peopleMatchProgress.collectAsStateWithLifecycle()
     val review by vm.peopleReview.collectAsStateWithLifecycle()
+    val reviewError by vm.peopleReviewError.collectAsStateWithLifecycle()
     val busy by vm.busy.collectAsStateWithLifecycle()
     val current = snapshot.account == auth.accountId && snapshot.chat == destination?.id
     val presentation by produceState(PeoplePresentation(), snapshot, library, current) {
@@ -56,6 +58,7 @@ internal fun PeopleScreen(vm: VaultViewModel, library: List<GalleryItem>, onBack
     val data = if (current && presentation.account == auth.accountId && presentation.chat == destination?.id) presentation else PeoplePresentation()
     val images = data.images
     val byKey = data.byKey
+    val latestReviewKeys by rememberUpdatedState(byKey.keys)
     val gridStates = rememberSaveableStateHolder()
     val covers = data.covers
     val photoCounts = data.counts
@@ -65,14 +68,29 @@ internal fun PeopleScreen(vm: VaultViewModel, library: List<GalleryItem>, onBack
         groups.filter { it.name.ifBlank { "Unnamed person" }.contains(search.trim(), ignoreCase = true) }
     }
     var includeCloud by rememberSaveable { mutableStateOf(true) }
-    LaunchedEffect(current, snapshot.pendingReview, snapshot.faces, byKey) {
+    LaunchedEffect(current, snapshot.pendingReview, snapshot.faces, snapshot.enabled, snapshot.paused, byKey) {
         if (current) {
             kotlinx.coroutines.delay(350)
             InteractiveWorkBudget.shared.awaitIdle()
-            vm.reviewPeople(byKey.keys)
+            vm.reviewPeople(latestReviewKeys)
         }
     }
-    var selected by rememberSaveable(auth.accountId, destination?.id) { mutableStateOf<String?>(null) }
+    var reviewClock by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(current, snapshot.reviewResumeAt) {
+        reviewClock = System.currentTimeMillis()
+        if (current && snapshot.reviewResumeAt > reviewClock) {
+            kotlinx.coroutines.delay(snapshot.reviewResumeAt - reviewClock)
+            reviewClock = System.currentTimeMillis()
+            vm.reviewPeople(latestReviewKeys)
+        }
+    }
+    androidx.lifecycle.compose.LifecycleEventEffect(androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+        reviewClock = System.currentTimeMillis()
+        if (current) vm.reviewPeople(latestReviewKeys)
+    }
+    var selected by rememberSaveable(auth.accountId, destination?.id, initialPersonId) { mutableStateOf(initialPersonId) }
+    LaunchedEffect(initialPersonId) { selected = initialPersonId }
+    var showProgress by rememberSaveable { mutableStateOf(false) }
     var consent by remember { mutableStateOf(false) }
     var forget by remember { mutableStateOf(false) }
     var rename by remember { mutableStateOf<PersonEntity?>(null) }
@@ -81,12 +99,24 @@ internal fun PeopleScreen(vm: VaultViewModel, library: List<GalleryItem>, onBack
     var menu by remember { mutableStateOf(false) }
     val person = groups.firstOrNull { it.id == selected }
     val displayedFaces = if (person == null) data.overview else data.photos[person.id].orEmpty()
-    DisposableEffect(Unit) { onDispose { vm.thumbnailWindow("people", emptyList()) } }
+    DisposableEffect(Unit) { onDispose { vm.stopPeopleReview(); vm.thumbnailWindow("people", emptyList()) } }
     BackHandler { if (selected != null) selected = null else onBack() }
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = { if (selected != null) selected = null else onBack() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back from People") }
             Text(person?.name?.ifBlank { "Unnamed person" } ?: "People", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+            TextButton(onClick = { showProgress = true }) {
+                Icon(Icons.Default.Info, "People analysis progress", Modifier.size(20.dp))
+                val match = matchingProgress.takeIf { it.account == auth.accountId && it.chat == destination?.id }
+                val percent = match?.let {
+                    when {
+                        it.indexGroups > 0 && it.preparedGroups < it.indexGroups -> PhotoBrowsePolicy.percent(it.preparedGroups, it.indexGroups)
+                        it.windowGroups > 0 -> PhotoBrowsePolicy.percent(it.scoredGroups, it.windowGroups)
+                        else -> PhotoBrowsePolicy.percent(it.checkedGroups, it.totalGroups)
+                    }
+                }
+                if (percent != null) Text(" $percent%", style = MaterialTheme.typography.labelSmall)
+            }
             if (person == null && current && snapshot.enabled) Box {
                 IconButton(onClick = { menu = true }) { Icon(Icons.Default.MoreVert, "People options") }
                 DropdownMenu(menu, onDismissRequest = { menu = false }) {
@@ -110,12 +140,17 @@ internal fun PeopleScreen(vm: VaultViewModel, library: List<GalleryItem>, onBack
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp))
             if (auth.accountId == 0L || destination == null) Button(onClick = onConnect, modifier = Modifier.padding(16.dp)) { Text("Choose storage") }
             else if (current && !snapshot.enabled) Button(onClick = { consent = true }, modifier = Modifier.padding(16.dp), enabled = images.isNotEmpty() && !busy) { Text("Set up People") }
-            if (running) LinearProgressIndicator(Modifier.fillMaxWidth())
-            val candidate = review?.takeIf { it.first.accountId == auth.accountId && it.first.chatId == destination?.id &&
+            val reviewsPaused = current && snapshot.reviewResumeAt > reviewClock
+            if (reviewError != null && !reviewsPaused) Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(reviewError.orEmpty(), Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                TextButton(onClick = { vm.reviewPeople(byKey.keys) }) { Text("Try again") }
+            }
+            val candidate = review?.takeIf { !reviewsPaused && it.first.mediaKey in byKey && it.second.mediaKey in byKey && it.first.accountId == auth.accountId && it.first.chatId == destination?.id &&
                 it.first.personId in groups.map { group -> group.id } && it.second.personId in groups.map { group -> group.id } }
             if (candidate != null) Surface(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceContainerLow) {
                 Column(Modifier.padding(16.dp)) {
                     Text("Are these two the same person?", style = MaterialTheme.typography.titleSmall)
+                    Text("Answer to see the next uncertain match.", style = MaterialTheme.typography.bodySmall)
                     Row(Modifier.padding(vertical = 12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         PeopleImage(vm, byKey[candidate.first.mediaKey], candidate.first, Modifier.weight(1f).aspectRatio(1f))
                         PeopleImage(vm, byKey[candidate.second.mediaKey], candidate.second, Modifier.weight(1f).aspectRatio(1f))
@@ -123,8 +158,8 @@ internal fun PeopleScreen(vm: VaultViewModel, library: List<GalleryItem>, onBack
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         TextButton(onClick = { vm.answerPeopleReview(true) }, enabled = !busy) { Text("Same") }
                         TextButton(onClick = { vm.answerPeopleReview(false) }, enabled = !busy) { Text("Different") }
-                        TextButton(onClick = vm::deferPeopleReview, enabled = !busy) { Text("Not sure") }
                     }
+                    TextButton(onClick = vm::deferPeopleReview, enabled = !busy) { Text("Maybe later · 24 hours") }
                 }
             }
         }
@@ -167,6 +202,7 @@ internal fun PeopleScreen(vm: VaultViewModel, library: List<GalleryItem>, onBack
             Text(if (images.isEmpty()) "No photos yet" else "No people yet", Modifier.padding(24.dp))
         }
     }
+    if (showProgress) PeopleProgressDialog(vm, onDismiss = { showProgress = false })
     if (consent) AlertDialog(onDismissRequest = { consent = false }, title = { Text("Find people in your photos?") }, text = {
         Column(Modifier.heightIn(max = 420.dp).verticalScroll(com.allen.televault.core.common.rememberTrackedScrollState())) {
             Text("Group people automatically on this device. Recognition models download once (about 37 MB). Face data stays here. You can correct a match or forget the index at any time.")
@@ -207,7 +243,7 @@ internal fun PeopleScreen(vm: VaultViewModel, library: List<GalleryItem>, onBack
 }
 
 @Composable
-private fun PeopleImage(vm: VaultViewModel, photo: GalleryItem?, face: FaceSampleEntity?, modifier: Modifier) {
+internal fun PeopleImage(vm: VaultViewModel, photo: GalleryItem?, face: FaceSampleEntity?, modifier: Modifier) {
     val flow = remember(photo?.cloud?.key) { photo?.cloud?.let { vm.thumbnailState(it.key) } }
     val state = flow?.collectAsStateWithLifecycle()?.value
     val coverFlow = remember(face?.id, face?.accountId, face?.chatId, photo?.deviceUri) {

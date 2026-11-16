@@ -39,6 +39,13 @@ import com.allen.televault.feature.home.VaultViewModel
 import com.allen.televault.feature.files.DriveScreen
 import com.allen.televault.feature.files.DriveMediaViewerLayer
 import com.allen.televault.feature.files.onDriveFileSelected
+import com.allen.televault.feature.files.documentViewIntent
+import com.allen.televault.feature.home.resolvedMimeType
+import androidx.compose.ui.platform.LocalContext
+import android.content.Intent
+import android.content.ClipData
+import android.content.ActivityNotFoundException
+import kotlinx.coroutines.CancellationException
 import com.allen.televault.feature.photos.PhotosScreen
 import com.allen.televault.feature.backup.BackupScreen
 import com.allen.televault.feature.settings.SettingsScreen
@@ -94,6 +101,27 @@ fun TeleVaultApp(vm: VaultViewModel, prefs: Preferences) {
     var settingsSectionRequest by remember { mutableStateOf<String?>(null) }
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    var openingDocument by remember(auth.accountId, destination?.id) { mutableStateOf<CloudFileEntity?>(null) }
+    var documentJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    DisposableEffect(auth.accountId, destination?.id) { onDispose { documentJob?.cancel() } }
+    fun openDocument(file: CloudFileEntity) {
+        if (openingDocument != null) return
+        openingDocument = file
+        documentJob = scope.launch {
+            try {
+                val uri = vm.prepareShareUri(file)
+                if (vm.auth.value.accountId != file.accountId || vm.destination.value?.id != file.chatId) return@launch
+                val intent = documentViewIntent(file, uri)
+                if (context.packageManager.queryIntentActivities(intent, android.content.pm.PackageManager.MATCH_DEFAULT_ONLY).isEmpty())
+                    vm.message.value = "No installed app can open this file type. Install a compatible viewer, then try again."
+                else context.startActivity(Intent.createChooser(intent, "Open ${file.name}"))
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: ActivityNotFoundException) { vm.message.value = "No installed app can open this file type." }
+            catch (_: Exception) { vm.message.value = "This file could not be prepared. Check your connection and try again." }
+            finally { openingDocument = null }
+        }
+    }
     LaunchedEffect(auth.accountId, destination?.id) { driveViewerFile = null; detail = null; saving = null }
     val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
         val file = saving; saving = null
@@ -191,7 +219,7 @@ fun TeleVaultApp(vm: VaultViewModel, prefs: Preferences) {
                     }) }
                     composable("files") {
                         key(auth.accountId, destination?.id) {
-                            DriveScreen(files, managedFolders, destination, auth, vm, onConnect = { settings() }, onFile = { file -> onDriveFileSelected(file, showMedia = { detail = null; driveViewerFile = it }, showDetails = { detail = it }) }, onDetails = { detail = it })
+                            DriveScreen(files, managedFolders, destination, auth, vm, onConnect = { settings() }, onFile = { file -> onDriveFileSelected(file, showMedia = { detail = null; driveViewerFile = it }, showDetails = ::openDocument) }, onDetails = { detail = it })
                         }
                     }
                     composable("backup") {
@@ -215,6 +243,10 @@ fun TeleVaultApp(vm: VaultViewModel, prefs: Preferences) {
                 }
             }
         }
+        if (openingDocument != null) AlertDialog(onDismissRequest = { documentJob?.cancel() },
+            title = { Text("Opening document") }, text = { Row(verticalAlignment = Alignment.CenterVertically) {
+                CircularProgressIndicator(Modifier.size(24.dp)); Spacer(Modifier.width(12.dp)); Text("Preparing ${openingDocument?.name.orEmpty()}")
+            } }, confirmButton = { TextButton(onClick = { documentJob?.cancel() }) { Text("Cancel") } })
         detail?.let { file ->
             val current = files.firstOrNull { it.key == file.key } ?: file
             var showVerification by remember(file.key) { mutableStateOf(false) }

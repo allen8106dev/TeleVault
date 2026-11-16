@@ -21,10 +21,10 @@ class VerifiedMediaCacheTest {
         repeat(2) { cache.use(cloud, 1024, { downloads++; source }) { assertEquals(source.readText(), it.readText()) } }
         assertEquals(1, downloads)
     }
-    @Test fun cloudImageAndVideoAreCachedOnlyAfterVerifiedDownload() = runBlocking {
+    @Test fun cloudImageVideoAndAudioAreCachedOnlyAfterVerifiedDownload() = runBlocking {
         val source = original()
         val cache = VerifiedMediaCache(temp.newFolder())
-        for ((message, mime) in listOf(11L to "image/jpeg", 12L to "video/mp4")) {
+        for ((message, mime) in listOf(11L to "image/jpeg", 12L to "video/mp4", 13L to "audio/ogg")) {
             var shown: File? = null
             cache.use(metadata(source, message).copy(mimeType = mime), 1024, { source }) { shown = it }
             assertNotNull(shown)
@@ -106,11 +106,23 @@ class VerifiedMediaCacheTest {
         catch (_: IllegalArgumentException) { }
     }
     @Test fun activeViewerSurvivesClearAndOriginalIsNeverDeleted() = runBlocking {
-        val source = original(); val cloud = metadata(source); val cache = VerifiedMediaCache(temp.newFolder())
+        val source = original(); val cloud = metadata(source).copy(name = "voice.opus", mimeType = "audio/ogg"); val cache = VerifiedMediaCache(temp.newFolder())
         cache.use(cloud, 1024, { source }) {
             cache.clear(); assertTrue(it.isFile); assertTrue(source.isFile)
         }
         cache.clear(); assertEquals(0, cache.bytes()); assertTrue(source.isFile)
+    }
+    @Test fun corruptAudioNeverReachesPlaybackAndCanBeRetried() = runBlocking {
+        val source = original()
+        val cloud = metadata(source).copy(name = "voice.opus", mimeType = "audio/ogg")
+        val corrupt = temp.newFile().apply { writeText("x".repeat(source.length().toInt())) }
+        val cache = VerifiedMediaCache(temp.newFolder())
+        try {
+            cache.use(cloud, 1024, { corrupt }) { fail("Unverified audio must not reach playback") }
+            fail("Expected hash rejection")
+        } catch (_: IllegalStateException) { }
+        assertEquals(0L, cache.bytes())
+        cache.use(cloud, 1024, { source }) { assertTrue(VerifiedMediaCache.valid(it, cloud)) }
     }
     @Test fun budgetEvictsLeastRecentlyUsedUnleasedFiles() = runBlocking {
         val source = original(); val cache = VerifiedMediaCache(temp.newFolder()); val budget = source.length() * 2

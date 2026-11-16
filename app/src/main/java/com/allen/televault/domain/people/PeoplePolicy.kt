@@ -6,7 +6,7 @@ internal object PeoplePolicy {
         items.sortedWith(compareByDescending<T> { name(it).isNotBlank() }
             .thenByDescending(count).thenBy { name(it).trim().lowercase(java.util.Locale.ROOT) }.thenBy(id))
 
-    fun pair(a: String, b: String): String = listOf(a, b).sorted().joinToString(":")
+    fun pair(a: String, b: String): String = if (a <= b) "$a:$b" else "$b:$a"
 
     /** All learned appearances survive a merge; runner-up ambiguity still prevents guessing. */
     fun match(vector: FloatArray, groups: Map<String, List<FloatArray>>, excluded: Set<String>): String? {

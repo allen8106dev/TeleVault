@@ -42,4 +42,14 @@ class FileBrowsingTest {
         assertEquals(listOf(video), FileBrowsing.visible(listOf(photo, video), "", FileKind.VIDEOS, null, "", "Name"))
         assertTrue(FileBrowsing.visible(listOf(photo, video), "", FileKind.DOCUMENTS, null, "", "Name").isEmpty())
     }
+
+    @Test fun audioFilterIncludesGenericMimeVoiceNotesAndExcludesDocuments() {
+        val voice = file("a", "PTT.opus", "application/octet-stream")
+        val music = file("b", "song.mp3", "audio/mpeg")
+        val document = file("c", "transcript.txt")
+        assertEquals(setOf(voice, music), FileBrowsing.visible(listOf(voice, music, document), "",
+            FileKind.AUDIO, null, "", "Name").toSet())
+        assertEquals(listOf(document), FileBrowsing.visible(listOf(voice, music, document), "",
+            FileKind.DOCUMENTS, null, "", "Name"))
+    }
 }

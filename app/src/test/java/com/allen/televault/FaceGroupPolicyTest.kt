@@ -8,6 +8,55 @@ class FaceGroupPolicyTest {
     private fun vector(x: Float, y: Float) = FaceMath.normalized(FloatArray(128).apply { this[0] = x; this[1] = y })
     private fun group(id: String, x: Float, y: Float, name: String = "") = FaceGroupEvidence(id, name, listOf(vector(x, y)))
 
+    @Test fun independentClearPairsMergeTogetherWithoutReusingAnIdentity() {
+        val groups = listOf(group("a", 1f, 0f), group("b", .999f, .001f),
+            group("c", 0f, 1f), group("d", .001f, .999f))
+        val result = FaceGroupPolicy.decide(groups, emptySet(), maxMerges = 16)
+        assertEquals(setOf("a:b", "c:d"), result.merges.map { PeoplePolicy.pair(it.a, it.b) }.toSet())
+        assertEquals(4, result.merges.flatMap { listOf(it.a, it.b) }.toSet().size)
+        assertNull(result.review)
+        assertEquals(1, FaceGroupPolicy.decide(groups, emptySet()).merges.size)
+    }
+
+    @Test fun batchedMergesStillRespectNegativesNamesAndGlobalCompetitors() {
+        val groups = listOf(group("a", 1f, 0f, "Alice"), group("b", .999f, .001f, "Bob"),
+            group("c", 0f, 1f), group("d", .001f, .999f))
+        val result = FaceGroupPolicy.decide(groups, setOf(PeoplePolicy.pair("c", "d")), maxMerges = 16)
+        assertTrue(result.merges.isEmpty())
+        val bridge = listOf(group("a", 1f, 0f), group("b", .8f, .6f), group("c", .8f, -.6f))
+        assertTrue(FaceGroupPolicy.decide(bridge, emptySet(), anchors = setOf("a"), maxMerges = 16).merges.isEmpty())
+    }
+
+    @Test fun unchangedVectorSelectionsReuseScoresAndTheCacheIsBounded() {
+        val cache = FaceGroupScoreCache(1)
+        val a = group("a", 1f, 0f); val b = group("b", 1f, 0f); val c = group("c", 0f, 1f)
+        var computed = 0
+        fun score(first: FaceGroupEvidence, second: FaceGroupEvidence) = cache.score(first, second) {
+            computed++
+            FaceGroupLink(first.id, second.id, 1f, 0, 0, 1f)
+        }
+        score(a, b); score(a.copy(name = "Alice"), b.copy(vectors = b.vectors.toList()))
+        assertEquals(1, computed)
+        score(a, c); score(a, b)
+        assertEquals(3, computed) // The oldest entry was evicted.
+        cache.clear(); score(a, b)
+        assertEquals(4, computed)
+    }
+
+    @Test fun cachedScoresCannotBypassChangedFeaturesNamesOrNewNegativeAnswers() {
+        val cache = FaceGroupScoreCache(2)
+        val original = listOf(group("a", 1f, 0f), group("b", .999f, .001f))
+        assertNotNull(FaceGroupPolicy.decide(original, emptySet(), scoreCache = cache).merge)
+        assertNull(FaceGroupPolicy.decide(original, setOf(PeoplePolicy.pair("a", "b")), scoreCache = cache).merge)
+        assertNull(FaceGroupPolicy.decide(listOf(original[0].copy(name = "Alice"), original[1].copy(name = "Bob")),
+            emptySet(), scoreCache = cache).merge)
+        assertNull(FaceGroupPolicy.decide(listOf(original[0], group("b", 0f, 1f)), emptySet(), scoreCache = cache).merge)
+        assertNotNull(FaceGroupPolicy.decide(original, emptySet(), scoreCache = cache).merge)
+        val anchors = mutableListOf<String>()
+        FaceGroupPolicy.decide(original, emptySet(), onAnchorScored = { anchors += it })
+        assertEquals(listOf("a", "b"), anchors)
+    }
+
     @Test fun obviousDuplicatesMergeInsteadOfBecomingReviewQuestions() {
         val decision = FaceGroupPolicy.decide(listOf(group("a", 1f, 0f), group("b", .99f, .01f)), emptySet())
         assertNotNull(decision.merge)
@@ -86,5 +135,86 @@ class FaceGroupPolicyTest {
         assertNull(uncertain.review)
         val clear = FaceGroupPolicy.decide(listOf(group("a", 1f, 0f), group("b", 1f, 0f)), emptySet(), reviewBlocked = pair)
         assertNotNull(clear.merge)
+    }
+
+    @Test fun pausedAutomaticMergingStillAllowsExplicitReview() {
+        val decision = FaceGroupPolicy.decide(listOf(group("a", 1f, 0f), group("b", 1f, 0f)), emptySet(), allowAutomaticMerge = false)
+        assertNull(decision.merge)
+        assertNotNull(decision.review)
+    }
+
+    @Test fun anUnavailablePhotoCannotHideAReviewablePair() {
+        val groups = listOf(group("a", 1f, 0f), group("b", .42f, .9075f), group("unavailable", .55f, -.835f))
+        val decision = FaceGroupPolicy.decide(groups, emptySet(), allowAutomaticMerge = false, reviewGroups = setOf("a", "b"))
+        assertEquals(setOf("a", "b"), decision.review?.let { setOf(it.a, it.b) })
+    }
+
+    @Test fun aLongPrefixOfConflictingNamesDoesNotHideOtherClearDuplicates() {
+        val groups = (0..12).map { group("named-$it", 1f, 0f, "Person $it") } +
+            listOf(group("other-a", 0f, 1f), group("other-b", .02f, .9998f))
+        val decision = FaceGroupPolicy.decide(groups, emptySet())
+        assertEquals(setOf("other-a", "other-b"), decision.merge?.let { setOf(it.a, it.b) })
+    }
+
+    private fun plane(axis: Int, x: Float = 1f, y: Float = 0f) = FaceMath.normalized(FloatArray(128).apply {
+        this[axis] = x; this[axis + 1] = y
+    })
+
+    @Test fun anIndependentQuestionCanBeOfferedWhileClearGroupsMerge() {
+        val groups = listOf(
+            FaceGroupEvidence("clear-a", "Alice", listOf(plane(0))),
+            FaceGroupEvidence("clear-b", "", listOf(plane(0, .99f, .01f))),
+            FaceGroupEvidence("question-a", "", listOf(plane(2))),
+            FaceGroupEvidence("question-b", "", listOf(plane(2, .42f, .9075f))),
+        )
+        val decision = FaceGroupPolicy.decide(groups, emptySet())
+        assertEquals(setOf("clear-a", "clear-b"), decision.merge?.let { setOf(it.a, it.b) })
+        assertEquals(setOf("question-a", "question-b"), decision.review?.let { setOf(it.a, it.b) })
+    }
+
+    @Test fun otherConfidentPairsAreMergedRatherThanAskedAsQuestions() {
+        val groups = listOf(
+            FaceGroupEvidence("a", "", listOf(plane(0))), FaceGroupEvidence("b", "", listOf(plane(0, .99f, .01f))),
+            FaceGroupEvidence("c", "", listOf(plane(2))), FaceGroupEvidence("d", "", listOf(plane(2, .99f, .01f))),
+        )
+        val decision = FaceGroupPolicy.decide(groups, emptySet())
+        assertNotNull(decision.merge)
+        assertNull(decision.review)
+    }
+
+    @Test fun corroboratedNearIdenticalFacesOutrankWeakerPoseCompetitors() {
+        fun three(x: Float, y: Float, z: Float) = FaceMath.normalized(FloatArray(128).apply {
+            this[0] = x; this[1] = y; this[2] = z
+        })
+        val groups = listOf(
+            FaceGroupEvidence("a", "Alice", listOf(three(1f, 0f, 0f), three(0f, 1f, 0f))),
+            FaceGroupEvidence("b", "", listOf(three(1f, 0f, 0f), three(.3f, .5f, kotlin.math.sqrt(.66f)))),
+            FaceGroupEvidence("c", "", listOf(three(.65f, .65f, -kotlin.math.sqrt(.155f))))
+        )
+        val decision = FaceGroupPolicy.decide(groups, emptySet())
+        assertEquals(setOf("a", "b"), decision.merge?.let { setOf(it.a, it.b) })
+        assertNull(decision.review)
+        // An old question outside this batch must not keep asking about an automatic match.
+        val later = FaceGroupPolicy.decide(groups, emptySet(), anchors = setOf("c"), pendingGroups = "a" to "b")
+        assertEquals(setOf("a", "c"), later.review?.let { setOf(it.a, it.b) })
+    }
+
+    @Test fun aNearIdenticalOutlierStillNeedsCorroboration() {
+        val a = FaceGroupEvidence("a", "", listOf(plane(0), plane(2)))
+        val b = FaceGroupEvidence("b", "", listOf(plane(0), plane(2, .42f, .9075f)))
+        val decision = FaceGroupPolicy.decide(listOf(a, b), emptySet())
+        assertNull(decision.merge)
+        val question = requireNotNull(decision.review)
+        assertEquals(.42f, FaceMath.cosine(a.vectors[question.firstSample], b.vectors[question.secondSample]), .001f)
+        assertEquals(question.score, FaceMath.cosine(a.vectors[question.firstSample], b.vectors[question.secondSample]), .001f)
+        assertEquals(1f, question.peakScore, .001f)
+    }
+
+    @Test fun aSavedUncertainQuestionIsRevalidatedOutsideTheCurrentWindow() {
+        val groups = listOf(group("a", 1f, 0f), group("b", .42f, .9075f), group("c", 0f, -1f))
+        val decision = FaceGroupPolicy.decide(groups, emptySet(), anchors = setOf("c"), pendingGroups = "a" to "b")
+        assertEquals(setOf("a", "b"), decision.review?.let { setOf(it.a, it.b) })
+        assertNull(FaceGroupPolicy.decide(groups, setOf(PeoplePolicy.pair("a", "b")),
+            anchors = setOf("c"), pendingGroups = "a" to "b").review)
     }
 }

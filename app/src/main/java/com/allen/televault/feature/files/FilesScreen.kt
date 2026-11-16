@@ -35,6 +35,7 @@ import com.allen.televault.data.local.*
 import com.allen.televault.domain.model.*
 import com.allen.televault.feature.home.supportsInAppMediaViewer
 import com.allen.televault.feature.home.isVideo
+import com.allen.televault.feature.home.isAudio
 import com.allen.televault.feature.home.resolvedMimeType
 import com.allen.televault.feature.home.VaultViewModel
 import java.io.File
@@ -59,6 +60,10 @@ internal fun DriveMediaViewerLayer(
 ) {
     file ?: return
     val current = files.firstOrNull { it.key == file.key } ?: file
+    if (current.isAudio()) {
+        key(current.key) { AudioPlayerDialog(current, vm, onDismiss, onDownload) }
+        return
+    }
     val isVideo = current.isVideo()
     val item = remember(current, isVideo) {
         GalleryItem(

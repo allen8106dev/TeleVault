@@ -144,6 +144,11 @@ class PeopleAutomation @Inject constructor(
             people.progress.value = PeopleProgress(account, chat, stage = "Waiting for cloud library recovery before automatic analysis.")
             return@withContext false
         }
+        // Give existing saved features a bounded head start; new-photo scanning still
+        // runs each batch and assigns new faces against the consolidated groups.
+        withTimeoutOrNull(45_000L) {
+            repeat(2) { if (current() && people.active(account, chat)) people.consolidate(account, chat, ::current) }
+        }
         val binned = database.dao().binnedMedia(account)
         val hidden = binned.flatMap { listOfNotNull(it.mediaKey, it.deviceUri, it.cloudKey) }.toSet()
         val photos = mutableListOf<DevicePhoto>()

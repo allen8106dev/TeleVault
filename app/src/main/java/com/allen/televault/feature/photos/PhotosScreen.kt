@@ -144,7 +144,8 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
     var query by rememberSaveable { mutableStateOf("") }
     var searchQuery by remember { mutableStateOf("") }
     var mediaType by rememberSaveable { mutableStateOf("All") }
-    var columns by rememberSaveable { mutableIntStateOf(3) }
+    var zoomMode by rememberSaveable { mutableIntStateOf(1) }
+    val columns = PhotoBrowsePolicy.columns(zoomMode)
     var memoryViewer by remember(auth.accountId, destinationId) { mutableStateOf<List<GalleryItem>>(emptyList()) }
     val today = java.time.LocalDate.now()
     val filterScope = "$source|$searchQuery|$mediaType|$today"
@@ -152,6 +153,9 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
     // 0 = Photos timeline, 1 = Collections
     var photosTab by rememberSaveable { mutableIntStateOf(0) }
     var peopleVisible by rememberSaveable(auth.accountId, destinationId) { mutableStateOf(false) }
+    var initialPersonId by rememberSaveable(auth.accountId, destinationId) { mutableStateOf<String?>(null) }
+    var searchVisible by rememberSaveable(auth.accountId, destinationId) { mutableStateOf(false) }
+    var searchCategory by rememberSaveable { mutableStateOf("All") }
     val peoplePageState = rememberSaveableStateHolder()
     var viewer by remember(auth.accountId, destinationId) { mutableStateOf<GalleryItem?>(null) }
     var selectionMode by remember { mutableStateOf(false) }
@@ -296,8 +300,8 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
             vm.canOfferFreeUpSpace(item.deviceUri?.let(localPhotoByUri::get), item.cloudKey?.let(cloudByKey::get))
         }
     }
-    LaunchedEffect(gridState, gallery, files, localPhotoByUri, photosTab, peopleVisible, columns) {
-        if (photosTab != 0 || peopleVisible) {
+    LaunchedEffect(gridState, gallery, files, localPhotoByUri, photosTab, peopleVisible, searchVisible, columns) {
+        if (photosTab != 0 || peopleVisible || searchVisible) {
             vm.thumbnailWindow("photos", emptyList())
             return@LaunchedEffect
         }
@@ -430,10 +434,11 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
         // Main content area – either timeline or collections
         if (peopleVisible) {
             peoplePageState.SaveableStateProvider("people:${auth.accountId}:$destinationId") {
-                PeopleScreen(vm, libraryItems, onBack = { peopleVisible = false }, onPhoto = { memoryViewer = listOf(it) }, onConnect = onConnect)
+                PeopleScreen(vm, libraryItems, onBack = { peopleVisible = false; initialPersonId = null }, onPhoto = { memoryViewer = listOf(it) }, onConnect = onConnect, initialPersonId = initialPersonId)
             }
         } else if (photosTab == 1) {
             // Collections tab
+            peoplePageState.SaveableStateProvider("collections:${auth.accountId}:$destinationId") {
             CollectionsScreen(
                 vm = vm,
                 albums = albums,
@@ -442,14 +447,12 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
                 deviceMediaCount = deviceMediaCount,
                 binnedCount = binnedMedia.size,
                 galleryItems = libraryItems,
-                onSelectCategory = { category ->
-                    source = category
-                    photosTab = 0
-                },
-                onOpenViewer = { viewer = it },
+                onOpenViewer = { memoryViewer = listOf(it) },
+                onOpenPeople = { initialPersonId = it; peopleVisible = true },
                 onBackToPhotos = { photosTab = 0 },
                 modifier = Modifier.fillMaxSize().padding(bottom = 80.dp),
             )
+            }
         } else {
             // Photos timeline
             Box(Modifier.fillMaxSize()) {
@@ -461,25 +464,6 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
                             "Checking ${freeSpace.scanned} of ${freeSpace.total}" else "Checking backed up device media…",
                             modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
                         TextButton(onClick = { pendingFreeUpWorkflow = false; vm.cancelFreeUpScan(); vm.highlightedMediaAction.value = null }) { Text("Cancel") }
-                    }
-                }
-                if (!selectionMode) {
-                    OutlinedTextField(query, { query = it },
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
-                        placeholder = { Text("Search names, dates, or years") }, singleLine = true,
-                        leadingIcon = { Icon(Icons.Default.Search, null) },
-                        trailingIcon = { if (query.isNotEmpty()) IconButton(onClick = { query = "" }) { Icon(Icons.Default.Close, "Clear photo search") } },
-                        shape = RoundedCornerShape(28.dp))
-                    Row(Modifier.fillMaxWidth().horizontalScroll(com.allen.televault.core.common.rememberTrackedScrollState()).padding(horizontal = 16.dp),
-                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        TextButton(onClick = { peopleVisible = true }) { Icon(Icons.Default.Face, null); Spacer(Modifier.width(4.dp)); Text("People") }
-                        listOf("All", "Photos", "Videos").forEach { value ->
-                            FilterChip(mediaType == value, { mediaType = value }, label = { Text(value) })
-                        }
-                        IconButton(onClick = { columns = if (columns == 3) 5 else 3 }) {
-                            Icon(if (columns == 3) Icons.Default.Apps else Icons.Default.GridView, "Change photo grid density")
-                        }
-                        if (onAddPhotos != null) IconButton(onClick = onAddPhotos) { Icon(Icons.Default.AddPhotoAlternate, "Back up selected photos and videos") }
                     }
                 }
                 // Active category filter chip — only shown when a non-All filter is active
@@ -572,7 +556,7 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
                         PhotosTimelineGrid(
                             state = gridState,
                             modifier = Modifier.weight(1f),
-                            gridModifier = Modifier.pointerInput(galleryPositions, gallery.size) {
+                            gridModifier = Modifier.photoGridPinch(zoomMode, { zoomMode = it }, enabled = !selectionMode).pointerInput(galleryPositions, gallery.size) {
                                 kotlinx.coroutines.coroutineScope {
                                     var finger: Offset? = null
                                     var session: DragSelectionSession? = null
@@ -665,7 +649,8 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
                                         else image
                                     }
                                     var imageFailed by remember(image) { mutableStateOf(false) }
-                                    Box(Modifier.aspectRatio(1f).background(MaterialTheme.colorScheme.surfaceContainer).combinedClickable(
+                                    val aspect = naturalMediaAspect(item, image, zoomMode == 2)
+                                    Box(photoTileTransition(columns, if (zoomMode == 2) aspect else 1f).background(MaterialTheme.colorScheme.surfaceContainer).combinedClickable(
                                         onClick = {
                                             if (suppressClickKey == item.key) {
                                                 suppressClickKey = null
@@ -687,7 +672,7 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
                                             model = imageModel,
                                             contentDescription = item.name,
                                             modifier = Modifier.fillMaxSize(),
-                                            contentScale = ContentScale.Crop,
+                                            contentScale = if (zoomMode == 2) ContentScale.Fit else ContentScale.Crop,
                                             onState = { imageFailed = it is AsyncImagePainter.State.Error },
                                         )
                                         else Icon(if (item.isVideo) Icons.Default.Videocam else Icons.Default.Image, null, Modifier.align(Alignment.Center).size(32.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -727,10 +712,19 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
             }
         }
 
+        AnimatedVisibility(visible = searchVisible && !peopleVisible,
+            enter = slideInHorizontally { it } + fadeIn(), exit = slideOutHorizontally { it } + fadeOut(),
+            modifier = Modifier.matchParentSize().zIndex(2f)) {
+            peoplePageState.SaveableStateProvider("search:${auth.accountId}:$destinationId") {
+            PhotoSearchScreen(vm, libraryItems, searchCategory,
+                onBack = { searchVisible = false }, onPeople = { initialPersonId = it; peopleVisible = true },
+                onPhoto = { memoryViewer = listOf(it) })
+            }
+        }
         // Floating Photos/Collections navigation bar
         val navBarInsets = WindowInsets.navigationBars.asPaddingValues()
         AnimatedVisibility(
-            visible = !selectionMode && !peopleVisible,
+            visible = !selectionMode && !peopleVisible && !searchVisible,
             enter = slideInVertically { it } + fadeIn(),
             exit = slideOutVertically { it } + fadeOut(),
             modifier = Modifier.align(Alignment.BottomCenter),
@@ -767,6 +761,9 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
                                     Text(label, style = MaterialTheme.typography.labelLarge, fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal)
                                 }
                             }
+                        }
+                        FilledTonalIconButton(onClick = { searchCategory = "All"; searchVisible = true }, modifier = Modifier.size(40.dp)) {
+                            Icon(Icons.Default.Search, "Search photos")
                         }
                     }
                 }
@@ -862,11 +859,10 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
         )
     }
     // Back while in Collections tab returns to Photos tab instead of exiting the app.
-    BackHandler(enabled = photosTab == 1 && !peopleVisible) { photosTab = 0 }
     // Back clears an active category filter before exiting Photos.
-    BackHandler(enabled = photosTab == 0 && source != "All" && !selectionMode && !peopleVisible) { source = "All" }
+    BackHandler(enabled = photosTab == 0 && source != "All" && !selectionMode && !peopleVisible && !searchVisible) { source = "All" }
     BackHandler(enabled = selectionMode) { exitSelection() }
-    BackHandler(enabled = !selectionMode && !peopleVisible && (query.isNotEmpty() || mediaType != "All")) { query = ""; mediaType = "All" }
+    BackHandler(enabled = !selectionMode && !peopleVisible && !searchVisible && (query.isNotEmpty() || mediaType != "All")) { query = ""; mediaType = "All" }
 
     if (showAddToAlbum) {
         AddToAlbumSelectionDialog(

@@ -11,6 +11,8 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.allen.televault.feature.photos.GalleryItem
 import com.allen.televault.data.local.AlbumEntity
@@ -28,13 +30,18 @@ internal fun CollectionsScreen(
     deviceMediaCount: Int,
     binnedCount: Int,
     galleryItems: List<GalleryItem>,
-    onSelectCategory: (source: String) -> Unit,
     onOpenViewer: (GalleryItem) -> Unit,
+    onOpenPeople: (String?) -> Unit,
     onBackToPhotos: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var selectedAlbumId by rememberSaveable { mutableStateOf<String?>(null) }
     var showBin by rememberSaveable { mutableStateOf(false) }
+    var showAllAlbums by rememberSaveable { mutableStateOf(false) }
+    var showAllDevice by rememberSaveable { mutableStateOf(false) }
+    var selectedCategory by rememberSaveable { mutableStateOf<String?>(null) }
+    var deviceAlbum by rememberSaveable { mutableStateOf<String?>(null) }
+    val deviceFolders = rememberDeviceAlbums(vm, galleryItems)
     var showCreateDialog by rememberSaveable { mutableStateOf(false) }
     var albumToRename by remember { mutableStateOf<AlbumEntity?>(null) }
     var albumToDelete by remember { mutableStateOf<AlbumWithCount?>(null) }
@@ -46,10 +53,32 @@ internal fun CollectionsScreen(
     }
 
     // System Back closes an open album or Bin detail view, returning to the collections list.
-    androidx.activity.compose.BackHandler(enabled = showBin || selectedAlbumWithCount != null) {
-        if (showBin) showBin = false else selectedAlbumId = null
+    androidx.activity.compose.BackHandler {
+        when {
+            selectedCategory != null -> selectedCategory = null
+            showBin -> showBin = false
+            selectedAlbumWithCount != null -> selectedAlbumId = null
+            deviceAlbum != null -> deviceAlbum = null
+            showAllDevice -> showAllDevice = false
+            showAllAlbums -> showAllAlbums = false
+            else -> onBackToPhotos()
+        }
     }
-    if (showBin) {
+    if (selectedCategory != null) {
+        val starred by vm.starredFiles.collectAsStateWithLifecycle()
+        val photos by vm.devicePhotos.collectAsStateWithLifecycle()
+        val matches by produceState(emptyList<GalleryItem>(), selectedCategory, galleryItems, starred, photos) {
+            value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                val folders = photos.associate { it.uri to it.album }
+                galleryItems.filter { item ->
+                    if (selectedCategory == "Favourites") item.cloud?.key in starred
+                    else com.allen.televault.feature.photos.PhotoBrowsePolicy.screenshot(item.name, folders[item.deviceUri].orEmpty())
+                }
+            }
+        }
+        com.allen.televault.feature.photos.MediaBrowseGrid(selectedCategory.orEmpty(), matches, vm,
+            onBack = { selectedCategory = null }, onPhoto = onOpenViewer, modifier = modifier)
+    } else if (showBin) {
         BinDetailView(
             items = binnedMedia,
             vm = vm,
@@ -74,22 +103,46 @@ internal fun CollectionsScreen(
             onDelete = { albumToDelete = selectedAlbumWithCount },
             modifier = modifier,
         )
+    } else if (deviceAlbum != null) {
+        val folder = deviceFolders.firstOrNull { it.name == deviceAlbum }
+        com.allen.televault.feature.photos.MediaBrowseGrid(deviceAlbum.orEmpty(), folder?.items.orEmpty(), vm,
+            onBack = { deviceAlbum = null }, onPhoto = onOpenViewer, modifier = modifier) {
+            val prefs by vm.backupPrefs.collectAsStateWithLifecycle()
+            val auth by vm.auth.collectAsStateWithLifecycle()
+            val destination by vm.destination.collectAsStateWithLifecycle()
+            val busy by vm.busy.collectAsStateWithLifecycle()
+            val enabled = prefs.enabled && prefs.account == auth.accountId && prefs.chat == destination?.id &&
+                (prefs.albums.isEmpty() || deviceAlbum in prefs.albums)
+            Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("Back up this folder", Modifier.weight(1f))
+                Switch(enabled, onCheckedChange = { deviceAlbum?.let { name -> vm.setDeviceAlbumBackup(name, it) } }, enabled = !busy)
+            }
+            Text(if (prefs.videos) "Includes videos. Global pause, Wi-Fi and charging settings still apply."
+                else "Photos only. Enable videos in Backup to include them.", Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                style = androidx.compose.material3.MaterialTheme.typography.bodySmall)
+        }
+    } else if (showAllDevice) {
+        AllDeviceAlbumsView(deviceFolders, vm, onOpen = { deviceAlbum = it }, onBack = { showAllDevice = false }, modifier)
+    } else if (showAllAlbums) {
+        AllAlbumsView(albums, galleryItems, vm, onBack = { showAllAlbums = false }, onCreate = { showCreateDialog = true },
+            onOpen = { selectedAlbumId = it }, onRename = { albumToRename = it.album }, onDelete = { albumToDelete = it }, modifier = modifier)
     } else {
         CollectionsHomeView(
             albums = albums,
-            totalMediaCount = totalMediaCount,
-            cloudMediaCount = cloudMediaCount,
-            deviceMediaCount = deviceMediaCount,
             binnedCount = binnedCount,
             galleryItems = galleryItems,
             vm = vm,
-            onSelectCategory = onSelectCategory,
+            onSelectCategory = { selectedCategory = it },
             onOpenBin = { showBin = true },
             onOpenAlbum = { selectedAlbumId = it },
             onCreateAlbum = { showCreateDialog = true },
             onRenameAlbum = { albumToRename = it.album },
             onDeleteAlbum = { albumToDelete = it },
             onBackToPhotos = onBackToPhotos,
+            onOpenDeviceAlbum = { deviceAlbum = it },
+            onAllDeviceAlbums = { showAllDevice = true },
+            onAllAlbums = { showAllAlbums = true },
+            onOpenPeople = onOpenPeople,
             modifier = modifier,
         )
     }

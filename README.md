@@ -1,5 +1,47 @@
 # TeleVault
 
+## Release 2.3 (2026-11-17)
+
+The app version is **2.3** (`versionCode` **14**). Settings and the navigation version label use `BuildConfig.VERSION_NAME`, keeping the displayed version aligned with the APK. This release includes the Photos, Collections, People matching, audio playback and document-opening updates described below. Real-device behavior and live Telegram verification remain outstanding.
+
+Release validation: required debug assembly, 281 unit tests, lint and Android test APK assembly passed. Instrumented tests were not run.
+
+## Direct collections, animated zoom and earlier People merges (2026-11-17)
+
+Required debug assembly, all 281 host tests, lint and Android test APK assembly passed. Device execution and real-library performance remain unverified.
+
+Favourites and Screenshots now open their own galleries inside Collections; Back returns to Collections. Photo density changes animate tile movement, size and proportions over 320 ms. People shows a compact percentage beside its info button, with actual saved-index preparation, current-window comparison counts and full-pass counts in the dialog. These are separate from photo-scanning progress.
+
+Automatic scanning gives saved-face consolidation up to two windows and 45 seconds before finding new faces. Clear independent pairs can merge together (up to 16 per decision), retaining named targets and the existing full-index competitor, Different-answer, co-occurrence, pause and account safeguards. Unchanged decrypted features and pair scores are reused in bounded memory scoped to the storage account/destination; nothing new is uploaded. New photos still join existing groups during inference. Phone performance and recognition accuracy need device verification. Final checks for this follow-up are recorded in IMPLEMENTATION_STATUS.
+
+## Photos, Collections and document opening (2026-11-16)
+
+Required debug assembly, all 277 host tests, lint and Android test APK assembly passed. New phone gestures, external viewer handoff and live folder-backup behavior still need device verification; this APK has not been installed by this update.
+
+Document taps in Files prepare a verified read-only copy and open Android's app chooser; the three-dot menu retains Details. Photos has a circular search action beside Photos/Collections, with a sliding search page for names/dates, People previews, videos, screenshots and cloud favourites (the existing Files stars). The former timeline search/filter/add/grid buttons are removed. Pinch between four square columns, three square columns and two columns preserving available original/preview proportions; single-finger scrolling and range selection remain. Layout never downloads a cloud original solely to determine its proportions.
+
+Collections starts with Favourites, Screenshots and Bin, followed by one responsive row each for device folders, created albums and People, with View all pages. Device folders expose actual automatic-backup switches under the existing scope/recovery, permission, video, pause, Wi-Fi and charging rules. Turning off the last folder disables backup rather than selecting every folder. People progress moves behind the header info button: durable eligible-photo scan counts/percent and a separate group-comparison pass count/percent. New photos and merges can change totals and start another pass. Verification and remaining gaps are recorded in IMPLEMENTATION_STATUS.
+
+## Fewer obvious People questions (2026-11-16)
+
+Near-identical face matches can now outrank weaker pose-based competitors when other retained samples corroborate them. A single shared outlier still cannot merge otherwise different groups. Questions show the samples responsible for uncertainty instead of the most identical-looking pair, and saved questions are rechecked before display. Prior Different answers, co-occurrence, conflicting names, pause and account/destination scope remain protected. Verification and remaining device gaps are recorded in IMPLEMENTATION_STATUS.
+
+## People scanning and matching (2026-11-16)
+
+Photo scanning now has a separate lock from saved-face matching. Model preparation, cloud downloads and the rest of a scan batch no longer hold up merging existing groups or finding Same/Different questions. CPU work still shares one background thread, so a comparison can wait for the current computation. Scan checkpoints and revision-checked merge/edit transactions remain in place. A real Room regression covers matching while a scan is suspended before model preparation; device timing remains unverified. Build verification for this follow-up is recorded in IMPLEMENTATION_STATUS.
+
+## People questions during matching (2026-11-16)
+
+Ready Same/Different questions now appear while other groups are still being checked. Clear merges and independent uncertain questions can be found in the same window; ready questions remain actionable without waiting for the full library pass. Matching status distinguishes waiting for other People analysis from comparing saved features and reports only committed duplicate-group merges. Named groups remain preferred merge targets. Required debug assembly, all 266 host tests, lint and Android test APK assembly passed; device responsiveness and real-library matching accuracy remain unverified.
+
+## Automatic People merging and continuous review (2026-11-16)
+
+After People is enabled, clear duplicate groups merge automatically in the background and while the People page checks matches. Uncertain matches appear one at a time; Same/Different immediately requests the next question, including beyond the first 32 groups. **Maybe later · 24 hours** pauses the question queue for this account/storage across restarts; **Resume questions now** resumes early. Snoozing questions does not pause automatic merging. Existing Different answers, co-occurrence, conflicting names, account scoping and the separate grouping pause remain protected. Required debug assembly, all 264 host tests, lint and Android test APK assembly passed; device behavior and recognition accuracy remain unverified for this update. See [People details](docs/FACE_RECOGNITION.md).
+
+## Audio playback (2026-11-16)
+
+Files now opens audio in an in-app player with play/pause, seeking, elapsed/total time, ten-second skips and playback speed. Audio uses the existing size/SHA-256 verified download and bounded cache; playback pauses when leaving the foreground. Required debug assembly, 261 host tests, lint and Android test APK assembly passed. Device playback and interruption behavior remain unverified until the new device regression runs. See [audio usage and WhatsApp limitations](docs/AUDIO_AND_WHATSAPP.md). WhatsApp cloud-only storage replacement is unavailable through the supported interfaces reviewed; the user chose documentation only for that request.
+
 ## Viewer and selection follow-up (2026-11-15)
 
 Read the reconnected phone's Android crash buffer: after-save failures were `IndexOutOfBoundsException` in the viewer pager key lookup; an earlier refresh also caused an invalid `subList` range. The viewer now freezes one immutable media list for its open session so page count, keys, content and preview windows cannot disagree during a gallery refresh. The refreshed library is visible after closing the viewer. Editor cleanup also leaves published preview bitmaps for GC, and successful save removes editor/player content before finishing.
