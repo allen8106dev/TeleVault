@@ -1,5 +1,14 @@
 # Implementation status
 
+## Viewer and selection follow-up (2026-11-15)
+
+Read the reconnected phone's Android crash buffer: after-save failures were `IndexOutOfBoundsException` in the viewer pager key lookup; an earlier refresh also caused an invalid `subList` range. The viewer now freezes one immutable media list for its open session so page count, keys, content and preview windows cannot disagree during a gallery refresh. The refreshed library is visible after closing the viewer. Editor cleanup also leaves published preview bitmaps for GC, and successful save removes editor/player content before finishing.
+
+Vertical gestures now follow the finger: downward dragging moves/shrinks/fades the viewer over the gallery, then completes or springs back; upward dragging progressively reveals installed sharing apps and a More apps chooser. Sharing uses the existing original/verified URI and read grants. Video playback uses a TextureView-backed Media3 player with elapsed/total time, play/pause and draggable seeking. Info expands only metadata inside the viewer. People supports case-insensitive name search. Long-press drag selection extends a contiguous range, restores prior selection when reversing and scrolls near either viewport edge.
+
+Added host regressions for reversible ranges, edge-scroll speed and playback time, plus Android checks for drawing after editor cleanup and pager refreshes while the last page is open. Verification: the required app assembly, unit tests, lint and Android test APK tasks passed with `-PisolatedDeviceTests=true --offline --max-workers=1`. All 258 host tests passed with zero failures/errors/skips, including real ONNX inference; lint reported zero errors and 54 warnings. Seven targeted phone tests were attempted but MIUI App Lock prevented completion (0/7 completed). The retry was stopped when the user chose manual testing; no instrumented pass is claimed. Normal-package APK assembly is recorded below after completion. Reading the installed 2.2 / 13 crash trace verifies the reported failure location, not the changed build's live behavior. Originals, transfer validation, account/destination scope and TDLib pins are unchanged.
+
+
 ## Version 2.2 / build 13 - media editing and viewer gestures (2026-11-15)
 
 Added subtle month-boundary and photo long-press haptics, viewer-only Edit, local save-copy photo/video editing (crop/rotate/flip, filters, brightness/contrast/saturation, video trim/mute), animated GIF playback and GIF badges, double-tap zoom, swipe down to close and swipe up to share. Originals remain intact. Editor controls, progress and cancellation use lifecycle-owned StateFlow; cloud originals retain account/destination and size/SHA-256 verification. About and navigation labels use BuildConfig 2.2 / 13. No cloud media provider registration was added, per the user's cancellation; the working documents picker source remains.

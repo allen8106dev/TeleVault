@@ -18,6 +18,36 @@ import org.junit.Test
 import java.io.File
 
 class MediaEditingTest {
+    @Test fun closingPhotoAndVideoEditSessionsKeepsPublishedPreviewPixelsDrawable() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val db = androidx.room.Room.inMemoryDatabaseBuilder(context, com.allen.televault.data.local.VaultDatabase::class.java).build()
+        val prefs = com.allen.televault.data.preferences.VaultPreferences(context)
+        val provider = java.lang.reflect.Proxy.newProxyInstance(
+            com.allen.televault.domain.repository.CloudStorageProvider::class.java.classLoader,
+            arrayOf(com.allen.televault.domain.repository.CloudStorageProvider::class.java)
+        ) { _, method, _ -> error("Cleanup must not call the cloud: ${method.name}") } as com.allen.televault.domain.repository.CloudStorageProvider
+        val vault = com.allen.televault.data.repository.VaultRepository(context, provider, db.dao(), prefs,
+            com.allen.televault.data.local.DeviceMediaRepository(context))
+        val editor = com.allen.televault.data.media.MediaEditingRepository(context, vault, db.dao(), prefs)
+        try {
+            for (video in listOf(false, true)) {
+                val session = File(context.cacheDir, "edit-close-test-${java.util.UUID.randomUUID()}").apply { mkdirs() }
+                val file = File(session, "input").apply { writeText("staged input") }
+                val preview = Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.RED) }
+                val destination = Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888)
+                try {
+                    editor.discard(com.allen.televault.data.media.PreparedEdit(
+                        com.allen.televault.data.media.EditSource("content://fixture/original", "fixture", video), file, preview, 2, 2, 1000, false))
+                    assertFalse(session.exists())
+                    assertFalse(preview.isRecycled)
+                    // Simulate the final queued draw after the ViewModel has been cleared.
+                    android.graphics.Canvas(destination).drawBitmap(preview, 0f, 0f, null)
+                    assertEquals(Color.RED, destination.getPixel(0, 0))
+                } finally { preview.recycle(); destination.recycle(); session.deleteRecursively() }
+            }
+        } finally { db.close() }
+    }
+
     @Test fun actualPhotoRendererRotatesCropsFlipsAndKeepsTheOriginalPixels() {
         val source = Bitmap.createBitmap(4, 2, Bitmap.Config.ARGB_8888).apply {
             eraseColor(Color.RED); setPixel(0, 0, Color.BLUE); setPixel(3, 0, Color.GREEN)

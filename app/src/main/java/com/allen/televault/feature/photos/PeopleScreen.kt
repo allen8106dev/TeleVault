@@ -60,6 +60,10 @@ internal fun PeopleScreen(vm: VaultViewModel, library: List<GalleryItem>, onBack
     val covers = data.covers
     val photoCounts = data.counts
     val groups = data.groups
+    var search by rememberSaveable(auth.accountId, destination?.id) { mutableStateOf("") }
+    val matchingGroups = remember(groups, search) {
+        groups.filter { it.name.ifBlank { "Unnamed person" }.contains(search.trim(), ignoreCase = true) }
+    }
     var includeCloud by rememberSaveable { mutableStateOf(true) }
     LaunchedEffect(current, snapshot.pendingReview, snapshot.faces, byKey) {
         if (current) {
@@ -100,6 +104,10 @@ internal fun PeopleScreen(vm: VaultViewModel, library: List<GalleryItem>, onBack
             }
         }
         if (person == null) {
+            OutlinedTextField(search, { search = it }, singleLine = true,
+                placeholder = { Text("Search people") }, leadingIcon = { Icon(Icons.Default.Search, null) },
+                trailingIcon = { if (search.isNotEmpty()) IconButton(onClick = { search = "" }) { Icon(Icons.Default.Close, "Clear search") } },
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp))
             if (auth.accountId == 0L || destination == null) Button(onClick = onConnect, modifier = Modifier.padding(16.dp)) { Text("Choose storage") }
             else if (current && !snapshot.enabled) Button(onClick = { consent = true }, modifier = Modifier.padding(16.dp), enabled = images.isNotEmpty() && !busy) { Text("Set up People") }
             if (running) LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -132,7 +140,8 @@ internal fun PeopleScreen(vm: VaultViewModel, library: List<GalleryItem>, onBack
                 }
                 LazyVerticalGrid(state = grid, columns = if (person == null) GridCells.Fixed(3) else GridCells.Adaptive(150.dp), modifier = Modifier.weight(1f), contentPadding = PaddingValues(16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     if (person == null) {
-                        items(groups, key = { it.id }, contentType = { "person" }) { group ->
+                        if (matchingGroups.isEmpty()) item(span = { GridItemSpan(maxLineSpan) }) { Text("No matching people", Modifier.padding(16.dp)) }
+                        items(matchingGroups, key = { it.id }, contentType = { "person" }) { group ->
                             Surface(onClick = { selected = group.id }, shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceContainerLow) {
                                 Column {
                                     PeopleImage(vm, covers[group.id]?.let { byKey[it.mediaKey] }, covers[group.id], Modifier.fillMaxWidth().aspectRatio(1f))

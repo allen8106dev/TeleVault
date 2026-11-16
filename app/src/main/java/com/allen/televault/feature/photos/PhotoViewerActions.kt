@@ -26,7 +26,7 @@ import java.util.UUID
 
 /** The same working actions as gallery selection, scoped to the currently displayed item. */
 @Composable
-internal fun PhotoViewerActions(item: GalleryItem, photo: DevicePhoto?, vm: VaultViewModel, onDismiss: () -> Unit, onEdit: (() -> Unit)? = null, shareRequest: Int = 0) {
+internal fun PhotoViewerActions(item: GalleryItem, photo: DevicePhoto?, vm: VaultViewModel, onDismiss: () -> Unit, onEdit: (() -> Unit)? = null, shareRequest: Int = 0, shareTarget: android.content.ComponentName? = null) {
     val auth by vm.auth.collectAsStateWithLifecycle()
     val destination by vm.destination.collectAsStateWithLifecycle()
     val index by vm.filesSnapshot.collectAsStateWithLifecycle()
@@ -51,7 +51,7 @@ internal fun PhotoViewerActions(item: GalleryItem, photo: DevicePhoto?, vm: Vaul
     var actionError by remember(item.key) { mutableStateOf<String?>(null) }
     fun albumItem(albumId: String) = AlbumItemEntity(UUID.randomUUID().toString(), albumId, item.key, item.deviceUri, cloud?.key)
 
-    fun share() {
+    fun share(target: android.content.ComponentName? = null) {
         if (sharing || !available) return
 
         sharing = true
@@ -63,13 +63,14 @@ internal fun PhotoViewerActions(item: GalleryItem, photo: DevicePhoto?, vm: Vaul
                     .setType(photo?.mimeType ?: cloud?.mimeType ?: if (item.isVideo) "video/*" else "image/*")
                     .putExtra(Intent.EXTRA_STREAM, uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 send.clipData = ClipData.newUri(context.contentResolver, "Shared media", uri)
-                context.startActivity(Intent.createChooser(send, "Share"))
+                if (target != null) send.component = target
+                context.startActivity(if (target == null) Intent.createChooser(send, "Share") else send)
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (error: Exception) { actionError = error.message ?: "Could not share this item." }
             finally { sharing = false }
         }
     }
-    LaunchedEffect(shareRequest) { if (shareRequest > 0) share() }
+    LaunchedEffect(shareRequest) { if (shareRequest > 0) share(shareTarget) }
 
     MaterialTheme(colorScheme = darkColorScheme()) {
       Surface {
@@ -94,7 +95,7 @@ internal fun PhotoViewerActions(item: GalleryItem, photo: DevicePhoto?, vm: Vaul
                 onDismiss()
             },
             onDownload = { cloud?.let(vm::download) },
-            onShare = ::share,
+            onShare = { share() },
             onEdit = onEdit,
         )
       }

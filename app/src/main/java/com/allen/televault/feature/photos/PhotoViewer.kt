@@ -8,6 +8,13 @@ import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.window.DialogWindowProvider
+import kotlinx.coroutines.launch
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
@@ -21,6 +28,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.style.TextOverflow
@@ -58,20 +66,40 @@ import java.io.File
 
 @Composable
 internal fun PhotoViewer(items: List<GalleryItem>, initial: Int, vm: VaultViewModel, onDismiss: () -> Unit, onDownload: (CloudFileEntity) -> Unit, onBackup: (String) -> Unit) {
-    if (items.isEmpty()) return
-    val pager = rememberPagerState(initialPage = initial.coerceIn(0, items.lastIndex)) { items.size }
+    // Keep pager count, keys and content on the same immutable snapshot. A gallery
+    // refresh after Save copy must not change one while a previous layout reads another.
+    val pages = remember { items.toList() }
+    if (pages.isEmpty()) return
+    val pager = rememberPagerState(initialPage = initial.coerceIn(0, pages.lastIndex)) { pages.size }
     // Byte progress belongs to transfer screens. Only viewer phases/results update this surface.
     val viewing by remember(vm) { vm.viewing.map { it.forViewer() }.distinctUntilChanged() }
         .collectAsStateWithLifecycle(initialValue = MediaViewState())
     val device by vm.devicePhotos.collectAsStateWithLifecycle()
     val matches by vm.galleryContentMatches.collectAsStateWithLifecycle()
-    val selected = items[pager.currentPage.coerceAtMost(items.lastIndex)]
+    val selected = pages[pager.currentPage.coerceAtMost(pages.lastIndex)]
     val editor = androidx.activity.compose.rememberLauncherForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult()) {
         if (it.resultCode == android.app.Activity.RESULT_OK) vm.loadDevicePhotos()
     }
     val context = LocalContext.current
     var shareRequest by remember(selected.key) { mutableIntStateOf(0) }
+    var shareTarget by remember(selected.key) { mutableStateOf<android.content.ComponentName?>(null) }
+    var details by remember(selected.key) { mutableStateOf(false) }
+    var drag by remember(selected.key) { mutableFloatStateOf(0f) }
+    var sharingPanel by remember(selected.key) { mutableStateOf(false) }
+    var settling by remember { mutableStateOf(false) }
+    var viewerHeight by remember { mutableFloatStateOf(1000f) }
+    val gestureScope = rememberCoroutineScope()
+    val shareHeight = with(LocalDensity.current) { 220.dp.toPx() }
+    fun settle(target: Float, close: Boolean = false) {
+        gestureScope.launch {
+            settling = true
+            try {
+                animate(drag, target, animationSpec = tween(210)) { value, _ -> drag = value }
+                if (close) onDismiss()
+            } finally { settling = false }
+        }
+    }
     val selectedPhoto = remember(selected.deviceUri, device, matches) {
         selected.deviceUri?.let { uri -> device.firstOrNull { it.uri == uri } ?: matches.values.firstOrNull { it.uri == uri } }
     }
@@ -80,8 +108,8 @@ internal fun PhotoViewer(items: List<GalleryItem>, initial: Int, vm: VaultViewMo
         // Originals remain behind the repository's size/SHA-256 verification and cache lease.
         if (selected.deviceUri == null && selected.cloud != null) vm.openMedia(selected.cloud) else vm.closeMedia()
     }
-    val previews = remember(items, pager.currentPage) {
-        items.subList((pager.currentPage - 1).coerceAtLeast(0), (pager.currentPage + 2).coerceAtMost(items.size))
+    val previews = remember(pages, pager.currentPage) {
+        pages.subList((pager.currentPage.coerceIn(0, pages.lastIndex) - 1).coerceAtLeast(0), (pager.currentPage.coerceIn(0, pages.lastIndex) + 2).coerceAtMost(pages.size))
             .filter { it.deviceUri == null }.mapNotNull { it.cloud }.distinctBy { it.key }
     }
     LaunchedEffect(previews) { vm.thumbnailWindow("viewer", previews) }
@@ -89,33 +117,56 @@ internal fun PhotoViewer(items: List<GalleryItem>, initial: Int, vm: VaultViewMo
     var zoom by remember(selected.key) { mutableFloatStateOf(1f) }
     var offsetX by remember(selected.key) { mutableFloatStateOf(0f) }
     var offsetY by remember(selected.key) { mutableFloatStateOf(0f) }
-    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        Surface(Modifier.fillMaxSize(), color = Color(0xFF080E19), contentColor = Color.White) {
-            Column(Modifier.safeDrawingPadding()) {
+    Dialog(onDismissRequest = { if (sharingPanel) { sharingPanel = false; settle(0f) } else onDismiss() }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        val dialogView = LocalView.current
+        DisposableEffect(dialogView) {
+            val window = (dialogView.parent as? DialogWindowProvider)?.window
+            window?.setDimAmount(0f)
+            onDispose { }
+        }
+        val dismissProgress = (drag.coerceAtLeast(0f) / viewerHeight).coerceIn(0f, 1f)
+        Surface(Modifier.fillMaxSize(), color = Color(0xFF080E19).copy(alpha = 1f - dismissProgress), contentColor = Color.White) {
+            Column(Modifier.safeDrawingPadding().graphicsLayer {
+                translationY = drag.coerceAtLeast(0f)
+                scaleX = 1f - dismissProgress * .22f; scaleY = scaleX
+                alpha = 1f - dismissProgress
+            }) {
                 Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     IconButton(onClick = onDismiss) { Icon(Icons.Default.Close, "Close photo") }
                     Text(if (originalReady) selected.name else "", Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    if (originalReady) selected.cloud?.let { file ->
-                        IconButton(onClick = { onDownload(file) }) { Icon(Icons.Default.Info, "Media details") }
-                    }
-                    if (originalReady && items.size > 1) Text("${pager.currentPage.coerceAtMost(items.lastIndex) + 1}/${items.size}", Modifier.padding(12.dp))
+                    if (originalReady) IconButton(onClick = { details = !details }) { Icon(Icons.Default.Info, "Media details") }
+                    if (originalReady && pages.size > 1) Text("${pager.currentPage.coerceAtMost(pages.lastIndex) + 1}/${pages.size}", Modifier.padding(12.dp))
                 }
-                HorizontalPager(pager, key = { items[it].key }, userScrollEnabled = zoom <= 1f,
-                    modifier = Modifier.weight(1f).pointerInput(selected.key, zoom <= 1f, originalReady) {
+                AnimatedVisibility(details) {
+                    Column(Modifier.fillMaxWidth().heightIn(max = 180.dp).verticalScroll(rememberScrollState()).padding(16.dp)) {
+                        Text(selected.name, style = MaterialTheme.typography.titleMedium)
+                        Text(date(selected.createdAt))
+                        Text(android.text.format.Formatter.formatFileSize(context, selected.size))
+                        Text(selectedPhoto?.mimeType ?: selected.mimeType.ifBlank { if (selected.isVideo) "Video" else "Image" })
+                        selectedPhoto?.album?.takeIf { it.isNotBlank() }?.let { Text(it) }
+                        Text(if (selected.deviceUri != null) "On this device" else "In TeleVault")
+                    }
+                }
+                HorizontalPager(pager, key = { pages[it].key }, userScrollEnabled = zoom <= 1f,
+                    modifier = Modifier.weight(1f).graphicsLayer {
+                        translationY = drag.coerceAtMost(0f) * .18f
+                    }.pointerInput(selected.key, zoom <= 1f, originalReady) {
                         if (zoom > 1f) return@pointerInput
-                        var distance = 0f
+                        viewerHeight = size.height.toFloat().coerceAtLeast(1f)
                         val threshold = 72.dp.toPx()
-                        detectVerticalDragGestures(onDragStart = { distance = 0f }, onDragCancel = { distance = 0f },
+                        detectVerticalDragGestures(onDragStart = { }, onDragCancel = { settle(if (sharingPanel) -shareHeight else 0f) },
                             onDragEnd = {
-                                when (ViewerInteractionPolicy.swipe(distance, threshold, originalReady)) {
-                                    ViewerSwipe.Close -> onDismiss()
-                                    ViewerSwipe.Share -> shareRequest++
-                                    ViewerSwipe.None -> Unit
+                                if (!settling) when (ViewerInteractionPolicy.swipe(drag, threshold, originalReady)) {
+                                    ViewerSwipe.Close -> settle(viewerHeight, close = true)
+                                    ViewerSwipe.Share -> { sharingPanel = true; settle(-shareHeight) }
+                                    ViewerSwipe.None -> { sharingPanel = false; settle(0f) }
                                 }
-                                distance = 0f
-                            }, onVerticalDrag = { change, amount -> change.consume(); distance += amount })
+                            }, onVerticalDrag = { change, amount ->
+                                change.consume()
+                                if (!settling) drag = (drag + amount).coerceIn(if (originalReady) -shareHeight else 0f, viewerHeight)
+                            })
                     }) { index ->
-                    val item = items[index]
+                    val item = pages[index]
                     val active = index == pager.currentPage
                     val source = item.deviceUri ?: viewing.readyPathFor(item.cloud?.key)?.let(::File)
                     val thumbnailFlow = remember(item.cloud?.key) { item.cloud?.let { vm.thumbnailState(it.key) } }
@@ -129,7 +180,7 @@ internal fun PhotoViewer(items: List<GalleryItem>, initial: Int, vm: VaultViewMo
                     }
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         if (source != null && item.isVideo && active) {
-                            VideoPlayer(source.toString(), item.key,
+                            ViewerVideoPlayer(source.toString(), item.key,
                                 loadingPreview = { MediaLoadingPreview(preview, item.name) })
                         } else if (source != null && !item.isVideo && active) {
                             val request = remember(source) { ImageRequest.Builder(context).data(source).repeatCount(-1).build() }
@@ -174,6 +225,12 @@ internal fun PhotoViewer(items: List<GalleryItem>, initial: Int, vm: VaultViewMo
                 }
                 // Reserve a stable footer so completing a download doesn't resize the image.
                 Box(Modifier.fillMaxWidth().heightIn(min = 140.dp)) {
+                  Column {
+                  val shareProgress = (-drag / shareHeight).coerceIn(0f, 1f)
+                  if (shareProgress > 0f) Box(Modifier.fillMaxWidth().height(180.dp * shareProgress).clipToBounds().graphicsLayer { alpha = shareProgress }) {
+                      ViewerSharePanel(selectedPhoto?.mimeType ?: selected.mimeType.ifBlank { if (selected.isVideo) "video/*" else "image/*" },
+                          onClose = { sharingPanel = false; settle(0f) }, onShare = { target -> shareTarget = target; shareRequest++ })
+                  }
                   if (originalReady) Column {
                     Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
@@ -183,7 +240,7 @@ internal fun PhotoViewer(items: List<GalleryItem>, initial: Int, vm: VaultViewMo
                     }
                     Box(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
                         key(selected.key) { PhotoViewerActions(selected, selectedPhoto, vm, onDismiss,
-                            shareRequest = shareRequest, onEdit = {
+                            shareRequest = shareRequest, shareTarget = shareTarget, onEdit = {
                                 val source = selected.deviceUri ?: viewing.readyPathFor(selected.cloud?.key)
                                 if (source != null) editor.launch(com.allen.televault.feature.editor.MediaEditorActivity.intent(context,
                                     com.allen.televault.data.media.EditSource(source, selected.name, selected.isVideo,
@@ -191,6 +248,7 @@ internal fun PhotoViewer(items: List<GalleryItem>, initial: Int, vm: VaultViewMo
                                         selected.cloud?.accountId ?: 0, selected.cloud?.chatId ?: 0)))
                             }) }
                     }
+                  }
                   }
                 }
             }
@@ -221,64 +279,13 @@ private fun MediaViewerError(error: String, onRetry: () -> Unit) {
     }
 }
 
-/** Full verified download before playback; Android's player supplies play/pause, seek and duration. */
 @Composable
-private fun VideoPlayer(source: String, key: String,
-    loadingPreview: @Composable () -> Unit) {
-    val context = LocalContext.current
-    val lifecycle = LocalLifecycleOwner.current.lifecycle
-    var position by rememberSaveable(key) { mutableIntStateOf(0) }
-    var error by remember(source) { mutableStateOf<String?>(null) }
-    var prepared by remember(source) { mutableStateOf(false) }
-    // Resolve the video source to a URI the system media player process can read.
-    // The system-process mediaserver cannot access private app file paths via file://.
-    // Use FileProvider for private files (cacheDir / filesDir) so Android grants
-    // the mediaserver process a temporary read permission via a content URI.
-    val resolvedUri = remember(source) {
-        runCatching {
-            when {
-                source.startsWith("content://") -> source.toUri()
-                source.startsWith("file://") -> FileProvider.getUriForFile(
-                    context, "${context.packageName}.files", File(Uri.parse(source).path ?: source)
-                )
-                else -> FileProvider.getUriForFile(context, "${context.packageName}.files", File(source))
-            }
-        }.getOrNull()
-    }
-    val player = remember(key, resolvedUri) { resolvedUri?.let { uri -> VideoView(context).apply {
-        setMediaController(MediaController(context).also { it.setAnchorView(this) })
-        setVideoURI(uri)
-        setOnPreparedListener { seekTo(position); start() }
-        setOnInfoListener { _, what, _ ->
-            if (what == android.media.MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) {
-                prepared = true
-            }
-            false
-        }
-        setOnErrorListener { _, _, _ ->
-            error = "This video could not be played on this device."
-            true
-        }
-    } } }
-    if (player == null) {
-        Text("This video is unavailable to the media player. Download it again or open a saved copy.")
-    } else {
-        DisposableEffect(player, lifecycle) {
-            val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_PAUSE) { position = player.currentPosition; player.pause() } }
-            lifecycle.addObserver(observer)
-            onDispose { position = player.currentPosition; player.stopPlayback(); lifecycle.removeObserver(observer) }
-        }
-        VideoPlayerSurface(player, prepared, error, loadingPreview)
-    }
-}
-
-@Composable
-internal fun VideoPlayerSurface(player: VideoView, prepared: Boolean, error: String?,
-    loadingPreview: @Composable () -> Unit = { MediaLoadingPreview(null, "Video") }) {
+internal fun VideoPlayerSurface(prepared: Boolean, error: String?,
+    loadingPreview: @Composable () -> Unit = { MediaLoadingPreview(null, "Video") },
+    content: @Composable () -> Unit) {
     Box(Modifier.fillMaxSize()) {
-        // Keep VideoView attached while preparing: its SurfaceView must exist before
-        // MediaPlayer can report OnPrepared. Gating AndroidView on `prepared` deadlocks.
-        AndroidView(factory = { player }, modifier = Modifier.fillMaxSize().testTag("shared-video-player"))
+        // The player needs an attached surface to produce its first frame.
+        content()
         if (error != null || !prepared) {
             Box(Modifier.fillMaxSize().background(Color(0xFF080E19)).testTag("video-loading-overlay"), contentAlignment = Alignment.Center) {
                 if (error != null) Text(error, Modifier.padding(24.dp), color = Color.White)

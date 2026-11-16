@@ -27,10 +27,16 @@ import java.util.Locale
 @Composable
 internal fun MediaEditorScreen(state: EditorState, model: MediaEditorViewModel, onClose: () -> Unit, onSaved: () -> Unit) {
     var confirmClose by remember { mutableStateOf(false) }
+    // Remove the editor/player from composition before finishing the Activity.
+    // Do not recreate a video preview for the brief saved -> finish transition.
+    if (state.saved) {
+        LaunchedEffect(Unit) { onSaved() }
+        Box(Modifier.fillMaxSize())
+        return
+    }
     val media = state.media
     val mime = if (media?.source?.video == true) "video/mp4" else if (media?.alpha == true) "image/png" else "image/jpeg"
     val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument(mime)) { uri -> uri?.let(model::save) }
-    LaunchedEffect(state.saved) { if (state.saved) onSaved() }
     fun close() { if (state.busy || state.edits != MediaEdits(endMs = media?.durationMs?.takeIf { it > 0 })) confirmClose = true else onClose() }
     BackHandler { close() }
     Surface(Modifier.fillMaxSize()) {

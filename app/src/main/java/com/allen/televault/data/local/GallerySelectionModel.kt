@@ -145,6 +145,12 @@ class GallerySelectionModel {
     }
 
     /** Adds an item to the current selection without toggling an already selected item off. */
+    fun isSelected(key: String): Boolean = synchronized(lock) { key in selected }
+
+    fun setSelected(key: String, value: Boolean) = synchronized(lock) {
+        if ((key in selected) != value) toggle(key)
+    }
+
     fun selectKey(key: String) = synchronized(lock) {
         val item = itemsByKey[key] ?: return@synchronized
         if (!selected.add(key)) return@synchronized

@@ -164,6 +164,8 @@ class MediaEditingRepository @Inject constructor(@param:ApplicationContext priva
         }
     }
     suspend fun discard(media: PreparedEdit) = withContext(Dispatchers.IO) {
-        media.preview.recycle(); media.file.parentFile?.deleteRecursively(); Unit
+        // This bitmap was published to Compose. A closing Activity can still have
+        // queued draw commands; let GC release its pixels after the last reader.
+        media.file.parentFile?.deleteRecursively(); Unit
     }
 }

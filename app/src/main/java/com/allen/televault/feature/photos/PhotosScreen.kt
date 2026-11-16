@@ -17,6 +17,7 @@ import androidx.compose.animation.*
 import androidx.compose.foundation.*
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.grid.*
@@ -572,39 +573,62 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
                             state = gridState,
                             modifier = Modifier.weight(1f),
                             gridModifier = Modifier.pointerInput(galleryPositions, gallery.size) {
-                                var lastSelectedKey: String? = null
-                                fun itemAt(position: Offset): String? = gridState.layoutInfo.visibleItemsInfo.firstOrNull { info ->
-                                    position.x >= info.offset.x && position.x < info.offset.x + info.size.width &&
-                                        position.y >= info.offset.y && position.y < info.offset.y + info.size.height
-                                }?.key as? String
-                                detectDragGesturesAfterLongPress(
-                                    onDragStart = { position ->
-                                        val key = itemAt(position)?.takeIf(galleryPositions::containsKey)
-                                        if (key != null) {
-                                            selectionMode = true
-                                            hapticView.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
-                                        }
-                                        suppressClickKey = key
-                                        lastSelectedKey = key?.also(selection::selectKey)
-                                    },
-                                    onDrag = { change, _ ->
-                                        change.consume()
-                                        val key = itemAt(change.position)?.takeIf(galleryPositions::containsKey)
-                                        if (key != null && key != lastSelectedKey) {
-                                            selectionMode = true
-                                            selection.selectKey(key)
-                                            lastSelectedKey = key
-                                        }
-                                    },
-                                    onDragEnd = {
-                                        val key = suppressClickKey
-                                        scope.launch {
-                                            kotlinx.coroutines.delay(150)
-                                            if (suppressClickKey == key) suppressClickKey = null
-                                        }
-                                    },
-                                    onDragCancel = { suppressClickKey = null },
-                                )
+                                kotlinx.coroutines.coroutineScope {
+                                    var finger: Offset? = null
+                                    var session: DragSelectionSession? = null
+                                    var scrolling: kotlinx.coroutines.Job? = null
+                                    var pendingScroll = 0f
+                                    val edge = 72.dp.toPx()
+                                    fun itemAt(position: Offset): String? = gridState.layoutInfo.visibleItemsInfo.firstOrNull { info ->
+                                        position.x >= info.offset.x && position.x < info.offset.x + info.size.width &&
+                                            position.y >= info.offset.y && position.y < info.offset.y + info.size.height
+                                    }?.key as? String
+                                    fun extend(position: Offset) {
+                                        itemAt(position)?.let(galleryPositions::get)?.let { session?.move(it) }
+                                    }
+                                    fun stop() { scrolling?.cancel(); scrolling = null; finger = null; session = null }
+                                    try {
+                                        detectDragGesturesAfterLongPress(
+                                            onDragStart = { position ->
+                                                val key = itemAt(position)?.takeIf(galleryPositions::containsKey)
+                                                suppressClickKey = key
+                                                if (key != null) {
+                                                    selectionMode = true
+                                                    hapticView.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+                                                    session = DragSelectionSession(galleryPositions.getValue(key), { gallery[it].key }, selection::isSelected, selection::setSelected)
+                                                    finger = position
+                                                    scrolling = launch {
+                                                        var lastFrame = 0L
+                                                        while (session != null) {
+                                                            withFrameNanos { now ->
+                                                                val seconds = if (lastFrame == 0L) 0f else ((now - lastFrame) / 1_000_000_000f).coerceAtMost(.05f)
+                                                                lastFrame = now
+                                                                finger?.let { point ->
+                                                                    val speed = dragScrollFraction(point.y, size.height.toFloat(), edge)
+                                                                    // Scroll outside the frame callback, which cannot suspend.
+                                                                    pendingScroll = speed * 900.dp.toPx() * seconds
+                                                                }
+                                                            }
+                                                            val amount = pendingScroll
+                                                            pendingScroll = 0f
+                                                            if (amount != 0f) gridState.scrollBy(amount)
+                                                            finger?.let { point -> extend(Offset(point.x.coerceIn(0f, size.width - 1f), point.y.coerceIn(0f, size.height - 1f))) }
+                                                        }
+                                                    }
+                                                }
+                                            },
+                                            onDrag = { change, _ ->
+                                                if (session != null) { change.consume(); finger = change.position; extend(change.position) }
+                                            },
+                                            onDragEnd = {
+                                                stop()
+                                                val key = suppressClickKey
+                                                scope.launch { kotlinx.coroutines.delay(150); if (suppressClickKey == key) suppressClickKey = null }
+                                            },
+                                            onDragCancel = { stop(); suppressClickKey = null },
+                                        )
+                                    } finally { stop() }
+                                }
                             },
                             columns = GridCells.Fixed(columns),
                             contentPadding = PaddingValues(start = 3.dp, end = 3.dp, bottom = if (selectionMode) 160.dp else 96.dp),

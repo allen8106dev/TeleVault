@@ -3,6 +3,7 @@ package com.allen.televault
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.runtime.*
+import androidx.compose.ui.platform.testTag
 import androidx.compose.foundation.layout.Box
 import android.widget.VideoView
 import com.allen.televault.feature.photos.VideoPlayerSurface
@@ -72,7 +73,10 @@ class NavigationTest {
 
     @Test fun videoSurfaceIsAttachedWhilePreparationOverlayIsVisible() {
         compose.setContent {
-            VideoPlayerSurface(VideoView(compose.activity), prepared = false, error = null)
+            VideoPlayerSurface(prepared = false, error = null) {
+                androidx.compose.ui.viewinterop.AndroidView(factory = { android.view.TextureView(it) },
+                    modifier = androidx.compose.ui.Modifier.testTag("shared-video-player"))
+            }
         }
 
         compose.onNodeWithTag("shared-video-player").assertExists()
@@ -83,7 +87,10 @@ class NavigationTest {
 
     @Test fun preparedVideoRemovesPreparationOverlayAndKeepsPlayerSurface() {
         compose.setContent {
-            VideoPlayerSurface(VideoView(compose.activity), prepared = true, error = null)
+            VideoPlayerSurface(prepared = true, error = null) {
+                androidx.compose.ui.viewinterop.AndroidView(factory = { android.view.TextureView(it) },
+                    modifier = androidx.compose.ui.Modifier.testTag("shared-video-player"))
+            }
         }
 
         compose.onNodeWithTag("shared-video-player").assertExists()
@@ -98,5 +105,23 @@ class NavigationTest {
         compose.setContent { PhotoViewer(listOf(video), 0, vm, {}, {}, {}) }
 
         compose.onNodeWithTag("shared-video-player").assertExists()
+    }
+
+    @Test fun viewerKeepsPagerKeysAndCountConsistentAcrossSaveCopyGalleryRefreshes() {
+        val vm = ViewModelProvider(compose.activity)[VaultViewModel::class.java]
+        val originals = (0..7).map { index -> GalleryItem("refresh-$index", "photo-$index.jpg", "content://fixture/$index", 1,
+            isVideo = false, status = "On device", deviceUri = "content://fixture/$index") }
+        var library by mutableStateOf(originals)
+        compose.setContent { PhotoViewer(library, 7, vm, {}, {}, {}) }
+        compose.waitForIdle()
+        compose.runOnIdle { library = originals.take(5) }
+        compose.waitForIdle()
+        compose.onNodeWithText("photo-7.jpg").assertIsDisplayed()
+        compose.runOnIdle { library = emptyList() }
+        compose.waitForIdle()
+        compose.onNodeWithContentDescription("Close photo").assertIsDisplayed()
+        compose.runOnIdle { library = originals.reversed() }
+        compose.waitForIdle()
+        compose.onNodeWithText("photo-7.jpg").assertIsDisplayed()
     }
 }

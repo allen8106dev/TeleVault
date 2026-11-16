@@ -3,9 +3,11 @@
 ## Use the viewer
 
 - Cross a month boundary while scrolling Photos for a subtle system haptic. Initial layout, idle refreshes and rapid repeats do not trigger pulses. Long-press a photo to select it with touch-and-hold feedback. Other selection surfaces retain Compose's standard long-press haptics. Device and system haptic settings are respected; no vibration permission or forced vibration is added.
-- At fit zoom, swipe down on the media area to close, or swipe up to open the same Android share sheet as the Share button. Horizontal swipes still page between items. Vertical actions wait for a deliberate distance and sharing waits for the current original to be ready.
+- At fit zoom, drag down on the media area to move/shrink the viewer over the gallery and close it. Drag up to progressively reveal sharing apps; More apps opens the Android chooser through the existing sharing path. Horizontal swipes still page between items. Vertical actions wait for a deliberate distance and sharing waits for the current original to be ready.
 - Double-tap an image/GIF to zoom toward the tapped point; double-tap again to fit. Pinch and pan remain available. Panning is bounded to the fitted media, including portrait/landscape letterboxing. Close/share swipes are disabled while zoomed in.
 - GIF originals animate in the active viewer page and have a GIF badge in Photos. Grid thumbnails stay small and may be static. Coil's matching 3.3.0 GIF module uses platform animation decoding on API 28+ and its GIF decoder on API 26–27. See [Coil's GIF documentation](https://coil-kt.github.io/coil/gifs/).
+
+Info expands filename, date, size, type and storage details inside the viewer. Video playback has an elapsed/total time bar, play/pause and draggable seeking. The viewer keeps a stable media snapshot while open, including when Save copy refreshes the gallery.
 
 ## Edit a copy
 
