@@ -56,7 +56,8 @@ class PeopleAutomation @Inject constructor(
                     val scopeTag = "people-scope-${state.account}-${state.chat}"
                     val policyTag = "people-policy-${state.wifi}-${state.charging}-${state.cloud}"
                     for (info in work.getWorkInfosByTag(TAG).get().filterNot { it.state.isFinished }) {
-                        if (!state.enabled || scopeTag !in info.tags || policyTag !in info.tags) work.cancelWorkById(info.id).result.awaitCompletion()
+                        if (PeopleWorkPolicy.shouldCancel(state.enabled, scopeTag, policyTag, info.tags))
+                            work.cancelWorkById(info.id).result.awaitCompletion()
                     }
                     if (!state.enabled || state.account == 0L || state.chat == 0L) return@collectLatest
                     val constraints = Constraints.Builder().setRequiredNetworkType(if (state.wifi) NetworkType.UNMETERED else NetworkType.CONNECTED)
@@ -67,7 +68,8 @@ class PeopleAutomation @Inject constructor(
                     val localConstraints = Constraints.Builder().setRequiresBatteryNotLow(true).setRequiresStorageNotLow(true).build()
                     work.enqueueUniquePeriodicWork(name(state.account, state.chat) + "-grouping-periodic", ExistingPeriodicWorkPolicy.UPDATE,
                         PeriodicWorkRequestBuilder<PeopleGroupingWorker>(15, TimeUnit.MINUTES).setConstraints(localConstraints)
-                            .setInputData(input).addTag(TAG).addTag(scopeTag).addTag(policyTag).build())
+                            .setInputData(input).addTag(TAG).addTag(scopeTag).addTag(PeopleWorkPolicy.GROUPING_TAG)
+                            .addTag(PeopleWorkPolicy.LOCAL_POLICY_TAG).build())
                     requestGrouping(state.account, state.chat)
                     coroutineScope {
                         launch {
@@ -93,13 +95,12 @@ class PeopleAutomation @Inject constructor(
 
     suspend fun requestGrouping(account: Long, chat: Long, append: Boolean = false) {
         if (!people.active(account, chat)) return
-        val prefs = preferences.values.first()
-        val cloud = database.dao().metadata("people_cloud_${account}_$chat")?.value == "1"
         work.enqueueUniqueWork(name(account, chat) + "-grouping", if (append) ExistingWorkPolicy.APPEND_OR_REPLACE else ExistingWorkPolicy.KEEP,
             OneTimeWorkRequestBuilder<PeopleGroupingWorker>()
                 .setConstraints(Constraints.Builder().setRequiresBatteryNotLow(true).setRequiresStorageNotLow(true).build())
                 .setInputData(workDataOf("account" to account, "chat" to chat)).addTag(TAG)
-                .addTag("people-scope-$account-$chat").addTag("people-policy-${prefs.wifiOnly}-${prefs.chargingOnly}-$cloud").build()).result.awaitCompletion()
+                .addTag("people-scope-$account-$chat").addTag(PeopleWorkPolicy.GROUPING_TAG)
+                .addTag(PeopleWorkPolicy.LOCAL_POLICY_TAG).build()).result.awaitCompletion()
     }
 
     suspend fun continueAnalysis(account: Long, chat: Long) {
@@ -144,11 +145,8 @@ class PeopleAutomation @Inject constructor(
             people.progress.value = PeopleProgress(account, chat, stage = "Waiting for cloud library recovery before automatic analysis.")
             return@withContext false
         }
-        // Give existing saved features a bounded head start; new-photo scanning still
-        // runs each batch and assigns new faces against the consolidated groups.
-        withTimeoutOrNull(45_000L) {
-            repeat(2) { if (current() && people.active(account, chat)) people.consolidate(account, chat, ::current) }
-        }
+        // Stored-feature comparisons belong to the independent local worker. A
+        // network constraint stopping this scan must not cancel a comparison window.
         val binned = database.dao().binnedMedia(account)
         val hidden = binned.flatMap { listOfNotNull(it.mediaKey, it.deviceUri, it.cloudKey) }.toSet()
         val photos = mutableListOf<DevicePhoto>()

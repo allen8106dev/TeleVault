@@ -1,5 +1,25 @@
 # TeleVault
 
+## Release 2.4 (2026-11-17)
+
+The app version is **2.4** (`versionCode` **15**). Settings > About and the navigation version label both read `BuildConfig.VERSION_NAME`. This release includes the People comparison performance, durable progress and more lenient grouping fixes below. Real-library recognition accuracy and unattended background reliability remain unverified.
+
+Release validation: debug assembly, all 293 host tests, lint and Android-test APK assembly passed. Connected tests were not rerun for the version bump; the earlier 29 phone tests below covered the same People changes under version 2.3.
+
+## Resumable People comparison and fewer duplicate questions (2026-11-17)
+
+People now checkpoints each completed comparison window together with its merge transaction. Interrupted review and background jobs restore their cursors, pass counters and recorded automatic merges; unchanged completed comparisons skip index preparation. New evidence during a pass schedules another pass rather than silently skipping earlier groups. Local grouping no longer inherits Wi-Fi/charging/cloud-scan policy tags or runs inside a network-constrained scan. Unchanged group pose selections are reused in bounded memory.
+
+At the user's request, saved-group merging uses a smaller competitor margin (0.04 instead of 0.08) and accepts fully consistent pose neighborhoods at 0.60 instead of 0.70 cosine similarity. The base match threshold, multi-sample support, explicit Different answers, co-occurrence, conflicting names, pause and account/destination guards remain. These are heuristic scores, not probabilities; validation and remaining device/accuracy gaps are recorded in IMPLEMENTATION_STATUS.
+
+Verified for this follow-up: required build checks, 293 host tests, and all 29 isolated People repository tests on the connected Android 13 phone passed. The production update is installed with app data preserved and launch verified. Real-library accuracy, live network handoff and unattended reliability still need observation.
+
+## People comparison stall repair (2026-11-17)
+
+On the connected phone, 62% referred to photo scanning (5,881 / 9,337), while saved-face comparison had checked only 32 of about 1,572 groups. A debugger stack located the shared analysis thread in full-index competitor expansion. Recognition now has its own serial background executor; grouping releases its lock between windows and rejects already-ambiguous weak pairs without building their full adjacency lists. Large, fully consistent duplicate neighborhoods can consolidate beyond the former 32-group cutoff. Names, saved features, Different answers, co-occurrence and account/destination guards are preserved; no reset or rescan of completed photos is required. Verification results and remaining limits are recorded in IMPLEMENTATION_STATUS.
+
+The repaired APK is installed on the connected phone. All 284 host tests, required build checks and 25 isolated People repository tests on Android 13 passed. Live progress reached 6,062 photos (64%) with one duplicate merge recorded. Full-library accuracy and unattended background reliability remain unverified.
+
 ## Release 2.3 (2026-11-17)
 
 The app version is **2.3** (`versionCode` **14**). Settings and the navigation version label use `BuildConfig.VERSION_NAME`, keeping the displayed version aligned with the APK. This release includes the Photos, Collections, People matching, audio playback and document-opening updates described below. Real-device behavior and live Telegram verification remain outstanding.

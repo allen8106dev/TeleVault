@@ -24,7 +24,8 @@ internal class FaceGroupScoreCache(private val capacity: Int = 120_000) {
 /** SFace-specific heuristics, not Google Photos thresholds or calibrated probabilities. */
 internal object FaceGroupPolicy {
     const val REVIEW_THRESHOLD = .40f
-    const val STRONG_THRESHOLD = .70f
+    const val STRONG_THRESHOLD = .60f
+    const val MERGE_MARGIN = .04f
     const val NEAR_IDENTICAL_THRESHOLD = .90f
     const val REVIEW_INTERVAL_MS = 24 * 60 * 60 * 1000L // Questions resume after an explicit "Maybe later".
 
@@ -32,11 +33,16 @@ internal object FaceGroupPolicy {
         allowAutomaticMerge: Boolean = true, reviewGroups: Set<String>? = null,
         pendingGroups: Pair<String, String>? = null, maxMerges: Int = 1, scoreCache: FaceGroupScoreCache? = null, onAnchorScored: (String) -> Unit = {}, checkpoint: () -> Unit = {}): FaceGroupDecision {
         val byId = groups.associateBy { it.id }
-        val cache = mutableMapOf<String, FaceGroupLink?>()
+        val indices = byId.keys.sorted().withIndex().associate { it.value to it.index }
+        // Allocate triangular rows only when visited, avoiding a UUID-pair string
+        // and HashMap entry for every comparison in a fragmented library.
+        val cache = arrayOfNulls<Array<FaceGroupLink?>>(groups.size)
         fun score(aId: String, bId: String): FaceGroupLink? {
             if (aId == bId) return null
+            val row = minOf(indices.getValue(aId), indices.getValue(bId))
+            val column = maxOf(indices.getValue(aId), indices.getValue(bId)) - row - 1
+            cache[row]?.get(column)?.let { return it }
             val key = PeoplePolicy.pair(aId, bId)
-            if (cache.containsKey(key)) return cache[key]
             checkpoint()
             val a = byId.getValue(minOf(aId, bId)); val b = byId.getValue(maxOf(aId, bId))
             val link = if (key in blocked || a.vectors.isEmpty() || b.vectors.isEmpty()) null else {
@@ -61,7 +67,10 @@ internal object FaceGroupPolicy {
                 }
                 scoreCache?.score(a, b, ::compute) ?: compute()
             }
-            cache[key] = link
+            if (link != null) {
+                val values = cache[row] ?: arrayOfNulls<FaceGroupLink>(groups.size - row - 1).also { cache[row] = it }
+                values[column] = link
+            }
             return link
         }
         val candidates = mutableMapOf<String, FaceGroupLink>()
@@ -77,26 +86,43 @@ internal object FaceGroupPolicy {
             val first = byId.getValue(a).name.trim(); val second = byId.getValue(b).name.trim()
             return first.isBlank() || second.isBlank() || first.equals(second, ignoreCase = true)
         }
-        val adjacent = mutableMapOf<String, List<FaceGroupLink>>()
-        fun alternatives(id: String, other: String) = adjacent.getOrPut(id) {
-            // Competitors always come from the FULL index, including groups outside this batch.
-            groups.mapNotNull { score(id, it.id) }
-        }.filter { it.a != other && it.b != other }
+        val consistentNeighborhoods = mutableMapOf<Set<String>, Boolean>()
+        val fullAdjacency = mutableMapOf<String, List<FaceGroupLink>>()
         fun clear(link: FaceGroupLink): Boolean {
-            val otherA = alternatives(link.a, link.b); val otherB = alternatives(link.b, link.a)
             fun nearIdentical(other: FaceGroupLink) = other.peakScore >= NEAR_IDENTICAL_THRESHOLD && other.score >= FaceMath.MATCH_THRESHOLD
+            val near = nearIdentical(link)
+            var peakClear = near
+            val neighbors = mutableSetOf(link.a, link.b)
+            // Reject an already ambiguous weak pair immediately. Eagerly constructing
+            // both full adjacency lists expanded a 32-anchor window to the entire
+            // quadratic index, including pairs irrelevant to any possible merge.
+            // A successful decision still checks competitors from the FULL index.
+            for (id in listOf(link.a, link.b)) {
+              val alternatives = if (near || link.score >= STRONG_THRESHOLD) {
+                  fullAdjacency.getOrPut(id) { groups.mapNotNull { score(id, it.id) } }.asSequence()
+              } else groups.asSequence().mapNotNull { score(id, it.id) }
+              for (other in alternatives) {
+                if (other.a == link.a && other.b == link.b) continue
+                if (nearIdentical(other) && other.peakScore - link.peakScore >= MERGE_MARGIN) return false
+                if (link.peakScore - other.peakScore < MERGE_MARGIN) peakClear = false
+                if (link.score - other.score < MERGE_MARGIN) {
+                    if (link.score < STRONG_THRESHOLD && !near) return false
+                    neighbors += other.a; neighbors += other.b
+                }
+              }
+            }
             // A corroborated near-identical pair outranks weaker pose-based competitors.
             // A single shared outlier is insufficient: the existing support threshold still applies.
-            if ((otherA + otherB).any { nearIdentical(it) && it.peakScore - link.peakScore >= FaceMath.MATCH_MARGIN }) return false
-            if (nearIdentical(link) && (otherA + otherB).all { link.peakScore - it.peakScore >= FaceMath.MATCH_MARGIN }) return true
-            if (otherA.none { link.score - it.score < FaceMath.MATCH_MARGIN } && otherB.none { link.score - it.score < FaceMath.MATCH_MARGIN }) return true
+            if (peakClear || neighbors.size == 2) return true
             if (link.score < STRONG_THRESHOLD) return false
-            val neighbors = (otherA + otherB).filter { link.score - it.score < FaceMath.MATCH_MARGIN }
-                .flatMap { listOf(it.a, it.b) }.toSet() + setOf(link.a, link.b)
-            // Very large tied neighborhoods need confirmation, rather than quadratic guessing.
-            if (neighbors.size > 32) return false
-            return neighbors.all { a -> neighbors.all { b -> a == b ||
-                (compatible(a, b) && (score(a, b)?.score ?: -1f) >= STRONG_THRESHOLD) } }
+            // Size alone is not ambiguity. Verify every edge (including negatives
+            // and conflicting names), once per identical neighborhood this window.
+            return consistentNeighborhoods.getOrPut(neighbors.toSet()) {
+                val members = neighbors.toList()
+                members.indices.all { a -> (a + 1 until members.size).all { b ->
+                    compatible(members[a], members[b]) && (score(members[a], members[b])?.score ?: -1f) >= STRONG_THRESHOLD
+                } }
+            }
         }
         val clearPairs = mutableMapOf<String, Boolean>()
         fun mergeable(link: FaceGroupLink): Boolean = clearPairs.getOrPut(PeoplePolicy.pair(link.a, link.b)) {

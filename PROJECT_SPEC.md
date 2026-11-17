@@ -1,5 +1,25 @@
 # TeleVault product and architecture
 
+## Release 2.4 (2026-11-17)
+
+Release metadata is `versionName = "2.4"`, `versionCode = 15`. Settings > About and the navigation version label derive from `BuildConfig.VERSION_NAME`. This release includes the People performance and resumable comparison changes below; package identity, minimum API and TDLib binaries remain unchanged.
+
+Version 2.4 passed required debug assembly, 293 host tests, lint and Android-test APK assembly. The metadata-only bump was not installed or retested on the phone in this release step; the earlier device results below remain scoped to version 2.3.
+
+## Durable People comparison and permissive group matching (2026-11-17)
+
+Persist comparison IDs/cursor, pass, merge count and input signature in account/destination-scoped Room metadata, atomically with each completed window and automatic merge transaction. Foreground review and full-library background comparisons have separate checkpoints because review eligibility follows visible media. The progress dialog identifies each comparison type. Recreating a repository restores committed progress; unchanged completed inputs avoid another index build. Changed inputs encountered behind a cursor require a subsequent pass. Forget People deletes both checkpoints.
+
+Grouping work uses a stable local policy tag, independent of scan Wi-Fi/charging/cloud preferences. Recognition workers no longer run comparison windows under network constraints. In-memory pose-selection caching is bounded and invalidated by changed decoded features or scope/Forget. Saved-group matching uses a 0.04 competitor margin and 0.60 fully consistent-neighborhood threshold; 0.45 base support and 0.40 review thresholds remain. Hard identity constraints remain enforced. Device execution, actual recognition accuracy and background reliability require verification as recorded in IMPLEMENTATION_STATUS.
+
+Verified for this follow-up: required build checks, 293 host tests and 29 People repository tests on the connected Android 13 phone passed. Repository recreation/cancellation, completed-index reuse and pose-group convergence are covered. The production APK was installed with data preserved and launch verified. Live connection handoff, actual process death, recognition accuracy on the user's library and unattended reliability remain unverified.
+
+## People background progress repair (2026-11-17)
+
+Photo recognition and saved-feature comparison use separate serial background executors. Grouping owns its lock for one comparison window; scan commits wait for that window and retain revision validation. Weak ambiguous pairs stop once a full-index competitor proves ambiguity; confident candidates still check all competitors. A triangular per-window score index avoids repeated UUID-pair hashing and allocations. Fully consistent strong neighborhoods may merge even when they contain more than 32 groups; every internal edge must pass similarity, co-occurrence, rejection and name checks. Named identities, encrypted features and completed scan checkpoints are retained. Uncertain pairs remain user questions. Device evidence and validation are recorded in IMPLEMENTATION_STATUS; this does not establish background reliability or recognition accuracy across libraries.
+
+Verified: required production build checks and 284 host tests passed; all 25 People repository tests passed on the connected Android 13 phone under `.devicecheck`, including 48-group convergence and foreground/background interleaving. The installed production repair advanced past 62% to 64% with a committed duplicate merge observed. Sustained full-library throughput, recognition accuracy and unattended background reliability still require observation.
+
 ## Release 2.3 (2026-11-17)
 
 Release metadata is `versionName = "2.3"`, `versionCode = 14`. Settings and the navigation version label derive from `BuildConfig.VERSION_NAME`. Photos, Collections, People matching, audio and document improvements remain subject to the device and live Telegram verification gaps documented below.

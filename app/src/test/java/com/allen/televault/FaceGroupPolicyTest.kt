@@ -8,6 +8,55 @@ class FaceGroupPolicyTest {
     private fun vector(x: Float, y: Float) = FaceMath.normalized(FloatArray(128).apply { this[0] = x; this[1] = y })
     private fun group(id: String, x: Float, y: Float, name: String = "") = FaceGroupEvidence(id, name, listOf(vector(x, y)))
 
+    @Test fun mutuallyConsistentPoseVariantsMergeWithoutAskingAboutEveryDuplicate() {
+        val groups = (1..3).map { index -> FaceGroupEvidence("pose-$index", "", listOf(
+            FaceMath.normalized(FloatArray(128).apply { this[0] = .8f; this[index] = .6f })
+        )) }
+        assertEquals(.64f, FaceMath.cosine(groups[0].vectors[0], groups[1].vectors[0]), .001f)
+        assertNotNull(FaceGroupPolicy.decide(groups, emptySet()).merge)
+        assertNull(FaceGroupPolicy.decide(groups, emptySet()).review)
+        val blocked = setOf(PeoplePolicy.pair("pose-2", "pose-3"))
+        assertNull(FaceGroupPolicy.decide(groups, blocked, anchors = setOf("pose-1")).merge)
+    }
+
+    @Test fun aClearerPoseMatchDoesNotNeedTheOldEightPointLead() {
+        fun feature(x: Float, axis: Int) = FaceMath.normalized(FloatArray(128).apply {
+            this[0] = x; this[axis] = kotlin.math.sqrt(1f - x * x)
+        })
+        val groups = listOf(group("a", 1f, 0f), FaceGroupEvidence("b", "", listOf(feature(.62f, 1))),
+            FaceGroupEvidence("c", "", listOf(feature(.56f, 2))))
+        assertEquals(setOf("a", "b"), FaceGroupPolicy.decide(groups, emptySet()).merge?.let { setOf(it.a, it.b) })
+    }
+
+    @Test fun moreThan32ConsistentDuplicateGroupsCanConsolidate() {
+        val groups = (0 until 48).map { group("duplicate-%02d".format(it), 1f, .001f * it) }
+        val decision = FaceGroupPolicy.decide(groups, emptySet(), anchors = groups.take(8).map { it.id }.toSet(), maxMerges = 16)
+        assertTrue(decision.merges.isNotEmpty())
+        assertNull(decision.review)
+        val blocked = groups.drop(1).map { PeoplePolicy.pair(groups.first().id, it.id) }.toSet()
+        assertTrue(FaceGroupPolicy.decide(groups, blocked, anchors = setOf(groups.first().id)).merges.isEmpty())
+    }
+
+    @Test fun largeNeighborhoodStillChecksConflictsOutsideTheWindow() {
+        val groups = (0 until 40).map { group("duplicate-%02d".format(it), 1f, .001f * it) }
+        val blocked = setOf(PeoplePolicy.pair(groups[38].id, groups[39].id))
+        assertNull(FaceGroupPolicy.decide(groups, blocked, anchors = setOf(groups.first().id)).merge)
+        assertNull(FaceGroupPolicy.decide(groups.mapIndexed { i, g -> g.copy(name = if (i == 39) "Bob" else "Alice") },
+            emptySet(), anchors = setOf(groups.first().id)).merge)
+    }
+
+    @Test fun ambiguousWeakMatchesDoNotExpandAWindowToTheWholeQuadraticIndex() {
+        // Distinct groups all share a moderate component: none has a clear winner.
+        val groups = (0 until 100).map { index -> FaceGroupEvidence("person-$index", "", listOf(
+            FaceMath.normalized(FloatArray(128).apply { this[0] = .75f; this[index + 1] = .66f })
+        )) }
+        var comparisons = 0
+        val result = FaceGroupPolicy.decide(groups, emptySet(), anchors = setOf(groups.first().id), checkpoint = { comparisons++ })
+        assertNull(result.merge)
+        assertNotNull(result.review)
+        assertTrue("Only anchor edges and early ambiguity witnesses should be checked: $comparisons", comparisons < 500)
+    }
+
     @Test fun independentClearPairsMergeTogetherWithoutReusingAnIdentity() {
         val groups = listOf(group("a", 1f, 0f), group("b", .999f, .001f),
             group("c", 0f, 1f), group("d", .001f, .999f))

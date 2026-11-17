@@ -39,7 +39,7 @@ internal fun PeopleProgressDialog(vm: VaultViewModel, onDismiss: () -> Unit) {
             Text("Comparing saved faces", style = MaterialTheme.typography.titleSmall)
             if (scopedMatch != null && scopedMatch.indexGroups > 0 && scopedMatch.preparedGroups < scopedMatch.indexGroups) {
                 val percent = PhotoBrowsePolicy.percent(scopedMatch.preparedGroups, scopedMatch.indexGroups) ?: 0
-                Text("Preparing saved groups: ${scopedMatch.preparedGroups} / ${scopedMatch.indexGroups} - $percent%")
+                Text("Refreshing saved group index: ${scopedMatch.preparedGroups} / ${scopedMatch.indexGroups} - $percent%")
                 LinearProgressIndicator(progress = { percent / 100f }, modifier = Modifier.fillMaxWidth())
             } else if (scopedMatch != null && scopedMatch.windowGroups > 0 && scopedMatch.scoredGroups < scopedMatch.windowGroups) {
                 val percent = PhotoBrowsePolicy.percent(scopedMatch.scoredGroups, scopedMatch.windowGroups) ?: 0
@@ -48,10 +48,11 @@ internal fun PeopleProgressDialog(vm: VaultViewModel, onDismiss: () -> Unit) {
             }
             if (scopedMatch?.waitingForAnalysis == true) Text("Waiting for the current comparison task.")
             else if (matchPercent != null) {
-                Text("Pass ${scopedMatch?.pass}: ${scopedMatch?.checkedGroups} / ${scopedMatch?.totalGroups} groups · $matchPercent%")
+                Text("${if (scopedMatch?.background == true) "Background pass" else "Review pass"} ${scopedMatch?.pass}: ${scopedMatch?.checkedGroups} / ${scopedMatch?.totalGroups} groups · $matchPercent%")
                 LinearProgressIndicator(progress = { matchPercent / 100f }, modifier = Modifier.fillMaxWidth())
             } else Text(if (checking) "Preparing the comparison index…" else "No comparison in progress.")
-            Text("${scopedMatch?.mergedGroups ?: 0} duplicate groups merged during this check (foreground or background).")
+            Text("${scopedMatch?.mergedGroups ?: 0} automatic group merges recorded for this ${if (scopedMatch?.background == true) "background comparison" else "review comparison"}.")
+            Text("Completed comparison windows are saved. Refreshing the index does not erase completed scans or merges.", style = MaterialTheme.typography.bodySmall)
             Text("A pass checks the current groups. Merges can start another pass; new photos can change the totals. These percentages do not estimate time remaining.", style = MaterialTheme.typography.bodySmall)
             if (snapshot.paused) Text("Automatic grouping is paused.")
             if (snapshot.reviewResumeAt > System.currentTimeMillis()) TextButton(onClick = vm::resumePeopleReview) { Text("Resume questions now") }

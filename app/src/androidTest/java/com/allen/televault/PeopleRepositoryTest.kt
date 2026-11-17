@@ -24,6 +24,7 @@ class PeopleRepositoryTest {
     private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
     private lateinit var db: VaultDatabase
     private lateinit var repository: PeopleRepository
+    private lateinit var vault: VaultRepository
     private val cipher = FaceFeatureCipher()
     private val account = 7L
     private val chat = -100L
@@ -36,10 +37,12 @@ class PeopleRepositoryTest {
             when (method.name) { "getAuth" -> auth; else -> error("Unexpected network call: ${method.name}") }
         } as CloudStorageProvider
         val media = DeviceMediaRepository(context)
-        val vault = VaultRepository(context, provider, db.dao(), VaultPreferences(context), media)
+        vault = VaultRepository(context, provider, db.dao(), VaultPreferences(context), media)
         vault.destination.value = Destination(chat, "Test only")
-        repository = PeopleRepository(context, db, media, FaceModelStore(context), cipher, vault, FacePreviewStore(context, cipher), FacePreviewRenderer(context))
+        repository = newRepository()
     }
+    private fun newRepository() = PeopleRepository(context, db, DeviceMediaRepository(context), FaceModelStore(context), cipher,
+        vault, FacePreviewStore(context, cipher), FacePreviewRenderer(context))
     @After fun close() { if (::db.isInitialized) db.close() }
     private suspend fun seed(id: String, media: String, vector: FloatArray, name: String = "", scope: Long = account): FaceSampleEntity {
         val face = FaceSampleEntity(UUID.randomUUID().toString(), scope, chat, id, media, cipher.encrypt(vector), 0f, 0f, .5f, .5f)
@@ -267,7 +270,7 @@ class PeopleRepositoryTest {
         Unit
     }
 
-    @Test fun readyQuestionsCanBeAnsweredBeforeTheRemainingMergesFinish() = runBlocking {
+    @Test fun readyQuestionsCanBeAnsweredAfterIndependentPairsMergeTogether() = runBlocking {
         repository.configure(account, chat, false)
         seed("clear-a", "clear-a-photo", plane(0), "Alice")
         seed("clear-b", "clear-b-photo", plane(0, .99f, .01f))
@@ -288,8 +291,8 @@ class PeopleRepositoryTest {
             fail("A question should be published before the complete pass returns")
         } catch (_: kotlinx.coroutines.CancellationException) { }
         assertNotNull(offered)
-        assertEquals(1, committedMerges)
-        assertEquals(5, db.dao().observePeople(account, chat).first().size)
+        assertEquals(2, committedMerges)
+        assertEquals(4, db.dao().observePeople(account, chat).first().size)
         repository.answerReview(account, chat, requireNotNull(offered), same = false)
         assertNull(repository.review(account, chat, visible))
         assertEquals(4, db.dao().observePeople(account, chat).first().size)
@@ -368,6 +371,104 @@ class PeopleRepositoryTest {
         assertEquals(40, measured.last().checkedGroups)
         assertEquals(40, measured.last().totalGroups)
         assertTrue(measured.all { it.checkedGroups in 0..it.totalGroups && it.pass == 1 })
+        Unit
+    }
+
+    @Test fun cancelledReviewResumesItsCommittedWindowAfterRepositoryRecreation() = runBlocking {
+        repository.configure(account, chat, false)
+        repeat(40) { seed("person-%02d".format(it), "photo-$it", plane(it), "Person $it") }
+        val visible = db.dao().observeFaces(account, chat).first().mapTo(hashSetOf()) { it.mediaKey }
+        try {
+            repository.review(account, chat, visible, report = {
+                if (it.checkedGroups == 32) throw CancellationException("Connection or page interrupted")
+            })
+            fail("Expected interruption after the first committed window")
+        } catch (_: CancellationException) { }
+        repository = newRepository()
+        val reports = mutableListOf<PeopleMatchProgress>()
+        repository.review(account, chat, visible, report = { reports += it })
+        assertEquals(32, reports.first { !it.waitingForAnalysis && it.totalGroups > 0 }.checkedGroups)
+        assertEquals(40, reports.last().checkedGroups)
+        assertEquals(1, reports.last().pass)
+        assertNull(db.dao().metadata("people_comparison_8_-100_true"))
+        Unit
+    }
+
+    @Test fun backgroundCheckpointSurvivesRecreationAndCompletedIndexIsNotRebuilt() = runBlocking {
+        repository.configure(account, chat, false)
+        repeat(40) { seed("person-%02d".format(it), "photo-$it", plane(it), "Person $it") }
+        assertTrue(repository.consolidate(account, chat) { true })
+        assertEquals(32, repository.matchProgress.value.checkedGroups)
+        repository = newRepository()
+        assertFalse(repository.consolidate(account, chat) { true })
+        assertEquals(40, repository.matchProgress.value.checkedGroups)
+        repository = newRepository()
+        assertFalse(repository.consolidate(account, chat) { true })
+        assertEquals(40, repository.matchProgress.value.checkedGroups)
+        assertEquals(0, repository.matchProgress.value.indexGroups)
+        assertEquals(1, repository.matchProgress.value.pass)
+        repository.forget(account, chat)
+        assertNull(db.dao().metadata("people_comparison_7_-100_false"))
+        Unit
+    }
+
+    @Test fun newFacesBehindTheCursorAreRevisitedRatherThanMarkedFinishedWithoutComparison() = runBlocking {
+        repository.configure(account, chat, false)
+        repeat(40) { seed("person-%02d".format(it), "photo-$it", plane(it), "Person $it") }
+        assertTrue(repository.consolidate(account, chat) { true })
+        seed("a-new", "new-photo", plane(0))
+        withTimeout(20_000) { while (repository.consolidate(account, chat) { true }) yield() }
+        assertEquals(40, db.dao().observePeople(account, chat).first().size)
+        assertEquals(41, db.dao().observeFaces(account, chat).first().size)
+        assertTrue(repository.matchProgress.value.pass > 1)
+        assertEquals(1, repository.matchProgress.value.mergedGroups)
+        repository = newRepository()
+        assertFalse(repository.consolidate(account, chat) { true })
+        assertEquals(1, repository.matchProgress.value.mergedGroups)
+        Unit
+    }
+
+    @Test fun consistentPoseDuplicatesMergeWithoutRequiringSameAnswersForEveryGroup() = runBlocking {
+        repository.configure(account, chat, false)
+        (1..3).forEach { index -> seed("pose-$index", "photo-$index", FaceMath.normalized(FloatArray(128).apply {
+            this[0] = .8f; this[index] = .6f
+        }), if (index == 1) "Alice" else "") }
+        withTimeout(20_000) { while (repository.consolidate(account, chat) { true }) yield() }
+        assertEquals("Alice", db.dao().observePeople(account, chat).first().single().name)
+        assertEquals(3, db.dao().observeFaces(account, chat).first().size)
+        assertEquals(2, repository.matchProgress.value.mergedGroups)
+        Unit
+    }
+
+    @Test fun backgroundGroupingCanContinueBetweenForegroundWindows() = runBlocking {
+        repository.configure(account, chat, false)
+        repeat(40) { seed("person-%02d".format(it), "photo-$it", plane(it * 2), "Person $it") }
+        val visible = db.dao().observeFaces(account, chat).first().mapTo(hashSetOf()) { it.mediaKey }
+        val windowFinished = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val foreground = launch(Dispatchers.IO) {
+            repository.review(account, chat, visible, report = {
+                if (it.checkedGroups == 32) { windowFinished.complete(Unit); release.await() }
+            })
+        }
+        try {
+            withTimeout(10_000) {
+                windowFinished.await()
+                assertTrue(repository.consolidate(account, chat) { true })
+                assertFalse(repository.consolidate(account, chat) { true })
+                assertEquals(40, repository.matchProgress.value.checkedGroups)
+            }
+        } finally { release.complete(Unit); foreground.cancelAndJoin() }
+        assertEquals(40, db.dao().observePeople(account, chat).first().size)
+        Unit
+    }
+
+    @Test fun fragmentedIdentityLargerThan32GroupsConvergesWithoutLosingSamplesOrNames() = runBlocking {
+        repository.configure(account, chat, false)
+        repeat(48) { seed("duplicate-%02d".format(it), "photo-$it", vector(1f, .001f * it), if (it == 0) "Alice" else "") }
+        withTimeout(20_000) { while (repository.consolidate(account, chat) { true }) yield() }
+        assertEquals("Alice", db.dao().observePeople(account, chat).first().single().name)
+        assertEquals(48, db.dao().observeFaces(account, chat).first().size)
         Unit
     }
 

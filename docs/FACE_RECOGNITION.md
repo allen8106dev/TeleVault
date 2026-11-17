@@ -1,5 +1,13 @@
 # On-device People recognition
 
+## Resumable comparisons and fewer Same/Different questions (2026-11-17)
+
+This follow-up supersedes the scan-batch comparison head start below: saved-feature comparisons run only through the foreground review or independent local grouping worker, so losing scanning's network constraint cannot interrupt them. Local grouping policy tags are independent of Wi-Fi/charging/cloud-scan preferences; pause, account and destination changes still stop scoped work.
+
+Review and full-library background comparisons have separate durable Room checkpoints. Each completed window saves its cursor, checked group IDs, pass number and automatic merge counter atomically with the result. A signature of the current scoped evidence and correction state lets an unchanged completed comparison return without rebuilding its index. Changed evidence during a pass requests a later pass, including for new groups sorting before the saved cursor. The dialog identifies review versus background progress; index refresh is distinct from restarting a pass. Unchanged group pose selections also reuse a bounded memory cache. Forget People clears the saved checkpoints and caches.
+
+At the user's request, the group competitor margin is 0.04 rather than 0.08, and fully consistent pose neighborhoods can merge at 0.60 rather than 0.70 cosine support. Base automatic support remains 0.45 and review eligibility remains 0.40. Multi-sample corroboration, Different answers, same-photo co-occurrence and conflicting names still prevent automatic merges. New-photo assignment keeps its existing thresholds. The scores are heuristics, not calibrated probabilities. Current verified results and remaining accuracy/background limitations are in IMPLEMENTATION_STATUS.
+
 ## Saved groups first and finer progress (2026-11-17)
 
 Each automatic scan batch first gives existing groups up to two comparison windows within a 45-second budget, then continues discovering faces. New faces still match against the consolidated groups during inference. Independent clear pairs can merge in one transaction (up to 16), with full-index competing identities, co-occurrence, Different answers, conflicting names and named-target preference preserved. The revision guard still rejects decisions invalidated by concurrent edits/scans.

@@ -8,6 +8,18 @@ class PeoplePolicyTest {
     private data class Person(val id: String, val name: String, val photos: Int)
     private fun vector(x: Float, y: Float) = FaceMath.normalized(FloatArray(128).apply { this[0] = x; this[1] = y })
 
+    @Test fun unchangedGroupsReuseSelectionButChangedEvidenceInvalidatesIt() {
+        val cache = FaceGroupSampleCache(2)
+        val vectors = List(10) { vector(1f, it / 10f) }
+        val first = cache.select("person", vectors)
+        assertSame(first, cache.select("person", vectors.toList()))
+        val changed = cache.select("person", vectors + vector(0f, 1f))
+        assertNotSame(first, changed)
+        assertTrue(10 in changed)
+        cache.clear()
+        assertNotSame(changed, cache.select("person", vectors + vector(0f, 1f)))
+    }
+
     @Test fun namedFirstThenPhotoCountWithStableTies() {
         val people = listOf(Person("u", "", 100), Person("a", "Alice", 2), Person("z", "Zoe", 10),
             Person("w", "  ", 1), Person("b", "Bob", 2), Person("v", "", 20))

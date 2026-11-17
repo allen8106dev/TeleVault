@@ -47,3 +47,16 @@ internal object PeoplePolicy {
         return sorted.filter { it > after }.take(limit).ifEmpty { sorted.take(limit) }
     }
 }
+
+/** Reuses pose selection while immutable decoded feature arrays are unchanged. */
+internal class FaceGroupSampleCache(private val capacity: Int = 4096) {
+    private data class Entry(val vectors: List<FloatArray>, val selected: List<Int>)
+    private val entries = object : LinkedHashMap<String, Entry>(16, .75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Entry>?) = size > capacity
+    }
+    fun select(id: String, vectors: List<FloatArray>): List<Int> {
+        entries[id]?.takeIf { it.vectors == vectors }?.let { return it.selected }
+        return PeoplePolicy.diverseSamples(vectors).also { entries[id] = Entry(vectors.toList(), it) }
+    }
+    fun clear() = entries.clear()
+}
