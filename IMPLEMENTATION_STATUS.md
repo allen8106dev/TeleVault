@@ -651,3 +651,9 @@ Permanent Bin deletion now performs requested Telegram deletions before removing
 ## Selection sharing and dismissible action messages (2026-11-01)
 
 Permanent Bin deletion no longer offers a keep-Telegram option and always deletes eligible Telegram copies. Selection exits when its last selected item is deselected. Photos has a Share drawer action that opens Android's native chooser; device media shares its MediaStore URI and cloud-only files are verified, copied to a temporary FileProvider cache, and shared with read access. Snackbar messages moved to the top, dismiss by swipe or close button, and expire after the short timeout. On Android 10 and earlier, local originals are kept because the system media-delete consent API is unavailable. Added unit coverage for last-item selection exit. Validation: `:app:assembleDebug`, `:app:testDebugUnitTest` (**166 tests, 0 failures**), `:app:lintDebug` (**0 errors, 25 warnings**), `:app:assembleDebugAndroidTest`, `verifyTdlibSources`, and `git diff --check` passed. Instrumentation, live Telegram deletion, and native chooser targets were not tested on a device.
+
+## Free up space selection and review
+
+Photos retains the completed account-panel scan while reviewing a selection. The drawer checks that evidence against current originals and cloud rows, including restored originals without a gallery association. Both label and icon accept taps. The review shows recheck progress, prevents repeat submissions, and keeps canceled batches available for retry.
+
+The debug app and test APKs built successfully. All 342 JVM tests passed. Debug lint reported 0 errors and 69 warnings. Five focused tests passed on an Android 17 emulator using the isolated test package, including drawer taps and Room evidence checks. Live Telegram verification, real deletion, cancellation and multi-batch consent remain untested end to end.

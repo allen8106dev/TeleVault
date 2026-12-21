@@ -167,6 +167,23 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
         val skipReasons: Map<FreeUpSpacePolicy.SkipReason, Int> = emptyMap(),
         val selectedUris: Set<String> = emptySet(), val result: String? = null,
     ) {
+        // A restored original may have no gallery cloud link until its tile enters the viewport.
+        // This evidence only opens review. The review scan and pre-consent checks still run.
+        fun coversSelection(requestId: Long?, items: List<GallerySelectable>, photos: Map<String, DevicePhoto>,
+            files: Map<String, CloudFileEntity>, account: Long, chat: Long): Boolean {
+            if (!finishedScan(requestId) || items.isEmpty() || account == 0L || chat == 0L) return false
+            val verified = eligible.associateBy { it.photo.uri }
+            return items.all { item ->
+                val uri = item.deviceUri ?: return@all false
+                val proof = verified[uri] ?: return@all false
+                val current = files[proof.cloud.key] ?: return@all false
+                proof.photo == photos[uri] && GalleryLocalCopyPolicy.isDeviceMediaUri(uri) &&
+                    proof.cloud.accountId == account && proof.cloud.chatId == chat &&
+                    (item.cloudKey == null || item.cloudKey == proof.cloud.key) &&
+                    FreeUpSpacePolicy.refreshedReference(proof.cloud, current.model()) != null
+            }
+        }
+
         fun finishedScan(requestId: Long?): Boolean = requestId != null && scanId == requestId && !scanning && result != null
     }
     val freeSpace = MutableStateFlow(FreeSpaceState())
@@ -642,8 +659,9 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
                 !repository.verifyFreeUpSpace(item.photo, item.sha256, item.cloud)) skipped++ else safe += item
         }
         val unsafeUris = selected.map { it.photo.uri }.toSet() - safe.map { it.photo.uri }.toSet()
+        check(freeSpace.value == state) { "Selection changed. Review the items again." }
         freeSpace.value = state.copy(eligible = state.eligible.filterNot { it.photo.uri in unsafeUris },
-            selectedUris = state.selectedUris - selected.map { it.photo.uri }.toSet(), skipped = state.skipped + skipped)
+            selectedUris = state.selectedUris - unsafeUris, skipped = state.skipped + skipped)
         check(safe.isNotEmpty()) { "Selected items changed or could not be reverified. They were left untouched; scan again." }
         savedStateHandle[FREE_SPACE_PENDING_URIS] = safe.map { it.photo.uri }
         savedStateHandle[FREE_SPACE_PENDING_SIZES] = safe.map { it.photo.size }
@@ -671,7 +689,8 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
         val summary = FreeUpSpacePolicy.deletionSummary(true, pendingUris, pendingSizes, existence)
         loadDevicePhotos()
         freeSpace.value = freeSpace.value.copy(result = "${summary.removed} removed (estimated ${humanSize(summary.estimatedBytes)}); ${summary.failed} failed; ${summary.uncertain} uncertain. Re-scan to refresh eligibility.",
-            eligible = freeSpace.value.eligible.filterNot { item -> existence[item.photo.uri] == false })
+            selectedUris = freeSpace.value.selectedUris - pendingUris.toSet(),
+            eligible = freeSpace.value.eligible.filterNot { item -> item.photo.uri in existence })
     }
 
     /** Hash only visible gallery candidates on IO and only within the active account/destination. */

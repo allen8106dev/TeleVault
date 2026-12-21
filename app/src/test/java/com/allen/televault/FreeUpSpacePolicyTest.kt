@@ -8,6 +8,8 @@ import com.allen.televault.data.local.GalleryTransferRecord
 import com.allen.televault.data.local.TransferEntity
 import com.allen.televault.domain.model.CloudFile
 import com.allen.televault.domain.model.DevicePhoto
+import com.allen.televault.data.local.GallerySelectable
+import com.allen.televault.feature.home.VaultViewModel
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -17,6 +19,29 @@ class FreeUpSpacePolicyTest {
     private val row = CloudFileEntity("7:-100:55", "upload-1", 7, -100, 55, 88, "family.jpg", "image/jpeg",
         42, 1, 2, hash, localPath = "/verified/copy")
     private val live = CloudFile("upload-1", 7, -100, 55, 88, "family.jpg", "image/jpeg", 42, 1, 2, hash)
+
+    @Test fun completedScanCoversRestoredTilesWithoutCloudLinksButRejectsStaleOrMixedSelections() {
+        val restored = photo.copy(uri = "content://media/external/images/media/99")
+        val verified = listOf(photo, restored).map { VaultViewModel.FreeSpaceItem(it, row, hash) }
+        val scan = VaultViewModel.FreeSpaceState(scanId = 4, eligible = verified, result = "Analysis complete.")
+        val tiles = verified.map { GallerySelectable(it.photo.uri, it.photo.size, deviceUri = it.photo.uri) }
+        fun covered(items: List<GallerySelectable> = tiles, second: DevicePhoto = restored,
+            file: CloudFileEntity = row, request: Long = 4, account: Long = 7, chat: Long = -100,
+            state: VaultViewModel.FreeSpaceState = scan) =
+            state.coversSelection(request, items, mapOf(photo.uri to photo, restored.uri to second),
+                mapOf(file.key to file), account, chat)
+        assertTrue(covered())
+        assertTrue(covered(tiles.takeLast(1), file = row.copy(telegramFileId = 999)))
+        assertFalse(covered(emptyList()))
+        assertFalse(covered(tiles + GallerySelectable("cloud", 42, cloudKey = row.key)))
+        assertFalse(covered(tiles + GallerySelectable("extra", 42, deviceUri = "unverified")))
+        assertFalse(covered(second = restored.copy(modifiedAt = 200)))
+        assertFalse(covered(file = row.copy(sha256 = "cd".repeat(32))))
+        assertFalse(covered(request = 3))
+        assertFalse(covered(account = 8))
+        assertFalse(covered(chat = -200))
+        assertFalse(covered(state = scan.copy(scanning = true)))
+    }
 
     private fun evidence() = GalleryTransferRecord(TransferEntity("upload-1", 7, -100, "UPLOAD", "COMPLETED",
         photo.name, photo.uri, photo.mimeType, photo.size, cloudKey = row.key, sha256 = hash, createdAt = 50),

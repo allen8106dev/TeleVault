@@ -117,5 +117,11 @@ class GallerySelectionModelTest {
         assertFalse(model.itemState("cloud-merged:1").value)
         assertTrue(model.itemState("cloud-merged:2").value)
         assertEquals(listOf(second), model.selectedPhotos())
+        val previous = model.summary.value
+        model.selectKeys(listOf("cloud-merged:1"))
+        assertEquals(previous.selectedBytes, model.summary.value.selectedBytes)
+        assertEquals(previous.selectedCount, model.summary.value.selectedCount)
+        assertTrue(previous.revision != model.summary.value.revision)
+        assertEquals(listOf(first), model.selectedPhotos())
     }
 }

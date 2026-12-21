@@ -169,15 +169,19 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
     var pendingFreeUpWorkflow by remember { mutableStateOf(false) }
     var freeUpRefreshReady by remember { mutableStateOf(false) }
     var freeUpScanId by remember { mutableStateOf<Long?>(null) }
+    var selectionScan by remember { mutableStateOf<VaultViewModel.FreeSpaceState?>(null) }
     var shareInProgress by remember { mutableStateOf(false) }
     fun exitSelection() {
         selection.clear()
+        selectionScan = null
+        freeUpScanId = null
         selectionMode = false
         vm.highlightedMediaAction.value = null
     }
     LaunchedEffect(photosTab) { if (photosTab != 0) exitSelection() }
     DisposableEffect(Unit) { onDispose { exitSelection(); vm.cancelFreeUpScan(); vm.thumbnailWindow("photos", emptyList()) } }
     LaunchedEffect(auth.accountId, selectedDestination?.id) {
+        showFreeSpaceReview = false
         viewer = null; memoryViewer = emptyList(); vm.closeMedia(); exitSelection()
         pendingFreeUpWorkflow = false
         freeUpScanId = null
@@ -293,10 +297,16 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
         selection.updateMedia(gallerySelectables, localPhotoByUri) { month(it.createdAt) }
     }
     val scope = rememberCoroutineScope()
-    val freeUpSelectionEnabled by produceState(false, selectionSummary, gallerySnapshot, auth, filesLoaded, mediaRefreshFailed) {
+    val freeUpSelectionEnabled by produceState(false, selectionSummary, gallerySnapshot, auth, destinationId,
+        filesLoaded, mediaRefreshFailed, freeUpScanId, selectionScan, freeSpace.scanning) {
         value = false
+        if (selectionSummary.selectedCount == 0 || freeSpace.scanning || !filesLoaded || mediaRefreshFailed ||
+            auth.step != AuthStep.READY || Build.VERSION.SDK_INT < 30) return@produceState
         val selectedItems = selection.selectedItems()
-        value = selectedItems.isNotEmpty() && selectedItems.all { item ->
+        val covered = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+            selectionScan?.coversSelection(freeUpScanId, selectedItems, localPhotoByUri, cloudByKey, auth.accountId, destinationId) == true
+        }
+        value = covered || selectedItems.isNotEmpty() && selectedItems.all { item ->
             vm.canOfferFreeUpSpace(item.deviceUri?.let(localPhotoByUri::get), item.cloudKey?.let(cloudByKey::get))
         }
     }
@@ -423,6 +433,8 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
             return@LaunchedEffect
         }
         selection.updateMediaAndSelect(gallerySelectables, localPhotoByUri, eligibleKeys) { month(it.createdAt) }
+        // Keep the source scan while reviewing a subset, including when verification is cancelled.
+        selectionScan = freeSpace
         // This effect is keyed by pendingFreeUpWorkflow. Clear it only after the
         // suspending selection update, otherwise recomposition cancels our own work.
         selectionMode = true
@@ -970,17 +982,20 @@ internal fun GalleryFreeSpaceReview(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var confirmDelete by remember { mutableStateOf(false) }
+    var preparing by remember { mutableStateOf(false) }
+    var preparationError by remember { mutableStateOf<String?>(null) }
     val deleteConsent = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
         scope.launch {
             try {
                 vm.finishFreeUpDeletion(result.resultCode == Activity.RESULT_OK)
             } finally {
+                preparing = false
                 onOperationFinished()
             }
         }
     }
     AlertDialog(
-        onDismissRequest = { if (state.scanning) vm.cancelFreeUpScan(); onDismiss() },
+        onDismissRequest = { if (!preparing) { if (state.scanning) vm.cancelFreeUpScan(); onDismiss() } },
         title = { Text(if (state.scanning) "Verifying selected media" else "Review free up space") },
         text = {
             Column(Modifier.verticalScroll(com.allen.televault.core.common.rememberTrackedScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -995,22 +1010,26 @@ internal fun GalleryFreeSpaceReview(
                     if (state.eligible.size > 100) Text("Showing the first 100 of ${state.eligible.size} eligible items. Android deletion consent runs in groups of up to 100.", style = MaterialTheme.typography.bodySmall)
                     state.skipReasons.forEach { (reason, count) -> Text("$count · ${reason.userLabel}", style = MaterialTheme.typography.bodySmall) }
                     Text("Only local originals are removed. Telegram copies stay in your channel. Cloud-only media may need downloading again to view offline.", style = MaterialTheme.typography.bodySmall)
+                    preparationError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                     state.result?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
                 }
             }
         },
         confirmButton = {
             if (state.scanning) TextButton(onClick = { vm.cancelFreeUpScan(); onDismiss() }) { Text("Cancel verification") }
+            else if (preparing) Text("Rechecking originals...")
             else if (state.eligible.isNotEmpty()) TextButton(onClick = { confirmDelete = true }) { Text("Review ${state.eligible.size} eligible") }
             else TextButton(onClick = onDismiss) { Text("Done") }
         },
-        dismissButton = { if (!state.scanning) TextButton(onClick = onDismiss) { Text("Back") } },
+        dismissButton = { if (!state.scanning && !preparing) TextButton(onClick = onDismiss) { Text("Back") } },
     )
     if (confirmDelete) AlertDialog(onDismissRequest = { confirmDelete = false },
         title = { Text("Remove verified local originals?") },
         text = { Text("TeleVault will recheck each item immediately before requesting Android deletion consent. Up to 100 items are processed in this consent batch. Cloud files and unselected items are not deleted.") },
         confirmButton = { TextButton(onClick = {
             confirmDelete = false
+            preparing = true
+            preparationError = null
             scope.launch {
                 try {
                     val uris = vm.prepareFreeUpDeletion()
@@ -1018,7 +1037,12 @@ internal fun GalleryFreeSpaceReview(
                         val request = createMediaDeleteRequest(context, uris)
                         deleteConsent.launch(IntentSenderRequest.Builder(request.intentSender).build())
                     } else error("Android deletion consent is unavailable on this version.")
-                } catch (error: Exception) { vm.message.value = error.message ?: "Selected items were left untouched." }
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    preparing = false
+                    preparationError = error.message ?: "Selected items were left untouched."
+                }
             }
         }) { Text("Continue to Android") } },
         dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Cancel") } })

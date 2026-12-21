@@ -2,6 +2,8 @@ package com.allen.televault.feature.photos
 
 import androidx.compose.animation.*
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.clickable
+import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -151,14 +153,14 @@ private fun DrawerAction(
         selected -> MaterialTheme.colorScheme.onPrimaryContainer
         else -> MaterialTheme.colorScheme.onSurface
     }
-    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-        FilledIconButton(
-            onClick = onClick,
-            enabled = enabled,
-            colors = IconButtonDefaults.filledIconButtonColors(containerColor = container, contentColor = content, disabledContainerColor = container, disabledContentColor = content),
-            modifier = Modifier.size(52.dp).testTag("drawer_action_$label"),
-        ) {
-            Icon(icon, contentDescription = label)
+    Column(
+        modifier = Modifier.testTag("drawer_action_$label")
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Surface(modifier = Modifier.size(52.dp), shape = androidx.compose.foundation.shape.CircleShape,
+            color = container, contentColor = content) {
+            Box(contentAlignment = Alignment.Center) { Icon(icon, contentDescription = null) }
         }
         Text(label, style = MaterialTheme.typography.labelSmall, color = content, modifier = Modifier.padding(top = 4.dp))
     }

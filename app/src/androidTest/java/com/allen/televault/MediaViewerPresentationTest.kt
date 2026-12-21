@@ -26,6 +26,23 @@ class MediaViewerPresentationTest {
         compose.onAllNodes(SemanticsMatcher.keyIsDefined(SemanticsProperties.ProgressBarRangeInfo)).assertCountEquals(0)
     }
 
+    @Test fun highlightedFreeUpActionAcceptsTapsOnLabelAndIcon() {
+        var calls = 0
+        compose.setContent {
+            MaterialTheme {
+                MediaActionButtons(highlighted = com.allen.televault.feature.home.VaultViewModel.MediaAction.FreeUpSpace,
+                    addEnabled = true, freeUpEnabled = true, binEnabled = true, downloadEnabled = true,
+                    shareEnabled = true, onAddToAlbum = {}, onFreeUpSpace = { calls++ },
+                    onBin = {}, onDownload = {}, onShare = {})
+            }
+        }
+        compose.onNodeWithTag("drawer_action_Free up space").assertIsEnabled().performTouchInput {
+            click(percentOffset(0.5f, 0.3f))
+        }
+        compose.onNodeWithText("Free up space", useUnmergedTree = true).performTouchInput { click() }
+        compose.runOnIdle { assertEquals(2, calls) }
+    }
+
     @Test fun disabledFreeUpActionDoesNotRunAndOtherSharedActionsStillWork() {
         var freeUpCalls = 0
         var shareCalls = 0

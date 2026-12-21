@@ -8,7 +8,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
-data class GallerySelectionSummary(val selectedCount: Int = 0, val totalCount: Int = 0, val selectedBytes: Long = 0) {
+data class GallerySelectionSummary(val selectedCount: Int = 0, val totalCount: Int = 0, val selectedBytes: Long = 0, val revision: Long = 0) {
     val allSelected: Boolean get() = totalCount > 0 && selectedCount == totalCount
 }
 
@@ -269,5 +269,5 @@ class GallerySelectionModel {
     fun snapshotKeys(): Set<String> = synchronized(lock) { selected.toSet() }
 
     private fun groupSnapshot(group: String) = GalleryGroupSelection(selectedByGroup[group] ?: 0, groupUris[group]?.size ?: 0)
-    private fun publishSummary() { _summary.value = GallerySelectionSummary(selected.size, itemsByKey.size, selectedBytes) }
+    private fun publishSummary() { _summary.value = GallerySelectionSummary(selected.size, itemsByKey.size, selectedBytes, _summary.value.revision + 1) }
 }

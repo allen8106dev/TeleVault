@@ -286,3 +286,9 @@ Android package version is 1.8 (versionCode 9); Settings > About and the navigat
 The package version is 1.9 / versionCode 10. Settings > About and the navigation drawer display the Gradle version through `BuildConfig.VERSION_NAME`. Completing the Android Free up space result now exits Photos selection mode after recording whether deletion was approved or canceled. Photos keeps its last completed gallery visible while rebuilding a snapshot for the same account, destination, and source, avoiding the placeholder/loading flash during background updates. Validation passed: debug assembly, all 179 JVM tests, lint (0 errors, 25 warnings), and Android-test APK assembly. No device was attached, so the visible refresh behavior and live Telegram operations remain unverified.
 
 The optional channel-ID input in Settings survives saved-state restoration. Null or invalid restored text is normalized to empty before it reaches Compose; no preference, database, Telegram session, or cloud data is modified.
+
+## Free up space selection and review
+
+After Free up space selects verified photos and videos, tap the broom icon or its label to review them. Restored files can be included even before you scroll to their thumbnails. Canceling Android's prompt keeps the batch available for another review. Each request covers up to 100 originals and requires fresh checks and Android approval.
+
+The debug app and test APKs built successfully. All 342 JVM tests passed. Debug lint reported 0 errors and 69 warnings. Five focused tests passed on an Android 17 emulator using the isolated test package, including drawer taps and Room evidence checks. Live Telegram verification, real deletion, cancellation and multi-batch consent remain untested end to end.
