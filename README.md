@@ -1,5 +1,9 @@
 # TeleVault
 
+## Selecting photos (2026-12-22)
+
+Long-press a photo to select it. Memories stays in place while you select photos. Drag across other photos to extend the selection, or drag to an edge to scroll through more rows.
+
 ## Live timeline dates (2026-12-22)
 
 Hold the up/down grip on the right of Photos to see the month and year. The date updates as you drag in either direction and stays visible when you hold still. It lingers briefly after release. You can grab the grip just to the left of the arrows. Swipes above and below it still fling the grid.

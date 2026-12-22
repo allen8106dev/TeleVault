@@ -1,5 +1,9 @@
 # TeleVault product and architecture
 
+## Selecting photos (2026-12-22)
+
+Selection keeps the Memories row in the grid and disables its open action. The initial long press selects the touched item. Range selection requires movement beyond Android's touch threshold. Only dragging into the edge zone can start automatic scrolling. A stationary pointer extends the range only when the grid actually scrolls.
+
 ## Live timeline dates (2026-12-22)
 
 The timeline grip has a 56 × 72 dp touch target with a 30 × 50 dp visual handle. A press catches a fling and shows the month and year, using the same month as the haptic feedback. The grip keeps its starting offset and range while dragging. Only the grip excludes Android back gestures. Grid position requests coalesce before the next layout. Background recognition and catalog updates treat scrubbing as active scrolling even between jumps.

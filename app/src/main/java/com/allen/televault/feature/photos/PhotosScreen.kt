@@ -565,7 +565,8 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
                         else if (auth.step != AuthStep.READY) OutlinedButton(onClick = onConnect) { Text("Connect Telegram") }
                     })
                 } else {
-                        val showMemories = !selectionMode && source == "All" && searchQuery.isBlank() &&
+                        // Keep the row in place so selection never moves a different tile under the finger.
+                        val showMemories = source == "All" && searchQuery.isBlank() &&
                             mediaType == "All" && gallerySnapshot.memories.isNotEmpty()
                         PhotosTimelineGrid(
                             state = gridState,
@@ -575,10 +576,10 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
                             modifier = Modifier.weight(1f),
                             gridModifier = Modifier.photoGridPinch(zoomMode, { zoomMode = it }, enabled = !selectionMode).pointerInput(galleryPositions, gallery.size) {
                                 kotlinx.coroutines.coroutineScope {
-                                    var finger: Offset? = null
+                                    var pressOrigin: Offset? = null
+                                    var finger = Offset.Zero
                                     var session: DragSelectionSession? = null
                                     var scrolling: kotlinx.coroutines.Job? = null
-                                    var pendingScroll = 0f
                                     val edge = 72.dp.toPx()
                                     fun itemAt(position: Offset): String? = gridState.layoutInfo.visibleItemsInfo.firstOrNull { info ->
                                         position.x >= info.offset.x && position.x < info.offset.x + info.size.width &&
@@ -587,7 +588,27 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
                                     fun extend(position: Offset) {
                                         itemAt(position)?.let(galleryPositions::get)?.let { session?.move(it) }
                                     }
-                                    fun stop() { scrolling?.cancel(); scrolling = null; finger = null; session = null }
+                                    fun dragTo(position: Offset) {
+                                        // Ignore small movements during a long press, including presses near an edge.
+                                        val origin = pressOrigin
+                                        if (origin != null && (position - origin).getDistance() < viewConfiguration.touchSlop) return
+                                        pressOrigin = null
+                                        finger = position
+                                        extend(position)
+                                        if (scrolling?.isActive == true || dragScrollFraction(position.y, size.height.toFloat(), edge) == 0f) return
+                                        scrolling = launch {
+                                            var previous = withFrameNanos { it }
+                                            while (session != null) {
+                                                val now = withFrameNanos { it }
+                                                val speed = dragScrollFraction(finger.y, size.height.toFloat(), edge)
+                                                val seconds = ((now - previous) / 1_000_000_000f).coerceAtMost(.05f)
+                                                previous = now
+                                                if (speed == 0f || gridState.scrollBy(speed * 900.dp.toPx() * seconds) == 0f) break
+                                                extend(Offset(finger.x.coerceIn(0f, size.width - 1f), finger.y.coerceIn(0f, size.height - 1f)))
+                                            }
+                                        }
+                                    }
+                                    fun stop() { scrolling?.cancel(); scrolling = null; pressOrigin = null; session = null }
                                     try {
                                         detectDragGesturesAfterLongPress(
                                             onDragStart = { position ->
@@ -597,29 +618,11 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
                                                     selectionMode = true
                                                     hapticView.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
                                                     session = DragSelectionSession(galleryPositions.getValue(key), { gallery[it].key }, selection::isSelected, selection::setSelected)
-                                                    finger = position
-                                                    scrolling = launch {
-                                                        var lastFrame = 0L
-                                                        while (session != null) {
-                                                            withFrameNanos { now ->
-                                                                val seconds = if (lastFrame == 0L) 0f else ((now - lastFrame) / 1_000_000_000f).coerceAtMost(.05f)
-                                                                lastFrame = now
-                                                                finger?.let { point ->
-                                                                    val speed = dragScrollFraction(point.y, size.height.toFloat(), edge)
-                                                                    // Scroll outside the frame callback, which cannot suspend.
-                                                                    pendingScroll = speed * 900.dp.toPx() * seconds
-                                                                }
-                                                            }
-                                                            val amount = pendingScroll
-                                                            pendingScroll = 0f
-                                                            if (amount != 0f) gridState.scrollBy(amount)
-                                                            finger?.let { point -> extend(Offset(point.x.coerceIn(0f, size.width - 1f), point.y.coerceIn(0f, size.height - 1f))) }
-                                                        }
-                                                    }
+                                                    pressOrigin = position
                                                 }
                                             },
                                             onDrag = { change, _ ->
-                                                if (session != null) { change.consume(); finger = change.position; extend(change.position) }
+                                                if (session != null) { change.consume(); dragTo(change.position) }
                                             },
                                             onDragEnd = {
                                                 stop()
@@ -638,7 +641,7 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
                         ) {
                             if (showMemories) {
                                 item(key = "memories", span = { GridItemSpan(maxLineSpan) }, contentType = "memories") {
-                                    MemoryStrip(gallerySnapshot.memories, vm, onOpen = { memoryViewer = it })
+                                    MemoryStrip(gallerySnapshot.memories, vm, enabled = !selectionMode, onOpen = { memoryViewer = it })
                                 }
                             }
                             gallerySections.forEach { (month, items) ->
@@ -931,7 +934,7 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
 }
 
 @Composable
-private fun MemoryStrip(memories: List<Pair<Int, List<GalleryItem>>>, vm: VaultViewModel, onOpen: (List<GalleryItem>) -> Unit) {
+private fun MemoryStrip(memories: List<Pair<Int, List<GalleryItem>>>, vm: VaultViewModel, enabled: Boolean, onOpen: (List<GalleryItem>) -> Unit) {
     val covers = remember(memories) { memories.take(8).map { it.second.first() } }
     DisposableEffect(covers) {
         vm.thumbnailWindow("memories", covers.filter { it.deviceUri == null }.mapNotNull { it.cloud })
@@ -947,7 +950,7 @@ private fun MemoryStrip(memories: List<Pair<Int, List<GalleryItem>>>, vm: VaultV
                 val cover = items.first()
                 val thumbnail = remember(cover.cloud?.key) { cover.cloud?.let { vm.thumbnailState(it.key) } }
                 val state = thumbnail?.collectAsStateWithLifecycle()?.value
-                Surface(onClick = { onOpen(items) }, shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                Surface(onClick = { onOpen(items) }, enabled = enabled, shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh,
                     modifier = Modifier.width(156.dp)) {
                     Column {
                         Box(Modifier.fillMaxWidth().height(112.dp), contentAlignment = Alignment.Center) {

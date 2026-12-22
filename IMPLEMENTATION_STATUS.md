@@ -1,5 +1,9 @@
 # Implementation status
 
+## Selecting photos (2026-12-22)
+
+Selection keeps the Memories row in place and waits for a deliberate drag before extending the range or starting edge scrolling. The user requested deployment without a test run. On-device gesture behavior remains unverified.
+
 ## Live timeline dates (2026-12-22)
 
 The Photos scrollbar resolves the target month before layout. The date stays visible during a hold and changes on a drag or reversal. The user confirmed that it works on the Xiaomi after the in-place update. The installed APK matched the optimized workspace build.
