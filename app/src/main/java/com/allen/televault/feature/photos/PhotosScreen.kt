@@ -83,7 +83,9 @@ private data class GallerySnapshot(
     val memories: List<Pair<Int, List<GalleryItem>>> = emptyList(),
     val photosByUri: Map<String, DevicePhoto> = emptyMap(),
     val exclusions: List<Set<String>> = emptyList(),
-)
+) {
+    val timelineMonths = TimelineMonths(sections)
+}
 
 internal class GallerySnapshotScope(
     private val accountId: Long,
@@ -137,6 +139,7 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
     val freeSpace by vm.freeSpace.collectAsStateWithLifecycle()
     val mediaRefreshFailed by vm.mediaIndexRefreshFailed.collectAsStateWithLifecycle()
     val gridState = rememberLazyGridState()
+    val scrubbing = remember(gridState) { mutableStateOf(false) }
     val context = LocalContext.current
     val hapticView = androidx.compose.ui.platform.LocalView.current
     // "source" is now controlled from Collections; Photos tab always shows All
@@ -216,7 +219,7 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
         // Account/destination/filter changes and Bin exclusions bypass this wait.
         val deferUpdate = gallerySnapshot.scope?.canDisplayFor(auth.accountId, destinationId, filterScope) == true &&
             gallerySnapshot.exclusions == binScope
-        if (deferUpdate) snapshotFlow { gridState.isScrollInProgress }.first { !it }
+        if (deferUpdate) snapshotFlow { gridState.isScrollInProgress || scrubbing.value }.first { !it }
         val nextSnapshot = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
         android.os.Trace.beginSection("TeleVault.Gallery.build")
         try {
@@ -276,7 +279,7 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
         )
         } finally { android.os.Trace.endSection() }
         }
-        if (deferUpdate) snapshotFlow { gridState.isScrollInProgress }.first { !it }
+        if (deferUpdate) snapshotFlow { gridState.isScrollInProgress || scrubbing.value }.first { !it }
         gallerySnapshot = nextSnapshot
     }
     val gallerySnapshotCurrent = gallerySnapshot.scope == galleryScope && gallerySnapshot.exclusions == binScope
@@ -318,7 +321,7 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
         launch {
             snapshotFlow {
                 val items = gridState.layoutInfo.visibleItemsInfo
-                Triple(items.firstOrNull()?.key, items.lastOrNull()?.key, gridState.isScrollInProgress)
+                Triple(items.firstOrNull()?.key, items.lastOrNull()?.key, gridState.isScrollInProgress || scrubbing.value)
             }.distinctUntilChanged().collectLatest { (_, _, scrolling) ->
                 if (scrolling) {
                     // Reconciliation launches its own jobs. Cancel them explicitly when the
@@ -339,7 +342,8 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
         var lastThumbnailVisibleKeys: List<String>? = null
         snapshotFlow {
             val visibleItems = gridState.layoutInfo.visibleItemsInfo
-            Triple(visibleItems.firstOrNull()?.key as? String, visibleItems.lastOrNull()?.key as? String, gridState.isScrollInProgress)
+            Triple(visibleItems.firstOrNull()?.key as? String, visibleItems.lastOrNull()?.key as? String,
+                gridState.isScrollInProgress || scrubbing.value)
         }.distinctUntilChanged().collectLatest { (_, _, _) ->
             val visible = gridState.layoutInfo.visibleItemsInfo.mapNotNull { it.key as? String }
             val positions = visible.mapNotNull(galleryPositions::get)
@@ -561,12 +565,13 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
                         else if (auth.step != AuthStep.READY) OutlinedButton(onClick = onConnect) { Text("Connect Telegram") }
                     })
                 } else {
-                        MonthScrollHaptics(gridState, gallerySnapshot) { key ->
-                            if (key.startsWith("month:")) key.removePrefix("month:")
-                            else galleryPositions[key]?.let { month(gallery[it].createdAt) }
-                        }
+                        val showMemories = !selectionMode && source == "All" && searchQuery.isBlank() &&
+                            mediaType == "All" && gallerySnapshot.memories.isNotEmpty()
                         PhotosTimelineGrid(
                             state = gridState,
+                            scrubbing = scrubbing,
+                            months = gallerySnapshot.timelineMonths,
+                            hasMemories = showMemories,
                             modifier = Modifier.weight(1f),
                             gridModifier = Modifier.photoGridPinch(zoomMode, { zoomMode = it }, enabled = !selectionMode).pointerInput(galleryPositions, gallery.size) {
                                 kotlinx.coroutines.coroutineScope {
@@ -631,7 +636,7 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
                             horizontalArrangement = Arrangement.spacedBy(3.dp),
                             verticalArrangement = Arrangement.spacedBy(3.dp),
                         ) {
-                            if (!selectionMode && source == "All" && searchQuery.isBlank() && mediaType == "All" && gallerySnapshot.memories.isNotEmpty()) {
+                            if (showMemories) {
                                 item(key = "memories", span = { GridItemSpan(maxLineSpan) }, contentType = "memories") {
                                     MemoryStrip(gallerySnapshot.memories, vm, onOpen = { memoryViewer = it })
                                 }

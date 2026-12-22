@@ -1,5 +1,11 @@
 # TeleVault product and architecture
 
+## Live timeline dates (2026-12-22)
+
+The timeline grip has a 56 × 72 dp touch target with a 30 × 50 dp visual handle. A press catches a fling and shows the month and year, using the same month as the haptic feedback. The grip keeps its starting offset and range while dragging. Only the grip excludes Android back gestures. Grid position requests coalesce before the next layout. Background recognition and catalog updates treat scrubbing as active scrolling even between jumps.
+
+Each gallery snapshot indexes its month headers off the main thread. The optional memories row shifts the headers by one slot. A binary search maps the grip's requested grid index directly to a month before the grid measures its new rows. One opaque pill follows the finger. A new label immediately replaces the previous one and settles over 110 ms. The 850 ms dismissal timer runs only after release.
+
 ## Release 2.4 (2026-11-17)
 
 Release metadata is `versionName = "2.4"`, `versionCode = 15`. Settings > About and the navigation version label derive from `BuildConfig.VERSION_NAME`. This release includes the People performance and resumable comparison changes below; package identity, minimum API and TDLib binaries remain unchanged.

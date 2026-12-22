@@ -22,15 +22,15 @@ internal class MonthHapticGate(private val minimumIntervalMs: Long = 80) {
 }
 
 @Composable
-internal fun MonthScrollHaptics(state: LazyGridState, scope: Any, monthForKey: (String) -> String?) {
+internal fun MonthScrollHaptics(
+    state: LazyGridState, scrubbing: State<Boolean>, month: State<String?>,
+) {
     val view = LocalView.current
-    val lookup by rememberUpdatedState(monthForKey)
-    LaunchedEffect(state, scope, view) {
+    LaunchedEffect(state, month, view, scrubbing) {
         val gate = MonthHapticGate()
-        snapshotFlow { state.isScrollInProgress to (state.layoutInfo.visibleItemsInfo
-            .firstOrNull { it.index == state.firstVisibleItemIndex }?.key as? String) }
-            .collect { (scrolling, key) ->
-                if (gate.update(key?.let(lookup), scrolling, SystemClock.uptimeMillis())) {
+        snapshotFlow { (state.isScrollInProgress || scrubbing.value) to month.value }
+            .collect { (scrolling, label) ->
+                if (gate.update(label, scrolling, SystemClock.uptimeMillis())) {
                     view.performHapticFeedback(if (Build.VERSION.SDK_INT >= 34)
                         HapticFeedbackConstants.SEGMENT_FREQUENT_TICK else HapticFeedbackConstants.CLOCK_TICK)
                 }

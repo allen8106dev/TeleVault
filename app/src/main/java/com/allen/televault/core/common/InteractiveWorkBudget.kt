@@ -20,11 +20,11 @@ internal class InteractiveWorkBudget {
 }
 
 @Composable
-internal fun TrackScrolling(state: ScrollableState) {
+internal fun TrackScrolling(state: ScrollableState, scrubbing: State<Boolean>? = null) {
     val owner = remember(state) { Any() }
     DisposableEffect(owner) { onDispose { InteractiveWorkBudget.shared.scrolling(owner, false) } }
-    LaunchedEffect(state, owner) {
-        snapshotFlow { state.isScrollInProgress }.collectLatest { moving ->
+    LaunchedEffect(state, owner, scrubbing) {
+        snapshotFlow { state.isScrollInProgress || scrubbing?.value == true }.collectLatest { moving ->
             if (!moving) delay(200)
             InteractiveWorkBudget.shared.scrolling(owner, moving)
         }

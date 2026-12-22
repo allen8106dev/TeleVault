@@ -1,5 +1,9 @@
 # TeleVault
 
+## Live timeline dates (2026-12-22)
+
+Hold the up/down grip on the right of Photos to see the month and year. The date updates as you drag in either direction and stays visible when you hold still. It lingers briefly after release. You can grab the grip just to the left of the arrows. Swipes above and below it still fling the grid.
+
 ## Release 2.4 (2026-11-17)
 
 The app version is **2.4** (`versionCode` **15**). Settings > About and the navigation version label both read `BuildConfig.VERSION_NAME`. This release includes the People comparison performance, durable progress and more lenient grouping fixes below. Real-library recognition accuracy and unattended background reliability remain unverified.

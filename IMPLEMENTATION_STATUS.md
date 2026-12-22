@@ -1,5 +1,11 @@
 # Implementation status
 
+## Live timeline dates (2026-12-22)
+
+The Photos scrollbar resolves the target month before layout. The date stays visible during a hold and changes on a drag or reversal. The user confirmed that it works on the Xiaomi after the in-place update. The installed APK matched the optimized workspace build.
+
+The workspace passed debug assembly, Android-test APK assembly, all 354 host tests and lint with 0 errors and 70 warnings. The isolated emulator passed the next-frame date, reversal, long-hold and release test and the center and edge fling tests. The emulator system interrupted the fourth test, which covered dragging to both ends. A retry failed during startup. The automated phone check was inconclusive. Phone behavior was confirmed by the user.
+
 ## Release 2.4 (2026-11-17)
 
 Updated the Android package to version 2.4 (15). Settings > About and the navigation label already read the generated `BuildConfig.VERSION_NAME`, so both follow the actual package version. The earlier successful phone tests and installation below were for version 2.3 (14); they do not establish installation or device validation of the version bump.
