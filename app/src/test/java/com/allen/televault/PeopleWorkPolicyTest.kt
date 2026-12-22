@@ -20,4 +20,13 @@ class PeopleWorkPolicyTest {
         assertTrue(PeopleWorkPolicy.shouldCancel(true, scope, "people-policy-false-false-true", tags))
         assertTrue(PeopleWorkPolicy.shouldCancel(true, scope, "scan", tags + PeopleWorkPolicy.GROUPING_TAG))
     }
+
+    @Test fun offlineScanPauseDoesNotCancelEnabledLocalGrouping() {
+        val scope = "people-scope-7--100"
+        val grouping = setOf(scope, PeopleWorkPolicy.GROUPING_TAG, PeopleWorkPolicy.LOCAL_POLICY_TAG)
+        val scan = setOf(scope, "people-policy-true-false-true")
+        assertFalse(PeopleWorkPolicy.shouldCancel(true, false, scope, "people-policy-false-false-true", grouping))
+        assertTrue(PeopleWorkPolicy.shouldCancel(true, false, scope, "people-policy-true-false-true", scan))
+        assertTrue(PeopleWorkPolicy.shouldCancel(false, false, scope, "scan", grouping))
+    }
 }

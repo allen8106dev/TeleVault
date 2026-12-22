@@ -93,10 +93,8 @@ internal fun MediaActionButtons(
     downloadEnabled: Boolean, shareEnabled: Boolean,
     onAddToAlbum: () -> Unit, onFreeUpSpace: () -> Unit, onBin: () -> Unit,
     onDownload: () -> Unit, onShare: () -> Unit,
-    onEdit: (() -> Unit)? = null,
 ) {
     Row(Modifier.fillMaxWidth().horizontalScroll(com.allen.televault.core.common.rememberTrackedScrollState()), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        if (onEdit != null) DrawerAction(icon = Icons.Default.Edit, label = "Edit", enabled = true, selected = false, onClick = onEdit)
         DrawerAction(
             icon = Icons.Default.PhotoAlbum,
             label = "Add to album",

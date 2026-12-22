@@ -21,6 +21,9 @@ class PhotosThumbnailState(
     private val states = mutableMapOf<String, MutableStateFlow<UiState>>()
     private val jobs = mutableMapOf<String, Job>()
     private val windows = mutableMapOf<String, Pair<List<CloudFileEntity>, Set<String>>>()
+    // A missing native preview must not be fetched again every time another row moves.
+    // Keep misses only while requested and allow one promotion when a tile becomes visible.
+    private val misses = mutableMapOf<String, Boolean>()
 
     fun state(key: String): MutableStateFlow<UiState> = synchronized(states) {
         states.getOrPut(key) { MutableStateFlow(UiState()) }
@@ -34,6 +37,7 @@ class PhotosThumbnailState(
         else windows[consumer] = files.distinctBy { it.key } to visibleKeys
         val wanted = windows.values.flatMap { it.first }.associateBy { it.key }
         val visible = windows.values.flatMap { it.second }.toSet()
+        misses.keys.retainAll(wanted.keys)
         jobs.keys.filter { it !in wanted }.forEach { key -> jobs.remove(key)?.cancel() }
         // Composed/prefetched tiles can still hold these flows after leaving the request
         // window. Replacing them strands those tiles on a flow that never receives results.
@@ -48,6 +52,7 @@ class PhotosThumbnailState(
         // Visible requests take the available loader slots before speculative neighbors.
         wanted.entries.sortedByDescending { it.key in visible }.forEach { (key, file) ->
             val allowFallback = key in visible
+            if (misses[key] == true || (!allowFallback && key in misses)) return@forEach
             val current = state(key).value
             // Re-entering a window revalidates the disk cache off the UI thread: an older
             // retained flow may reference a thumbnail evicted by the bounded file cache.
@@ -64,8 +69,12 @@ class PhotosThumbnailState(
             try {
                 val path = loadThumbnail(file, allowFallback)
                 currentCoroutineContext().ensureActive()
-                if (path != null) target.value = UiState(path = path.path)
+                if (path != null) {
+                    misses.remove(key)
+                    target.value = UiState(path = path.path)
+                }
                 else {
+                    misses[key] = allowFallback
                     target.value = UiState()
                     promote = !allowFallback
                 }
@@ -87,12 +96,14 @@ class PhotosThumbnailState(
     }
 
     fun retry(file: CloudFileEntity) {
+        misses.remove(file.key)
         state(file.key).value = UiState()
         jobs.remove(file.key)?.cancel()
         queue(file, allowFallback = true)
     }
 
     fun cancelAndReset() {
+        misses.clear()
         jobs.values.forEach(Job::cancel)
         jobs.clear()
         synchronized(states) {

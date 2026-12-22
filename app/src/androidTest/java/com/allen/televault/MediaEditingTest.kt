@@ -18,6 +18,23 @@ import org.junit.Test
 import java.io.File
 
 class MediaEditingTest {
+    @Test fun displayCanvasFitsEditedPixelsAndClipsTheCropWithoutChangingTheSource() {
+        val source = Bitmap.createBitmap(8, 4, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.RED)
+            setPixel(0, 0, Color.BLUE)
+        }
+        val edits = MediaEdits(turns = 1, flip = true, crop = MediaCrop(0f, 0f, 1f, .5f), filter = MediaFilter.Mono)
+        val out = Bitmap.createBitmap(12, 8, Bitmap.Config.ARGB_8888)
+        try {
+            PhotoEditRenderer.draw(android.graphics.Canvas(out), source, edits, 12f, 8f, PhotoEditRenderer.paint(edits))
+            assertEquals(Color.TRANSPARENT, out.getPixel(0, 4))
+            assertEquals(Color.TRANSPARENT, out.getPixel(11, 4))
+            assertEquals(Color.red(out.getPixel(5, 4)), Color.green(out.getPixel(5, 4)))
+            assertTrue(Color.red(out.getPixel(2, 0)) < Color.red(out.getPixel(6, 6)))
+            assertEquals(Color.BLUE, source.getPixel(0, 0))
+        } finally { source.recycle(); out.recycle() }
+    }
+
     @Test fun closingPhotoAndVideoEditSessionsKeepsPublishedPreviewPixelsDrawable() = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val db = androidx.room.Room.inMemoryDatabaseBuilder(context, com.allen.televault.data.local.VaultDatabase::class.java).build()

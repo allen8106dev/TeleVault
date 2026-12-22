@@ -32,31 +32,35 @@ internal class CloudMediaRepository(
     private val thumbnailRequests = Semaphore(2)
     private val thumbnailFallbackBudget = ThumbnailFallbackBudget()
 
-    suspend fun thumbnail(file: CloudFileEntity, allowFullFallback: Boolean): File? = thumbnailRequests.withPermit {
+    suspend fun thumbnail(file: CloudFileEntity, allowFullFallback: Boolean): File? {
         check(provider.currentAccountId() == file.accountId) { "Reconnect the account that owns this media." }
-        val current = dao.file(file.key) ?: file
-        try { loadThumbnail(current, allowFullFallback) }
-        catch (cancelled: CancellationException) { throw cancelled }
-        catch (error: Exception) {
-            val confirmedMissing = (error as? CloudOperationException)?.resourceMissing == true
-            if (!confirmedMissing && !error.isStaleCloudReference()) throw error
-            val refreshed = try { provider.resolve(current.model()) }
+        thumbnailCache.cached(file.model())?.let { return it }
+        return thumbnailRequests.withPermit {
+            check(provider.currentAccountId() == file.accountId) { "Reconnect the account that owns this media." }
+            val current = dao.file(file.key) ?: file
+            try { loadThumbnail(current, allowFullFallback) }
             catch (cancelled: CancellationException) { throw cancelled }
-            // Resolve failures (for example, offline or access denied) do not prove the
-            // indexed message is gone, so keep the Room row and let the UI expose Retry.
-            if (refreshed == null) {
-                dao.deleteFileIfUnchanged(current.key, current.id, current.messageId)
-                return@withPermit null
+            catch (error: Exception) {
+                val confirmedMissing = (error as? CloudOperationException)?.resourceMissing == true
+                if (!confirmedMissing && !error.isStaleCloudReference()) throw error
+                val refreshed = try { provider.resolve(current.model()) }
+                catch (cancelled: CancellationException) { throw cancelled }
+                // Resolve failures (for example, offline or access denied) do not prove the
+                // indexed message is gone, so keep the Room row and let the UI expose Retry.
+                if (refreshed == null) {
+                    dao.deleteFileIfUnchanged(current.key, current.id, current.messageId)
+                    return@withPermit null
+                }
+                if (refreshed.accountId != current.accountId || refreshed.chatId != current.chatId ||
+                    refreshed.messageId != current.messageId || refreshed.id != current.id) throw error
+                val entity = CloudFileEntity.from(refreshed).copy(
+                    localPath = current.localPath.takeIf { current.sha256 == refreshed.sha256 },
+                    indexGeneration = current.indexGeneration,
+                    folderId = current.folderId.takeIf { current.folder == refreshed.folder },
+                )
+                dao.upsertFiles(listOf(entity))
+                loadThumbnail(entity, allowFullFallback)
             }
-            if (refreshed.accountId != current.accountId || refreshed.chatId != current.chatId ||
-                refreshed.messageId != current.messageId || refreshed.id != current.id) throw error
-            val entity = CloudFileEntity.from(refreshed).copy(
-                localPath = current.localPath.takeIf { current.sha256 == refreshed.sha256 },
-                indexGeneration = current.indexGeneration,
-                folderId = current.folderId.takeIf { current.folder == refreshed.folder },
-            )
-            dao.upsertFiles(listOf(entity))
-            loadThumbnail(entity, allowFullFallback)
         }
     }
 
@@ -112,6 +116,7 @@ internal class CloudMediaRepository(
     suspend fun viewMedia(file: CloudFileEntity, progress: (Long) -> Unit, verifying: () -> Unit, ready: suspend (File) -> Unit) {
         check(provider.currentAccountId() == file.accountId)
         val current = dao.file(file.key) ?: file
+        requireUnchangedMedia(file, current)
         try { viewMediaCurrent(current, progress, verifying, ready) }
         catch (cancelled: CancellationException) { throw cancelled }
         catch (error: CloudOperationException) {
@@ -135,13 +140,13 @@ internal class CloudMediaRepository(
     }
 
     private suspend fun viewMediaCurrent(file: CloudFileEntity, progress: (Long) -> Unit, verifying: () -> Unit, ready: suspend (File) -> Unit) {
-        val retained = verifiedRetainedDownload(file, dao.file(file.key)?.localPath)
+        val savedLocalPath = file.localPath
+        val retained = verifiedRetainedDownload(file, savedLocalPath)
         if (retained != null) {
             check(provider.currentAccountId() == file.accountId)
             ready(retained)
             return
         }
-        val savedLocalPath = dao.file(file.key)?.localPath
         if (savedLocalPath?.startsWith("content://") == true) {
             val budget = preferences.values.first().cacheMb * 1024L * 1024
             mediaCache.use(file.model(), budget, fetch = {
@@ -171,7 +176,7 @@ internal class CloudMediaRepository(
         mediaCache.use(file.model(), budget, fetch = {
             operationGate.withPermit {
                 check(provider.currentAccountId() == file.accountId)
-                val existing = dao.file(file.key)?.localPath?.let(::File)
+                val existing = savedLocalPath?.let(::File)
                 if (existing != null && VerifiedMediaCache.valid(existing, file.model())) {
                     verifying()
                     existing

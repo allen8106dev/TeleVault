@@ -87,11 +87,18 @@ class VerifiedMediaCache(private val root: File) {
     suspend fun clear() = trim(0)
     private fun bytesLocked() = root.listFiles()?.filter { it.isFile }?.sumOf { it.length() } ?: 0L
     private fun trimLocked(budget: Long) {
-        var size = bytesLocked()
-        root.listFiles()?.sortedBy { it.lastModified() }?.forEach {
-            if ((size > budget || it.extension == "partial") && it.name !in leases) {
-                val length = it.length(); if (it.delete()) size -= length
-            }
+        val entries = root.listFiles()?.filter { it.isFile } ?: return
+        var size = 0L
+        for (file in entries) {
+            if (file.extension == "partial" && file.name !in leases && file.delete()) continue
+            size += file.length()
+        }
+        if (size <= budget) return
+        for ((file, _) in entries.map { it to it.lastModified() }.sortedBy { it.second }) {
+            if (size <= budget) break
+            if (file.name in leases) continue
+            val length = file.length()
+            if (file.delete()) size -= length
         }
     }
     companion object {

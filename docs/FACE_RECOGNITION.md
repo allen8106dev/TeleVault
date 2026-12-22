@@ -1,5 +1,19 @@
 # On-device People recognition
 
+## Incremental organization and exact scan-index reuse (2026-11-17)
+
+Comparison work now persists per-group digests and a pending queue instead of doing another full pass after every merge. Changed/new groups are processed first. Previous dependencies, newly relevant neighbors and groups affected by deleted competitors are reconsidered against the full index. Up to 16 relevant neighbors per group and 16,384 edges overall are saved; truncated neighborhoods use conservative rechecking after input changes. A second bounded backlog preserves plausible questions found by completed windows, rechecks them with current evidence, and clears only the pair the user answered or skipped. Queue serialization stores IDs once and uses dictionary indices for edges/work lists. State commits with each window/merge transaction. Legacy checkpoint migration retains recorded merge counts but needs initial queue coverage. The UI describes up-to-date groups rather than numbered passes; new evidence can legitimately add pending work.
+
+Prepared sample selections/evidence are reused for unchanged groups in a 4,096-group cache. New-photo inference still checks every eligible learned appearance with the existing matching threshold/margin; a batch-local index avoids repeated full Room reloads after successful scan commits. Source/alias replacement updates that index exactly, and any external People mutation forces a reload. Separate serial recognition/grouping executors, revision guards, consent, pause, scope, Different/co-occurrence/name protections and selective-review thresholds remain. This changes work scheduling and reuse, not the recognition model or the definition of identity. Verification and real-library limits are recorded in IMPLEMENTATION_STATUS.
+
+## Selective review and repeated-pose corroboration (2026-11-17)
+
+Ordinary questions require 0.50 group support, rather than exhausting every pair above 0.40. The lower 0.40 floor remains only when another appearance reaches a 0.75 peak, preserving some difficult pose/age reviews. A candidate is suppressed when another available neighbor is better by more than 0.04 in both support and peak; skipped questions cannot cause the app to immediately substitute a clearly inferior match. Selection checks the full eligible neighbor set, including groups outside the current anchor window, while unavailable groups do not hide an accessible question.
+
+Automatic merging gains a corroborated-overlap route: two cross-group matches at least 0.70, using different photos within each group, with a 0.08 peak lead over every competitor and existing support/name/exclusion guards. Score-cache validation includes the photo identities. This does not make a single matching outlier sufficient, merge arbitrary similarity chains, infer identity from a name, or change new-photo inference thresholds. The durable comparison signature changes to invalidate completed old-policy decisions without rescanning photos or resetting recorded merges. Scores are heuristic similarities, not probabilities. Sources, validation and remaining recognition-accuracy gaps are recorded in IMPLEMENTATION_STATUS.
+
+Verified: required build checks, 298 host tests and 32 isolated repository tests on Android 13 passed; the production update is installed with its hash verified and launch confirmed. The phone tests use generated features; actual user-library recognition precision/recall and unattended background reliability remain unmeasured.
+
 ## Resumable comparisons and fewer Same/Different questions (2026-11-17)
 
 This follow-up supersedes the scan-batch comparison head start below: saved-feature comparisons run only through the foreground review or independent local grouping worker, so losing scanning's network constraint cannot interrupt them. Local grouping policy tags are independent of Wi-Fi/charging/cloud-scan preferences; pause, account and destination changes still stop scoped work.

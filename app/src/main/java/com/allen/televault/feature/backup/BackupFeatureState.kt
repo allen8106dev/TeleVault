@@ -8,6 +8,7 @@ import com.allen.televault.data.preferences.BackupPreferences
 import com.allen.televault.domain.model.AuthState
 import com.allen.televault.domain.model.Destination
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -17,6 +18,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 
@@ -32,13 +34,13 @@ class BackupFeatureState(
     data class AccountCooldownSnapshot(val accountId: Long, val raw: String?)
 
     val preferences = repository.settings.stateIn(scope, SharingStarted.WhileSubscribed(5_000), BackupPreferences())
-    private val storageScope = combine(auth, destination) { account, selected ->
-        account.accountId to (selected?.id ?: 0L)
-    }
+    private val storageScope = com.allen.televault.core.common.storageScope(auth, destination)
     val counts = storageScope.flatMapLatest { (account, chat) -> repository.counts(account, chat) }
         .stateIn(scope, SharingStarted.WhileSubscribed(5_000), BackupCounts())
     val ambiguousTransfers = storageScope.flatMapLatest { (account, chat) -> repository.ambiguousTransfers(account, chat) }
+        .distinctUntilChanged()
         .map { rows -> rows.map(TransferEntity::toPresentation) }
+        .flowOn(Dispatchers.Default)
         .stateIn(scope, SharingStarted.WhileSubscribed(5_000), emptyList())
     val activity = storageScope.flatMapLatest { (account, chat) -> repository.activity(account, chat) }
         .stateIn(scope, SharingStarted.WhileSubscribed(5_000), "No backup scan yet")
@@ -51,6 +53,7 @@ class BackupFeatureState(
             .map { AccountCooldownSnapshot(account, it) }
     }.stateIn(scope, SharingStarted.WhileSubscribed(5_000), AccountCooldownSnapshot(0L, null))
     val transferHistory = transferHistory.map { rows -> rows.map(TransferEntity::toPresentation) }
+        .flowOn(Dispatchers.Default)
         .stateIn(scope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     fun cooldownRemainingMillis(raw: String?): Long? = repository.cooldownRemainingMillis(raw)

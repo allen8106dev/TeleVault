@@ -48,12 +48,12 @@ internal fun PeopleProgressDialog(vm: VaultViewModel, onDismiss: () -> Unit) {
             }
             if (scopedMatch?.waitingForAnalysis == true) Text("Waiting for the current comparison task.")
             else if (matchPercent != null) {
-                Text("${if (scopedMatch?.background == true) "Background pass" else "Review pass"} ${scopedMatch?.pass}: ${scopedMatch?.checkedGroups} / ${scopedMatch?.totalGroups} groups · $matchPercent%")
+                Text("${if (scopedMatch?.background == true) "Background organization" else "People review"}: ${scopedMatch?.checkedGroups} / ${scopedMatch?.totalGroups} groups up to date · $matchPercent%")
                 LinearProgressIndicator(progress = { matchPercent / 100f }, modifier = Modifier.fillMaxWidth())
             } else Text(if (checking) "Preparing the comparison index…" else "No comparison in progress.")
             Text("${scopedMatch?.mergedGroups ?: 0} automatic group merges recorded for this ${if (scopedMatch?.background == true) "background comparison" else "review comparison"}.")
             Text("Completed comparison windows are saved. Refreshing the index does not erase completed scans or merges.", style = MaterialTheme.typography.bodySmall)
-            Text("A pass checks the current groups. Merges can start another pass; new photos can change the totals. These percentages do not estimate time remaining.", style = MaterialTheme.typography.bodySmall)
+            Text("Changed groups and affected matches are queued automatically. New photos or answers can add work; completed scans and merges stay saved. These percentages do not estimate time remaining.", style = MaterialTheme.typography.bodySmall)
             if (snapshot.paused) Text("Automatic grouping is paused.")
             if (snapshot.reviewResumeAt > System.currentTimeMillis()) TextButton(onClick = vm::resumePeopleReview) { Text("Resume questions now") }
             if (error != null) Text(error.orEmpty(), color = MaterialTheme.colorScheme.error)

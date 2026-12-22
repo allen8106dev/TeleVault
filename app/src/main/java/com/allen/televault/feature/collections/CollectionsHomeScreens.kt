@@ -21,7 +21,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import coil3.compose.rememberAsyncImagePainter
+import coil3.compose.AsyncImage
+import com.allen.televault.feature.photos.galleryThumbnailModel
 import com.allen.televault.feature.photos.GalleryItem
 import com.allen.televault.data.local.AlbumWithCount
 import com.allen.televault.feature.home.VaultViewModel
@@ -63,9 +64,8 @@ internal fun AlbumCard(
 
                 val image = coverItem?.deviceUri ?: thumbnail.path
                 if (image != null) {
-                    val painter = rememberAsyncImagePainter(image)
-                    Image(
-                        painter = painter,
+                    AsyncImage(
+                        model = galleryThumbnailModel(coverItem, image),
                         contentDescription = albumWithCount.album.name,
                         modifier = Modifier.fillMaxSize(),
                         contentScale = ContentScale.Crop

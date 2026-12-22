@@ -8,6 +8,8 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.withContext
 import java.util.UUID
 import javax.inject.Inject
@@ -20,10 +22,10 @@ class CollectionsRepository @Inject constructor(
     private val dao: VaultDao,
 ) {
     fun albumsWithCount(account: Long): Flow<List<AlbumWithCount>> =
-        if (account == 0L) flowOf(emptyList()) else dao.observeAlbumsWithCount(account)
+        if (account == 0L) flowOf(emptyList()) else dao.observeAlbumsWithCount(account).distinctUntilChanged().flowOn(Dispatchers.Default)
 
     fun albumItems(albumId: String): Flow<List<AlbumItemEntity>> =
-        dao.observeAlbumItems(albumId)
+        dao.observeAlbumItems(albumId).distinctUntilChanged().flowOn(Dispatchers.Default)
 
     suspend fun createAlbum(account: Long, rawName: String, initialItems: List<AlbumItemEntity> = emptyList()): String = withContext(Dispatchers.IO) {
         val name = rawName.trim().takeIf { it.isNotBlank() } ?: "Untitled Album"
@@ -68,7 +70,7 @@ class CollectionsRepository @Inject constructor(
     }
 
     fun binnedMedia(account: Long): Flow<List<BinnedMediaEntity>> =
-        if (account == 0L) flowOf(emptyList()) else dao.observeBinnedMedia(account)
+        if (account == 0L) flowOf(emptyList()) else dao.observeBinnedMedia(account).distinctUntilChanged().flowOn(Dispatchers.Default)
 
     suspend fun moveToBin(account: Long, chat: Long, items: List<BinnedMediaEntity>): BinMoveResult = withContext(Dispatchers.IO) {
         if (account == 0L || items.isEmpty()) return@withContext BinMoveResult(0, 0)

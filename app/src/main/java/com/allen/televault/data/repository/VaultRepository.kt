@@ -48,7 +48,8 @@ private val media: DeviceMediaRepository,) {
     private val cloudCatalog = CloudCatalogRepository(dao, provider, operationGate, { destination.value?.id }, ::bootCount)
     private val cloudIndex = CloudIndexRepository(provider, dao, operationGate, cloudFolders)
     private val cloudDestination = CloudDestinationRepository(context, provider, preferences, destination, cloudFolders)
-    suspend fun thumbnail(file: CloudFileEntity, allowFullFallback: Boolean): File? = cloudMedia.thumbnail(file, allowFullFallback)
+    suspend fun thumbnail(file: CloudFileEntity, allowFullFallback: Boolean): File? =
+        withContext(Dispatchers.IO) { cloudMedia.thumbnail(file, allowFullFallback) }
     private suspend fun persistCooldown(account: Long, retryAfterSeconds: Long?) {
         val key = "cooldown_$account"
         val value = retryAfterSeconds?.let { BackupCooldown.extend(dao.metadata(key)?.value, it,
@@ -81,7 +82,7 @@ private val media: DeviceMediaRepository,) {
         check(destination.value?.id == chat)
     }
     suspend fun viewMedia(file: CloudFileEntity, progress: (Long) -> Unit, verifying: () -> Unit = {}, ready: suspend (File) -> Unit) =
-    cloudMedia.viewMedia(file, progress, verifying, ready)
+        withContext(Dispatchers.IO) { cloudMedia.viewMedia(file, progress, verifying, ready) }
     /** External readers receive a descriptor only after the original passes full verification. */
     suspend fun pickerMedia(file: CloudFileEntity, ready: suspend (File) -> Unit) = withContext(Dispatchers.IO) {
         preparePeopleDestination(file.accountId, file.chatId)
@@ -367,16 +368,12 @@ private val media: DeviceMediaRepository,) {
                     beforeUpload()
                     check(provider.currentAccountId() == transfer.accountId && preferences.destination(transfer.accountId) == transfer.chatId)
                     check(dao.pending(id, Long.MIN_VALUE) == 1) { "Transfer was cancelled before sending." }
-                    var lastPersistedBytes = -1L
-                    var lastPersistedAt = 0L
+                    val progressThrottle = TransferProgressThrottle()
                     val cloud = provider.upload(transfer.chatId, File(requireNotNull(transfer.stagedPath)), metadata,
                     onProgress = { uploaded ->
                         val bytes = uploaded.coerceIn(0, transfer.totalBytes)
-                        val now = System.currentTimeMillis()
-                        if (lastPersistedBytes < 0 || bytes == transfer.totalBytes || bytes - lastPersistedBytes >= 256 * 1024 || now - lastPersistedAt >= 750) {
+                        if (progressThrottle.shouldPersist(bytes, transfer.totalBytes, SystemClock.elapsedRealtime())) {
                             dao.progress(id, bytes, transfer.totalBytes)
-                            lastPersistedBytes = bytes
-                            lastPersistedAt = now
                             onUploadProgress(bytes)
                         }
                     },
@@ -414,7 +411,12 @@ private val media: DeviceMediaRepository,) {
                     }
                     if (verifiedSource == null) {
                         downloadStage = "downloading the file from Telegram"
-                        val downloaded = provider.download(file.model()) { dao.progress(id, it.coerceAtMost(file.size), file.size) }
+                        val progressThrottle = TransferProgressThrottle()
+                        val downloaded = provider.download(file.model()) { downloadedBytes ->
+                            val bytes = downloadedBytes.coerceIn(0, file.size)
+                            if (progressThrottle.shouldPersist(bytes, file.size, SystemClock.elapsedRealtime()))
+                                dao.progress(id, bytes, file.size)
+                        }
                         downloadStage = "verifying the downloaded file"
                         state(id, TransferState.VERIFYING)
                         require(downloaded.length() == file.size && hash(downloaded) == file.sha256) { "Download verification failed: size or SHA-256 does not match. This file has not been marked complete." }
@@ -839,15 +841,17 @@ private val media: DeviceMediaRepository,) {
         catch (_: android.content.ActivityNotFoundException) { error("No installed app can open this file. Save a verified copy to choose another app.") }
     }
     suspend fun cacheBytes(): Long = cloudMedia.cacheBytes()
-    suspend fun trimTelegramMediaCache(accountId: Long, chatId: Long): Long = operationGate.withPermit {
-        if (provider.currentAccountId() != accountId || destination.value?.id != chatId ||
-            preferences.destination(accountId) != chatId) return@withPermit 0L
-        provider.optimizeLocalFileCache(
-            chatId,
-            TelegramCacheCleanupPolicy.TARGET_BYTES,
-            TelegramCacheCleanupPolicy.TTL_SECONDS,
-            TelegramCacheCleanupPolicy.IMMUNITY_SECONDS,
-        )
+    suspend fun trimTelegramMediaCache(accountId: Long, chatId: Long) = withContext(Dispatchers.IO) {
+        if (!TelegramCacheCleanupPolicy.needsCleanup(context.cacheDir.usableSpace)) return@withContext
+        operationGate.withPermit {
+            if (provider.currentAccountId() == accountId && destination.value?.id == chatId &&
+                preferences.destination(accountId) == chatId && TelegramCacheCleanupPolicy.needsCleanup(context.cacheDir.usableSpace)) {
+                provider.optimizeLocalFileCache(
+                    chatId, TelegramCacheCleanupPolicy.TARGET_BYTES,
+                    TelegramCacheCleanupPolicy.TTL_SECONDS, TelegramCacheCleanupPolicy.IMMUNITY_SECONDS,
+                )
+            }
+        }
     }
 
     suspend fun releaseTelegramMediaCache(): Long = operationGate.withPermit {

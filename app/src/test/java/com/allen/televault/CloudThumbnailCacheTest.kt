@@ -5,6 +5,10 @@ import com.allen.televault.data.repository.ThumbnailFallbackBudget
 import com.allen.televault.domain.model.CloudFile
 import com.allen.televault.domain.usecase.ThumbnailWindow
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
 import org.junit.Test
 import java.io.File
@@ -15,6 +19,62 @@ class CloudThumbnailCacheTest {
         "image.jpg", "image/jpeg", 100, 1, 2, "hash")
     private fun cache(root: File, budget: Long = 64) = CloudThumbnailCache(root, budget,
         imageValidator = { it.isFile && it.length() in 1..CloudThumbnailCache.MAX_ITEM_BYTES.toLong() })
+
+    @Test fun cachedPreviewDoesNotWaitForAnotherImagesNetworkRequest() = runBlocking<Unit> {
+        val root = Files.createTempDirectory("tv-thumb-nonblocking").toFile()
+        try {
+            val cache = cache(root)
+            val ready = cache.get(file(1, "ready"), { byteArrayOf(42) }, { null })!!
+            val fetching = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            val slow = async {
+                cache.get(file(1, "slow"), { fetching.complete(Unit); release.await(); byteArrayOf(7) }, { null })
+            }
+            try {
+                withTimeout(5_000) { fetching.await() }
+                val hit = withTimeout(2_000) {
+                    cache.get(file(1, "ready"), { error("Cache hit must not fetch") }, { null })
+                }
+                assertEquals(ready, hit)
+                assertEquals(ready, withTimeout(2_000) { cache.cached(file(1, "ready")) })
+            } finally { release.complete(Unit); slow.cancelAndJoin() }
+        } finally { root.deleteRecursively() }
+    }
+
+    @Test fun clearDuringDownloadPreventsStaleRequestFromRepopulatingCache() = runBlocking<Unit> {
+        val root = Files.createTempDirectory("tv-thumb-clear-race").toFile()
+        try {
+            val cache = cache(root)
+            val fetching = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            val slow = async {
+                cache.get(file(1), { fetching.complete(Unit); release.await(); byteArrayOf(7) }, { null })
+            }
+            try {
+                withTimeout(5_000) { fetching.await() }
+                withTimeout(2_000) { cache.clear() }
+                release.complete(Unit)
+                assertNull(withTimeout(5_000) { slow.await() })
+                assertEquals(0, cache.bytes())
+                assertNotNull(cache.get(file(1), { byteArrayOf(8) }, { null }))
+            } finally { release.complete(Unit); slow.cancelAndJoin() }
+        } finally { root.deleteRecursively() }
+    }
+
+    @Test fun cancelledRequestDoesNotPreventSubsequentThumbnailReads() = runBlocking<Unit> {
+        val root = Files.createTempDirectory("tv-thumb-cancel").toFile()
+        try {
+            val cache = cache(root)
+            val fetching = CompletableDeferred<Unit>()
+            val slow = async {
+                cache.get(file(1), { fetching.complete(Unit); CompletableDeferred<Unit>().await(); null }, { null })
+            }
+            withTimeout(5_000) { fetching.await() }
+            slow.cancelAndJoin()
+            assertNotNull(withTimeout(2_000) { cache.get(file(1), { byteArrayOf(42) }, { null }) })
+            assertTrue(root.listFiles().orEmpty().none { it.extension == "partial" })
+        } finally { root.deleteRecursively() }
+    }
 
     @Test fun cachedThumbnailIsReusedWithoutAnotherCloudRequest() = runBlocking<Unit> {
         val root = Files.createTempDirectory("tv-thumb-reuse").toFile()

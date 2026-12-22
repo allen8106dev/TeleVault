@@ -35,4 +35,15 @@ class GallerySnapshotScopeTest {
         assertFalse(updatedInputs.canDisplayFor(7, -200, "All"))
         assertFalse(updatedInputs.canDisplayFor(7, -100, "Cloud"))
     }
+
+    @Test fun aNewVerifiedLocalAssociationInvalidatesReadinessWithoutWalkingTheLibrary() {
+        val device = listOf(photo)
+        val files = listOf(cloud)
+        val transfers = emptyList<com.allen.televault.data.local.GalleryTransferRecord>()
+        val matches = mapOf(cloud.key to photo, "other" to photo)
+        val current = GallerySnapshotScope(7, -100, "All", device, files, transfers, matches)
+        assertEquals(current, GallerySnapshotScope(7, -100, "All", device, files, transfers, matches))
+        assertNotEquals(current, GallerySnapshotScope(7, -100, "All", device, files, transfers, matches.toMap()))
+        assertNotEquals(current, GallerySnapshotScope(7, -100, "All", device, files, transfers))
+    }
 }

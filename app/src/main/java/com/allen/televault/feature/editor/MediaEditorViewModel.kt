@@ -6,6 +6,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.allen.televault.data.media.*
 import com.allen.televault.domain.media.MediaEdits
+import com.allen.televault.domain.media.EditHistory
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -15,6 +16,7 @@ import javax.inject.Inject
 
 data class EditorState(val loading: Boolean = true, val media: PreparedEdit? = null,
     val edits: MediaEdits = MediaEdits(), val preview: Bitmap? = null, val tool: String = "Crop",
+    val canUndo: Boolean = false, val canRedo: Boolean = false,
     val busy: Boolean = false, val progress: Int? = null, val error: String? = null, val saved: Boolean = false)
 
 @HiltViewModel
@@ -25,7 +27,8 @@ class MediaEditorViewModel @Inject constructor(private val repository: MediaEdit
     private var loading: Job? = null
     private var rendering: Job? = null
     private var saving: Job? = null
-    private val history = ArrayDeque<MediaEdits>()
+    private val history = EditHistory()
+    private var requestedFrame = 0L
     fun start(source: EditSource) {
         if (started) return
         started = true
@@ -34,43 +37,55 @@ class MediaEditorViewModel @Inject constructor(private val repository: MediaEdit
             try {
                 prepared = repository.prepare(source)
                 ensureActive()
-                mutable.update { it.copy(loading = false, media = prepared,
+                mutable.update { it.copy(loading = false, media = prepared, preview = prepared.preview,
                     edits = MediaEdits(endMs = prepared.durationMs.takeIf { source.video })) }
-                preview()
             } catch (cancelled: CancellationException) {
                 prepared?.let { withContext(NonCancellable) { repository.discard(it) } }; throw cancelled
             } catch (error: Exception) { mutable.update { it.copy(loading = false, error = error.message ?: "This media cannot be edited.") } }
         }
     }
-    fun change(edits: MediaEdits) {
+    fun change(edits: MediaEdits, continuous: Boolean = false) {
         val current = state.value
         if (current.busy || current.edits == edits) return
-        history.addLast(current.edits)
-        if (history.size > 40) history.removeFirst()
-        mutable.update { it.copy(edits = edits, error = null) }
-        preview()
+        history.record(current.edits, continuous)
+        applyEdits(edits)
     }
-    fun undo() { if (history.isNotEmpty() && !state.value.busy) { mutable.update { it.copy(edits = history.removeLast()) }; preview() } }
+    fun finishGesture() = history.finishGesture()
+    fun undo() { if (!state.value.busy) history.undo(state.value.edits)?.let(::applyEdits) }
+    fun redo() { if (!state.value.busy) history.redo(state.value.edits)?.let(::applyEdits) }
     fun reset() { change(MediaEdits(endMs = state.value.media?.durationMs?.takeIf { it > 0 })) }
-    fun tool(value: String) { mutable.update { it.copy(tool = value) }; preview() }
-    private fun preview() {
-        rendering?.cancel()
+    fun tool(value: String) {
+        finishGesture()
+        mutable.update { it.copy(tool = value) }
+        refreshVideoFrame()
+    }
+    private fun applyEdits(edits: MediaEdits) {
+        mutable.update { it.copy(edits = edits, error = null, canUndo = history.canUndo, canRedo = history.canRedo) }
+        refreshVideoFrame()
+    }
+    // Photo edits are drawn directly on the prepared bitmap. Only a changed trim point
+    // requires decoding another video frame for the crop tool.
+    private fun refreshVideoFrame() {
         val current = state.value
         val media = current.media ?: return
-        rendering = viewModelScope.launch(Dispatchers.IO) {
-            delay(50)
-            var frame: Bitmap? = null
+        if (!media.source.video || current.tool != "Crop" || requestedFrame == current.edits.startMs) return
+        val start = current.edits.startMs
+        requestedFrame = start
+        rendering?.cancel()
+        if (start == 0L) {
+            mutable.update { it.copy(preview = media.preview) }
+            return
+        }
+        rendering = viewModelScope.launch {
             try {
-                if (media.source.video && current.edits.startMs > 0) frame = repository.previewFrame(media, current.edits.startMs)
+                val frame = withContext(Dispatchers.IO) { repository.previewFrame(media, start) }
                 ensureActive()
-                val rendered = PhotoEditRenderer.render(frame ?: media.preview, if (current.tool == "Crop")
-                    current.edits.copy(crop = com.allen.televault.domain.media.MediaCrop()) else current.edits)
-                if (!isActive) { rendered.recycle(); return@launch }
-                // Published bitmaps remain immutable; Compose may still be drawing the previous frame.
-                mutable.update { it.copy(preview = rendered) }
+                mutable.update { it.copy(preview = frame) }
             } catch (cancelled: CancellationException) { throw cancelled }
-            catch (error: Exception) { mutable.update { it.copy(error = "Preview unavailable. Try another frame or reset the edits.") } }
-            finally { frame?.recycle() }
+            catch (_: Exception) {
+                requestedFrame = -1L
+                mutable.update { it.copy(error = "Preview unavailable. Try another frame or reset the edits.") }
+            }
         }
     }
     fun save(uri: Uri) {

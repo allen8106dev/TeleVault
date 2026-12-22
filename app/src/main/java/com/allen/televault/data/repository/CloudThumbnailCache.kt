@@ -15,38 +15,87 @@ class CloudThumbnailCache(private val root: File, private val budget: Long = DEF
     private val imageValidator: (File) -> Boolean = ::decodeImage,
     private val fallbackWriter: (File, File) -> Boolean = ::writeFallback) {
     private val mutex = Mutex()
+    private val downloads = Mutex()
+    private var epoch = 0L
+    private var initialized = false
+    // Only this cache writes previews. External eviction can only lower this estimate.
+    private var estimatedBytes: Long? = null
+
+    /** Cache hits never wait behind a Telegram request or a full-original fallback. */
+    suspend fun cached(file: CloudFile): File? = withContext(Dispatchers.IO) {
+        mutex.withLock { cachedLocked(path(file)) }
+    }
 
     suspend fun get(file: CloudFile, fetch: suspend () -> ByteArray?, fallback: suspend () -> File?): File? = withContext(Dispatchers.IO) {
         val target = path(file)
-        mutex.withLock {
-            root.mkdirs()
-            root.listFiles()?.filter { it.isFile && it.extension == "partial" }?.forEach(File::delete)
-            if (validImage(target)) {
-                target.setLastModified(System.currentTimeMillis())
-                return@withLock target
-            }
-            target.delete()
-            val partial = File(root, "${target.name}.partial")
-            try {
-                val bytes = fetch()?.takeIf { it.size in 1..MAX_ITEM_BYTES }
-                if (bytes != null) partial.writeBytes(bytes)
-                if (bytes == null || !validImage(partial)) {
-                    partial.delete()
-                    val original = fallback() ?: return@withLock null
-                    if (!fallbackWriter(original, partial)) return@withLock null
+        val requestEpoch = mutex.withLock {
+            cachedLocked(target)?.let { return@withContext it }
+            epoch
+        }
+        downloads.withLock {
+            mutex.withLock {
+                if (epoch != requestEpoch) return@withContext null
+                cachedLocked(target)?.let { return@withContext it }
+                if (!initialized) {
+                    root.mkdirs()
+                    root.listFiles()?.filter { it.isFile && it.extension == "partial" }?.forEach(File::delete)
+                    initialized = true
                 }
-                if (!validImage(partial)) return@withLock null
-                trimLocked((budget - partial.length()).coerceAtLeast(0))
-                if (partial.length() > budget || !partial.renameTo(target)) return@withLock null
-                target.setLastModified(System.currentTimeMillis())
-                target
-            } finally { partial.delete() }
+            }
+            // Keep slow network/hash work outside the disk lock. Downloads remain serialized.
+            val bytes = fetch()?.takeIf { it.size in 1..MAX_ITEM_BYTES }
+            if (bytes != null) mutex.withLock {
+                if (epoch != requestEpoch) return@withContext null
+                publishLocked(target) { partial -> partial.writeBytes(bytes); true }
+                    ?.let { return@withContext it }
+            }
+            val original = fallback() ?: return@withContext null
+            mutex.withLock {
+                // Clear must win over a request that was already fetching when it started.
+                if (epoch != requestEpoch) return@withContext null
+                publishLocked(target) { partial -> fallbackWriter(original, partial) }
+            }
         }
     }
 
-    suspend fun bytes(): Long = withContext(Dispatchers.IO) { mutex.withLock { files().sumOf { it.length() } } }
+    private fun cachedLocked(target: File): File? = if (validImage(target)) {
+        target.setLastModified(System.currentTimeMillis())
+        target
+    } else null
+
+    private fun publishLocked(target: File, write: (File) -> Boolean): File? {
+        root.mkdirs()
+        val partial = File(root, "${target.name}.partial")
+        return try {
+            if (!write(partial) || !validImage(partial) || partial.length() > budget) null
+            else {
+                if (target.exists()) {
+                    val previous = target.length()
+                    if (!target.delete()) return null
+                    estimatedBytes = estimatedBytes?.minus(previous)
+                }
+                val bytes = partial.length()
+                val limit = budget - bytes
+                if ((estimatedBytes ?: Long.MAX_VALUE) > limit) trimLocked(limit)
+                if ((estimatedBytes ?: Long.MAX_VALUE) > limit) return null
+                if (!partial.renameTo(target)) null else {
+                    estimatedBytes = requireNotNull(estimatedBytes) + bytes
+                    target.setLastModified(System.currentTimeMillis())
+                    target
+                }
+            }
+        } finally { partial.delete() }
+    }
+
+    suspend fun bytes(): Long = withContext(Dispatchers.IO) {
+        mutex.withLock { files().sumOf { it.length() }.also { estimatedBytes = it } }
+    }
     suspend fun trim() = withContext(Dispatchers.IO) { mutex.withLock { trimLocked(budget) } }
-    suspend fun clear() = withContext(Dispatchers.IO) { mutex.withLock { root.listFiles()?.filter(File::isFile)?.forEach(File::delete) } }
+    suspend fun clear() = withContext(Dispatchers.IO) { mutex.withLock {
+        epoch++
+        estimatedBytes = null
+        root.listFiles()?.filter(File::isFile)?.forEach(File::delete)
+    } }
 
     private fun path(file: CloudFile): File {
         val identity = "${file.accountId}:${file.id}"
@@ -56,13 +105,16 @@ class CloudThumbnailCache(private val root: File, private val budget: Long = DEF
 
     private fun files() = root.listFiles()?.filter { it.isFile && it.extension != "partial" } ?: emptyList()
     private fun trimLocked(limit: Long) {
-        var size = files().sumOf { it.length() }
-        files().sortedBy { it.lastModified() }.forEach { file ->
-            if (size > limit || file.extension == "partial") {
-                val bytes = file.length()
+        val entries = files().map { Triple(it, it.length(), it.lastModified()) }
+        var size = entries.sumOf { it.second }
+        estimatedBytes = size
+        if (size <= limit) return
+        entries.sortedBy { it.third }.forEach { (file, bytes, _) ->
+            if (size > limit) {
                 if (file.delete()) size -= bytes
             }
         }
+        estimatedBytes = size
     }
 
     private fun validImage(file: File): Boolean = file.isFile && file.length() in 1..MAX_ITEM_BYTES.toLong() && runCatching { imageValidator(file) }.getOrDefault(false)

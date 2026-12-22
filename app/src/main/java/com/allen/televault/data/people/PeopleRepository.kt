@@ -66,6 +66,10 @@ class PeopleRepository @Inject constructor(@param:ApplicationContext private val
     private val comparisonDecoded = mutableMapOf<String, Pair<ByteArray, FloatArray>>()
     private val comparisonScores = com.allen.televault.domain.people.FaceGroupScoreCache()
     private val comparisonSelections = com.allen.televault.domain.people.FaceGroupSampleCache()
+    private data class PreparedComparisonGroup(val version: String, val samples: List<FaceSampleEntity>, val evidence: FaceGroupEvidence)
+    private val comparisonPrepared = object : LinkedHashMap<String, PreparedComparisonGroup>(16, .75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, PreparedComparisonGroup>?) = size > 4096
+    }
     private val gate = PeopleMutationGate()
     // A scan may wait for models or cloud bytes for minutes. Serialize scans separately
     // so saved-feature matching can run during those waits. Recognition and grouping
@@ -107,14 +111,16 @@ class PeopleRepository @Inject constructor(@param:ApplicationContext private val
     }
 
     fun observe(account: Long, chat: Long): Flow<PeopleSnapshot> = combine(
-        dao.observePeople(account, chat), dao.observeFaces(account, chat), dao.observePeopleSettings(account, chat, includeReview = true).distinctUntilChanged()
+        dao.observePeople(account, chat).distinctUntilChanged(),
+        dao.observeFaces(account, chat).distinctUntilChanged(::sameFaceSamples).onEach { faces ->
+            withContext(Dispatchers.IO) {
+                previews.prioritize(account, chat, faces.groupBy { it.personId }.values.map { samples -> samples.maxBy { it.width * it.height } })
+            }
+        }, dao.observePeopleSettings(account, chat, includeReview = true).distinctUntilChanged()
     ) { people, faces, settings ->
-        withContext(Dispatchers.IO) {
-            previews.prioritize(account, chat, faces.groupBy { it.personId }.values.map { samples -> samples.maxBy { it.width * it.height } })
-        }
         PeopleSnapshot(account, chat, settings.any { it.key == setting(account, chat) && it.value == "1" }, people, faces, settings.any { it.key == pausedKey(account, chat) && it.value == "1" }, settings.any { it.key == cloudKey(account, chat) && it.value == "1" }, settings.firstOrNull { it.key == reviewKey(account, chat) }?.value,
             settings.firstOrNull { it.key == reviewResumeKey(account, chat) }?.value?.toLongOrNull() ?: 0)
-    }
+    }.flowOn(Dispatchers.Default)
 
     suspend fun scan(account: Long, chat: Long, sources: List<PeoplePhotoSource>, stillCurrent: () -> Boolean,
         report: (PeopleProgress) -> Unit = { progress.value = it }): Boolean = scanGate.withLock {
@@ -127,7 +133,9 @@ class PeopleRepository @Inject constructor(@param:ApplicationContext private val
             fun retryKey(source: PeoplePhotoSource) = retryPrefix(account, chat) + java.security.MessageDigest.getInstance("SHA-256")
                 .digest((source.key + source.signature).toByteArray()).joinToString("") { "%02x".format(it) }
             // Checkpoints include zero-face images. Cover eviction never schedules recognition again.
-            val batch = PeopleScanPlanner.next(sources, scans, { (retry[retryKey(it)] ?: 0L) <= System.currentTimeMillis() })
+            val batch = PeopleScanPlanner.next(sources, scans, {
+                retry.isEmpty() || (retry[retryKey(it)] ?: 0L) <= System.currentTimeMillis()
+            })
             val candidates = batch.sources
             val unique = sources.distinctBy { it.key }
             var completed = unique.count { scans[it.key] == it.signature }
@@ -143,7 +151,8 @@ class PeopleRepository @Inject constructor(@param:ApplicationContext private val
             val (detector, recognizer) = models.prepare { bytes, total ->
                 report(PeopleProgress(account, chat, true, "Downloading verified models: ${bytes * 100 / total}%", completed, unique.size))
             }
-            val decoded = mutableMapOf<String, FloatArray>()
+            val decoded = mutableMapOf<String, Pair<ByteArray, FloatArray>>()
+            val scanIndex = PeopleScanIndex()
             var done = 0; var skipped = 0
             withContext(recognitionDispatcher) {
               FaceEngine(detector, recognizer).use { engine ->
@@ -167,12 +176,17 @@ class PeopleRepository @Inject constructor(@param:ApplicationContext private val
                             InteractiveWorkBudget.shared.awaitIdle()
                             currentCoroutineContext().ensureActive()
                             val version = gate.version()
-                            val live = dao.observeFaces(account, chat).first()
-                            val liveIds = live.mapTo(hashSetOf()) { it.id }
-                            decoded.keys.retainAll(liveIds)
-                            val matching = live.groupBy { it.personId }.mapValues { (_, samples) ->
-                                samples.map { decoded.getOrPut(it.id) { cipher.decrypt(it.features) } }
-                            }.toMutableMap()
+                            if (scanIndex.revision != version) {
+                                val live = dao.observeFaces(account, chat).first()
+                                decoded.keys.retainAll(live.mapTo(hashSetOf()) { it.id })
+                                scanIndex.reset(version, live.map { face ->
+                                    val cached = decoded[face.id]
+                                    val vector = if (cached != null && cached.first.contentEquals(face.features)) cached.second
+                                        else cipher.decrypt(face.features).also { decoded[face.id] = face.features to it }
+                                    PeopleScanIndex.Face(face.id, face.personId, face.mediaKey, vector)
+                                })
+                            }
+                            val matching = scanIndex.groups().toMutableMap()
                             val used = mutableSetOf<String>()
                             val persons = mutableListOf<PersonEntity>()
                             val faces = features.map { result ->
@@ -190,7 +204,14 @@ class PeopleRepository @Inject constructor(@param:ApplicationContext private val
                                 check(stillCurrent() && active(account, chat))
                                 dao.commitFaceScan(FaceScanEntity(account, chat, source.key, source.signature), persons.distinctBy { it.id }, faces,
                                     source.device?.uri?.takeIf { it != source.key })
-                            } }) saved = faces else yield()
+                            } }) {
+                                scanIndex.committed(version, source.key, source.device?.uri?.takeIf { it != source.key },
+                                    faces.zip(features).map { (face, result) ->
+                                        decoded[face.id] = face.features to result.vector
+                                        PeopleScanIndex.Face(face.id, face.personId, face.mediaKey, result.vector)
+                                    })
+                                saved = faces
+                            } else yield()
                         }
                         completed++; saveStats()
                         for ((face, result) in saved.zip(features)) result.preview?.let { saveCover(face, it) }
@@ -405,7 +426,7 @@ class PeopleRepository @Inject constructor(@param:ApplicationContext private val
             report(value)
         }
         onCandidate(null)
-        val restored = PeopleComparisonCheckpoint.parse(dao.metadata(comparisonKey(account, chat, true))?.value)
+        val restored = PeopleComparisonQueue.parse(dao.metadata(comparisonKey(account, chat, true))?.value)
         publish(PeopleMatchProgress(account, chat, waitingForAnalysis = true, pass = restored.pass,
             mergedGroups = restored.merged, checkedGroups = restored.checked.size))
         run {
@@ -430,14 +451,15 @@ class PeopleRepository @Inject constructor(@param:ApplicationContext private val
 
     private data class GroupingPass(val more: Boolean = false, val nextCursor: String = "", val merged: Int = 0,
         val processed: List<String> = emptyList(), val eligible: List<String> = emptyList(),
-        val checkpoint: PeopleComparisonCheckpoint? = null)
+        val checkpoint: PeopleComparisonQueue? = null)
 
     /** Independent of new-photo inference; a durable cursor covers every group, not a fixed prefix. */
     suspend fun consolidate(account: Long, chat: Long, current: () -> Boolean): Boolean = analysisGate.withLock {
         val pass = reconcile(account, chat, null, offerReview = false, current = current, onStart = { ids, checkpoint ->
             val old = matchProgress.value.takeIf { it.account == account && it.chat == chat } ?: PeopleMatchProgress(account, chat)
             matchProgress.value = old.copy(totalGroups = ids.size, waitingForAnalysis = false, pass = checkpoint.pass, background = true,
-                mergedGroups = checkpoint.merged, checkedGroups = checkpoint.checked.intersect(ids.toSet()).size)
+                mergedGroups = checkpoint.merged, checkedGroups = checkpoint.checked.intersect(ids.toSet()).size,
+                indexGroups = 0, preparedGroups = 0, windowGroups = 0, scoredGroups = 0)
         })
         val old = matchProgress.value.takeIf { it.account == account && it.chat == chat } ?: PeopleMatchProgress(account, chat)
         pass.checkpoint?.let { checkpoint ->
@@ -449,12 +471,12 @@ class PeopleRepository @Inject constructor(@param:ApplicationContext private val
 
     private suspend fun reconcile(account: Long, chat: Long, visible: Set<String>?, offerReview: Boolean,
         current: () -> Boolean,
-        onStart: suspend (List<String>, PeopleComparisonCheckpoint) -> Unit = { _, _ -> }): GroupingPass =
+        onStart: suspend (List<String>, PeopleComparisonQueue) -> Unit = { _, _ -> }): GroupingPass =
       withContext(analysisDispatcher) {
         InteractiveWorkBudget.shared.awaitIdle()
         if (!current() || (!offerReview && !active(account, chat))) return@withContext GroupingPass()
         if (comparisonScope != (account to chat)) {
-            comparisonScope = account to chat; comparisonDecoded.clear(); comparisonScores.clear(); comparisonSelections.clear()
+            comparisonScope = account to chat; comparisonDecoded.clear(); comparisonScores.clear(); comparisonSelections.clear(); comparisonPrepared.clear()
         }
         val epoch = comparisonEpoch.get()
         val decoded = comparisonDecoded
@@ -468,50 +490,73 @@ class PeopleRepository @Inject constructor(@param:ApplicationContext private val
         val grouped = all.groupBy { it.personId }.filterKeys { it in people }
         val ids = grouped.keys.sorted()
         if (ids.isEmpty()) return@withContext GroupingPass()
+        comparisonPrepared.keys.retainAll(ids.toSet())
         val eligibleIds = if (visible == null) ids else ids.filter { id -> grouped.getValue(id).any { it.mediaKey in visible } }
         val automaticEnabled = active(account, chat)
         val deferred = dao.observeMetadataPrefix(deferredPrefix(account, chat)).first()
             .filter { (it.value.toLongOrNull() ?: 0L) > System.currentTimeMillis() }
             .mapTo(hashSetOf()) { it.key.removePrefix(deferredPrefix(account, chat)) }
-        val digest = java.security.MessageDigest.getInstance("SHA-256")
-        fun hash(value: String) {
+        val cooccurring = linkedSetOf<String>()
+        var preparedPairs = 0
+        for (faces in all.groupBy { it.mediaKey }.values) for (a in faces) for (b in faces) {
+            if (++preparedPairs % 128 == 0) InteractiveWorkBudget.shared.awaitIdle()
+            if (a.personId != b.personId) cooccurring += PeoplePolicy.pair(a.personId, b.personId)
+        }
+        val constraints = (rejected + cooccurring + deferred).flatMap { pair ->
+            pair.split(':').map { it to pair }
+        }.groupBy({ it.first }, { it.second })
+        fun hash(digest: java.security.MessageDigest, value: String) {
             val bytes = value.toByteArray(Charsets.UTF_8)
             digest.update(java.nio.ByteBuffer.allocate(4).putInt(bytes.size).array()); digest.update(bytes)
         }
-        hash("people-comparison-v2-lenient-groups"); hash(automaticEnabled.toString())
-        all.sortedBy { it.id }.forEach { face ->
-            hash(face.id); hash(face.personId); hash(face.mediaKey); hash("${face.width}:${face.height}")
-            digest.update(face.features)
+        var fingerprintedFaces = 0
+        val versions = grouped.mapValues { (id, faces) ->
+            InteractiveWorkBudget.shared.awaitIdle()
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
+            hash(digest, people.getValue(id).name)
+            faces.sortedBy { it.id }.forEach { face ->
+                if (++fingerprintedFaces % 128 == 0) InteractiveWorkBudget.shared.awaitIdle()
+                hash(digest, face.id); hash(digest, face.mediaKey); hash(digest, "${face.width}:${face.height}")
+                hash(digest, (visible == null || face.mediaKey in visible).toString())
+                digest.update(face.features)
+            }
+            // Distinguish a review-only deferral from a hard Different/co-occurrence
+            // block even if both happen to use the same pair ID.
+            constraints[id].orEmpty().sorted().forEach { pair ->
+                hash(digest, "$pair:${pair in rejected}:${pair in cooccurring}:${pair in deferred}")
+            }
+            digest.digest().joinToString("") { "%02x".format(it) }
         }
-        people.values.sortedBy { it.id }.forEach { hash(it.id); hash(it.name) }
-        rejected.sorted().forEach(::hash); deferred.sorted().forEach(::hash)
         val resumeAt = dao.metadata(reviewResumeKey(account, chat))?.value?.toLongOrNull() ?: 0L
-        hash("$resumeAt:${resumeAt > System.currentTimeMillis()}")
-        visible?.sorted()?.forEach(::hash)
-        val signature = digest.digest().joinToString("") { "%02x".format(it) }
+        val policy = "people-incremental-v2-review-backlog:$automaticEnabled:$resumeAt:${resumeAt > System.currentTimeMillis()}"
         val checkpointKey = comparisonKey(account, chat, offerReview)
-        val stored = PeopleComparisonCheckpoint.parse(dao.metadata(checkpointKey)?.value)
-        val checkpoint = stored.resume(signature)
-        val cursor = checkpoint.cursor
-        onStart(eligibleIds, checkpoint)
-        if (checkpoint.complete && !checkpoint.passMerged) {
-            return@withContext GroupingPass(eligible = eligibleIds, checkpoint = checkpoint)
+        val checkpoint = PeopleComparisonQueue.parse(dao.metadata(checkpointKey)?.value).resume(versions, policy)
+        onStart(ids, checkpoint)
+        if (checkpoint.complete) {
+            return@withContext GroupingPass(eligible = ids, checkpoint = checkpoint)
         }
-        val anchors = PeoplePolicy.groupWindow(eligibleIds, cursor)
+        val anchors = checkpoint.pending.take(32)
         if (anchors.isEmpty()) return@withContext GroupingPass()
         val samples = mutableMapOf<String, List<FaceSampleEntity>>()
         var prepared = 0
+        val rebuilding = versions.count { (id, version) -> comparisonPrepared[id]?.version != version }
         fun preparing() {
             val old = matchProgress.value.takeIf { it.account == account && it.chat == chat } ?: PeopleMatchProgress(account, chat)
-            matchProgress.value = old.copy(preparedGroups = prepared, indexGroups = grouped.size, scoredGroups = 0, windowGroups = anchors.size, waitingForAnalysis = false)
+            matchProgress.value = old.copy(preparedGroups = prepared, indexGroups = rebuilding, scoredGroups = 0, windowGroups = anchors.size, waitingForAnalysis = false)
         }
         preparing()
         val evidence = grouped.map { (id, faces) ->
             InteractiveWorkBudget.shared.awaitIdle()
             currentCoroutineContext().ensureActive()
+            val fingerprint = versions.getValue(id)
+            comparisonPrepared[id]?.takeIf { it.version == fingerprint }?.let { cached ->
+                samples[id] = cached.samples
+                return@map cached.evidence
+            }
             val available = if (visible != null && faces.any { it.mediaKey in visible }) faces.filter { it.mediaKey in visible } else faces
             val ordered = available.sortedWith(compareByDescending<FaceSampleEntity> { it.width * it.height }.thenBy { it.id })
-            val vectors = ordered.map { face ->
+            val vectors = ordered.mapIndexed { index, face ->
+                if (index % 64 == 0) InteractiveWorkBudget.shared.awaitIdle()
                 currentCoroutineContext().ensureActive()
                 val cached = decoded[face.id]
                 if (cached != null && cached.first.contentEquals(face.features)) cached.second
@@ -520,37 +565,43 @@ class PeopleRepository @Inject constructor(@param:ApplicationContext private val
             val chosen = comparisonSelections.select(id, vectors)
             samples[id] = chosen.map { ordered[it] }
             prepared++
-            if (prepared % 16 == 0 || prepared == grouped.size) preparing()
-            FaceGroupEvidence(id, people.getValue(id).name, chosen.map { vectors[it] })
+            if (prepared % 16 == 0 || prepared == rebuilding) preparing()
+            FaceGroupEvidence(id, people.getValue(id).name, chosen.map { vectors[it] }, chosen.map { ordered[it].mediaKey }).also {
+                comparisonPrepared[id] = PreparedComparisonGroup(fingerprint, samples.getValue(id), it)
+            }
         }
-        val cooccurring = all.groupBy { it.mediaKey }.values.flatMap { faces -> faces.flatMap { a ->
-            faces.filter { it.personId != a.personId }.map { b -> PeoplePolicy.pair(a.personId, b.personId) }
-        } }.toSet()
         val job = currentCoroutineContext()
         val pendingIds = dao.metadata(reviewKey(account, chat))?.value?.split(":").orEmpty()
         val pendingFirst = pendingIds.getOrNull(0)?.let { dao.faceSample(account, chat, it) }
         val pendingSecond = pendingIds.getOrNull(1)?.let { dao.faceSample(account, chat, it) }
         var scored = 0
+        val observed = mutableMapOf<String, Set<String>>()
+        var comparisons = 0
         val decision = FaceGroupPolicy.decide(evidence, rejected + cooccurring, anchors.toSet(), deferred,
             maxMerges = 16, scoreCache = comparisonScores,
+            onNeighborsScored = { id, adjacent -> observed[id] = adjacent },
             onAnchorScored = { scored++; matchProgress.value = matchProgress.value.copy(scoredGroups = scored) }, allowAutomaticMerge = automaticEnabled, reviewGroups = if (visible == null) null else eligibleIds.toSet(),
-            pendingGroups = if (pendingFirst != null && pendingSecond != null) pendingFirst.personId to pendingSecond.personId else null) { job.ensureActive() }
+            reviewCandidates = if (offerReview) checkpoint.reviewPairs else emptySet(),
+            pendingGroups = if (pendingFirst != null && pendingSecond != null) pendingFirst.personId to pendingSecond.personId else null) {
+                job.ensureActive()
+                if (++comparisons % 64 == 0) InteractiveWorkBudget.shared.awaitIdle()
+            }
         InteractiveWorkBudget.shared.awaitIdle()
         if (!current()) return@withContext GroupingPass()
         if (comparisonEpoch.get() != epoch) {
-            comparisonDecoded.clear(); comparisonScores.clear(); comparisonSelections.clear()
+            comparisonDecoded.clear(); comparisonScores.clear(); comparisonSelections.clear(); comparisonPrepared.clear()
             return@withContext GroupingPass()
         }
         val automatic = decision.merge
         val candidate = decision.review
         val first = candidate?.let { samples.getValue(it.a)[it.firstSample] }
         val second = candidate?.let { samples.getValue(it.b)[it.secondSample] }
-        val more = anchors.last() != eligibleIds.last()
         suspend fun checkpointResult(merges: Int): GroupingPass {
-            val saved = checkpoint.record(eligibleIds, anchors, if (more) anchors.last() else "", merges, !more, signature)
+            var saved = checkpoint.record(anchors, observed, merges)
+            if (merges > 0) saved = saved.invalidate(decision.merges.flatMap { listOf(it.a, it.b) }.toSet())
             dao.metadata(AppMetadataEntity(checkpointKey, saved.encode()))
-            return GroupingPass(more = more || saved.passMerged, nextCursor = saved.cursor, merged = merges,
-                processed = anchors, eligible = eligibleIds, checkpoint = saved)
+            return GroupingPass(more = !saved.complete, merged = merges,
+                processed = anchors, eligible = ids, checkpoint = saved)
         }
         suspend fun storeQuestion() {
             val snoozed = (dao.metadata(reviewResumeKey(account, chat))?.value?.toLongOrNull() ?: 0) > System.currentTimeMillis()
@@ -575,7 +626,7 @@ class PeopleRepository @Inject constructor(@param:ApplicationContext private val
                 }
             }
             return@withContext if (merged) requireNotNull(result)
-                else GroupingPass(more = true, eligible = eligibleIds, checkpoint = checkpoint)
+                else GroupingPass(more = true, eligible = ids, checkpoint = checkpoint)
         }
         var result: GroupingPass? = null
         val committed = gate.check(version) {
@@ -586,7 +637,7 @@ class PeopleRepository @Inject constructor(@param:ApplicationContext private val
             }
         }
         if (committed && result != null) requireNotNull(result)
-        else GroupingPass(more = true, eligible = eligibleIds, checkpoint = checkpoint)
+        else GroupingPass(more = true, eligible = ids, checkpoint = checkpoint)
       }
 
     suspend fun answerReview(account: Long, chat: Long, review: PeopleReview, same: Boolean) = gate.withLock {
@@ -600,6 +651,28 @@ class PeopleRepository @Inject constructor(@param:ApplicationContext private val
                 else dao.metadata(AppMetadataEntity(rejectionPrefix(account, chat) + PeoplePolicy.pair(first.personId, second.personId), "1"))
             }
             if (dao.metadata(reviewKey(account, chat))?.value == "${review.first.id}:${review.second.id}") dao.deleteMetadata(reviewKey(account, chat))
+            val key = comparisonKey(account, chat, true)
+            dao.metadata(key)?.let { row ->
+                dao.metadata(row.copy(value = PeopleComparisonQueue.parse(row.value)
+                    .removeReviewPair(review.first.personId, review.second.personId).encode()))
+            }
+        } }
+    }
+
+    suspend fun skipReview(account: Long, chat: Long, review: PeopleReview) = gate.withLock {
+        withContext(Dispatchers.IO) { database.withTransaction {
+            check(vault.provider.auth.value.accountId == account && vault.destination.value?.id == chat) { "Storage changed. Reopen People." }
+            if (dao.metadata(reviewKey(account, chat))?.value != "${review.first.id}:${review.second.id}") return@withTransaction
+            val a = dao.faceSample(account, chat, review.first.id); val b = dao.faceSample(account, chat, review.second.id)
+            if (a != null && b != null && a.personId == review.first.personId && b.personId == review.second.personId && a.personId != b.personId)
+                dao.metadata(AppMetadataEntity(deferredPrefix(account, chat) + PeoplePolicy.pair(a.personId, b.personId),
+                    (System.currentTimeMillis() + FaceGroupPolicy.REVIEW_INTERVAL_MS).toString()))
+            dao.deleteMetadata(reviewKey(account, chat))
+            val key = comparisonKey(account, chat, true)
+            if (a != null && b != null) dao.metadata(key)?.let { row ->
+                dao.metadata(row.copy(value = PeopleComparisonQueue.parse(row.value)
+                    .removeReviewPair(a.personId, b.personId).encode()))
+            }
         } }
     }
 
@@ -618,7 +691,7 @@ class PeopleRepository @Inject constructor(@param:ApplicationContext private val
     suspend fun resumeReview(account: Long, chat: Long) = gate.withLock { withContext(Dispatchers.IO) { database.withTransaction {
         check(vault.provider.auth.value.accountId == account && vault.destination.value?.id == chat) { "Storage changed. Reopen People." }
         dao.deleteMetadata(reviewResumeKey(account, chat))
-        // Also release per-pair snoozes written by older app versions.
+        // Explicitly resuming questions also releases skipped pairs.
         dao.observeMetadataPrefix(deferredPrefix(account, chat)).first().forEach { dao.deleteMetadata(it.key) }
     } } }
 
@@ -688,7 +761,7 @@ class PeopleRepository @Inject constructor(@param:ApplicationContext private val
         previews.forget(account, chat)
         withContext(analysisDispatcher) {
             comparisonEpoch.incrementAndGet()
-            comparisonDecoded.clear(); comparisonScores.clear(); comparisonSelections.clear(); comparisonScope = null
+            comparisonDecoded.clear(); comparisonScores.clear(); comparisonSelections.clear(); comparisonPrepared.clear(); comparisonScope = null
             matchProgress.value = PeopleMatchProgress()
         }
     } }

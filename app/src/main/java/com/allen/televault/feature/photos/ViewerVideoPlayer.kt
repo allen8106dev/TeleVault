@@ -4,6 +4,8 @@ import android.net.Uri
 import android.view.TextureView
 import androidx.annotation.OptIn
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
@@ -28,7 +30,8 @@ import java.io.File
 
 @OptIn(UnstableApi::class)
 @Composable
-internal fun ViewerVideoPlayer(source: String, mediaKey: String, loadingPreview: @Composable () -> Unit) {
+internal fun ViewerVideoPlayer(source: String, mediaKey: String, controlsVisible: Boolean, onToggleControls: () -> Unit,
+    loadingPreview: @Composable () -> Unit) {
     val context = LocalContext.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var savedPosition by rememberSaveable(mediaKey) { mutableLongStateOf(0) }
@@ -62,12 +65,12 @@ internal fun ViewerVideoPlayer(source: String, mediaKey: String, loadingPreview:
             player.removeListener(listener); lifecycle.removeObserver(observer); player.release()
         }
     }
-    LaunchedEffect(player) {
-        while (true) {
-            if (!scrubbing) position = player.currentPosition.coerceAtLeast(0)
-            duration = player.duration.coerceAtLeast(0)
+    LaunchedEffect(player, playing, scrubbing) {
+        if (scrubbing) return@LaunchedEffect
+        do {
+            position = player.currentPosition.coerceAtLeast(0)
             delay(200)
-        }
+        } while (playing)
     }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val width = minOf(maxWidth, maxHeight * ratio)
@@ -75,7 +78,10 @@ internal fun ViewerVideoPlayer(source: String, mediaKey: String, loadingPreview:
             AndroidView(factory = { TextureView(it).apply { player.setVideoTextureView(this) } },
                 modifier = Modifier.width(width).height(width / ratio).align(Alignment.Center).testTag("shared-video-player"))
         }
-        if (ready && !error) Surface(Modifier.align(Alignment.BottomCenter).fillMaxWidth(), color = Color.Black.copy(alpha = .65f), contentColor = Color.White) {
+        val toggle by rememberUpdatedState(onToggleControls)
+        Box(Modifier.fillMaxSize().pointerInput(player) { detectTapGestures { toggle() } })
+        if (controlsVisible && ready && !error) Surface(Modifier.align(Alignment.BottomCenter)
+            .padding(bottom = 76.dp).fillMaxWidth(), color = Color.Black.copy(alpha = .65f), contentColor = Color.White) {
             Row(Modifier.padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = {
                     if (player.isPlaying) player.pause() else { if (player.playbackState == Player.STATE_ENDED) player.seekTo(0); player.play() }
@@ -86,8 +92,12 @@ internal fun ViewerVideoPlayer(source: String, mediaKey: String, loadingPreview:
                     modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
                     onValueChange = {
                         if (!scrubbing) { resumeAfterSeek = player.isPlaying; player.pause(); scrubbing = true }
-                        position = it.toLong(); player.seekTo(position)
-                    }, onValueChangeFinished = { scrubbing = false; if (resumeAfterSeek) player.play() })
+                        position = it.toLong()
+                    }, onValueChangeFinished = {
+                        player.seekTo(position)
+                        scrubbing = false
+                        if (resumeAfterSeek) player.play()
+                    })
                 Text(playbackTime(duration), Modifier.padding(end = 8.dp), style = MaterialTheme.typography.labelMedium)
             }
         }

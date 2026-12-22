@@ -1,5 +1,8 @@
 package com.allen.televault.feature.photos
 
+import com.allen.televault.core.common.viewport
+
+import com.allen.televault.core.common.pageEntrance
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
@@ -26,6 +29,7 @@ import coil3.request.CachePolicy
 import com.allen.televault.data.local.FaceSampleEntity
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.text.font.FontWeight
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -44,7 +48,6 @@ internal fun PeopleScreen(vm: VaultViewModel, library: List<GalleryItem>, onBack
     val snapshot by vm.people.collectAsStateWithLifecycle()
     val runningFlow = remember(auth.accountId, destination?.id) { vm.peopleProgress.map { it.running && it.account == auth.accountId && it.chat == destination?.id }.distinctUntilChanged() }
     val running by runningFlow.collectAsStateWithLifecycle(false)
-    val matchingProgress by vm.peopleMatchProgress.collectAsStateWithLifecycle()
     val review by vm.peopleReview.collectAsStateWithLifecycle()
     val reviewError by vm.peopleReviewError.collectAsStateWithLifecycle()
     val busy by vm.busy.collectAsStateWithLifecycle()
@@ -89,6 +92,7 @@ internal fun PeopleScreen(vm: VaultViewModel, library: List<GalleryItem>, onBack
         if (current) vm.reviewPeople(latestReviewKeys)
     }
     var selected by rememberSaveable(auth.accountId, destination?.id, initialPersonId) { mutableStateOf(initialPersonId) }
+    var zoomMode by rememberSaveable(auth.accountId, destination?.id, selected) { mutableIntStateOf(1) }
     LaunchedEffect(initialPersonId) { selected = initialPersonId }
     var showProgress by rememberSaveable { mutableStateOf(false) }
     var consent by remember { mutableStateOf(false) }
@@ -101,22 +105,11 @@ internal fun PeopleScreen(vm: VaultViewModel, library: List<GalleryItem>, onBack
     val displayedFaces = if (person == null) data.overview else data.photos[person.id].orEmpty()
     DisposableEffect(Unit) { onDispose { vm.stopPeopleReview(); vm.thumbnailWindow("people", emptyList()) } }
     BackHandler { if (selected != null) selected = null else onBack() }
-    Column(Modifier.fillMaxSize()) {
+    Column(Modifier.fillMaxSize().pageEntrance(selected)) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = { if (selected != null) selected = null else onBack() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back from People") }
             Text(person?.name?.ifBlank { "Unnamed person" } ?: "People", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
-            TextButton(onClick = { showProgress = true }) {
-                Icon(Icons.Default.Info, "People analysis progress", Modifier.size(20.dp))
-                val match = matchingProgress.takeIf { it.account == auth.accountId && it.chat == destination?.id }
-                val percent = match?.let {
-                    when {
-                        it.indexGroups > 0 && it.preparedGroups < it.indexGroups -> PhotoBrowsePolicy.percent(it.preparedGroups, it.indexGroups)
-                        it.windowGroups > 0 -> PhotoBrowsePolicy.percent(it.scoredGroups, it.windowGroups)
-                        else -> PhotoBrowsePolicy.percent(it.checkedGroups, it.totalGroups)
-                    }
-                }
-                if (percent != null) Text(" $percent%", style = MaterialTheme.typography.labelSmall)
-            }
+            PeopleProgressButton(vm, auth.accountId, destination?.id, onClick = { showProgress = true })
             if (person == null && current && snapshot.enabled) Box {
                 IconButton(onClick = { menu = true }) { Icon(Icons.Default.MoreVert, "People options") }
                 DropdownMenu(menu, onDismissRequest = { menu = false }) {
@@ -146,11 +139,11 @@ internal fun PeopleScreen(vm: VaultViewModel, library: List<GalleryItem>, onBack
                 TextButton(onClick = { vm.reviewPeople(byKey.keys) }) { Text("Try again") }
             }
             val candidate = review?.takeIf { !reviewsPaused && it.first.mediaKey in byKey && it.second.mediaKey in byKey && it.first.accountId == auth.accountId && it.first.chatId == destination?.id &&
-                it.first.personId in groups.map { group -> group.id } && it.second.personId in groups.map { group -> group.id } }
+                it.first.personId in data.groupIds && it.second.personId in data.groupIds }
             if (candidate != null) Surface(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceContainerLow) {
                 Column(Modifier.padding(16.dp)) {
                     Text("Are these two the same person?", style = MaterialTheme.typography.titleSmall)
-                    Text("Answer to see the next uncertain match.", style = MaterialTheme.typography.bodySmall)
+                    Text("Answer or skip to see the next uncertain match. Skipped pairs can return after 24 hours.", style = MaterialTheme.typography.bodySmall)
                     Row(Modifier.padding(vertical = 12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         PeopleImage(vm, byKey[candidate.first.mediaKey], candidate.first, Modifier.weight(1f).aspectRatio(1f))
                         PeopleImage(vm, byKey[candidate.second.mediaKey], candidate.second, Modifier.weight(1f).aspectRatio(1f))
@@ -158,6 +151,7 @@ internal fun PeopleScreen(vm: VaultViewModel, library: List<GalleryItem>, onBack
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         TextButton(onClick = { vm.answerPeopleReview(true) }, enabled = !busy) { Text("Same") }
                         TextButton(onClick = { vm.answerPeopleReview(false) }, enabled = !busy) { Text("Different") }
+                        TextButton(onClick = vm::skipPeopleReview, enabled = !busy) { Text("Skip") }
                     }
                     TextButton(onClick = vm::deferPeopleReview, enabled = !busy) { Text("Maybe later · 24 hours") }
                 }
@@ -166,14 +160,24 @@ internal fun PeopleScreen(vm: VaultViewModel, library: List<GalleryItem>, onBack
         if (displayedFaces.isNotEmpty()) {
             gridStates.SaveableStateProvider(person?.id?.let { "person:$it" } ?: "overview") {
                 val grid = rememberLazyGridState()
-                TrackScrolling(grid)
-                LaunchedEffect(displayedFaces, byKey, grid) {
-                    snapshotFlow { grid.layoutInfo.visibleItemsInfo.map { it.index } }.distinctUntilChanged().collect { indices ->
-                        val visible = indices.mapNotNull { displayedFaces.getOrNull(it) }.mapNotNull { byKey[it.mediaKey] }
-                        vm.thumbnailWindow("people", visible.filter { it.deviceUri == null }.mapNotNull { it.cloud })
+                val facesById = remember(displayedFaces) { displayedFaces.associateBy { it.id } }
+                LaunchedEffect(displayedFaces, byKey, covers, person?.id, grid) {
+                    snapshotFlow { grid.viewport() }.collect {
+                        val keys = peopleVisibleMediaKeys(grid.layoutInfo.visibleItemsInfo.map { it.key }, person != null, covers, facesById)
+                        val visible = keys.mapNotNull(byKey::get)
+                        val files = visible.filter { it.deviceUri == null }.mapNotNull { it.cloud }
+                        vm.thumbnailWindow("people", files, files.mapTo(hashSetOf()) { it.key })
                     }
                 }
-                LazyVerticalGrid(state = grid, columns = if (person == null) GridCells.Fixed(3) else GridCells.Adaptive(150.dp), modifier = Modifier.weight(1f), contentPadding = PaddingValues(16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                PhotosTimelineGrid(
+                    state = grid,
+                    modifier = Modifier.weight(1f),
+                    gridModifier = Modifier.photoGridPinch(zoomMode, { zoomMode = it }),
+                    columns = GridCells.Fixed(PhotoBrowsePolicy.columns(zoomMode)),
+                    contentPadding = PaddingValues(16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
                     if (person == null) {
                         if (matchingGroups.isEmpty()) item(span = { GridItemSpan(maxLineSpan) }) { Text("No matching people", Modifier.padding(16.dp)) }
                         items(matchingGroups, key = { it.id }, contentType = { "person" }) { group ->
@@ -186,12 +190,19 @@ internal fun PeopleScreen(vm: VaultViewModel, library: List<GalleryItem>, onBack
                             }
                         }
                     } else {
-                        items(displayedFaces, key = { it.id }, contentType = { "person-photo" }) { face ->
-                            val photo = byKey.getValue(face.mediaKey)
-                            Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceContainerLow) {
-                                Column {
-                                    PeopleImage(vm, photo, null, Modifier.fillMaxWidth().aspectRatio(1f).clickable { onPhoto(photo) })
-                                    TextButton(onClick = { vm.separateFace(face.id) }, enabled = !busy) { Text("Different person") }
+                        val datedFaces = data.sections[person.id].orEmpty()
+                        datedFaces.forEach { (month, faces) ->
+                            if (zoomMode == 0) item(key = "people-month:$month", span = { GridItemSpan(maxLineSpan) }, contentType = "month-header") {
+                                Text(month, Modifier.fillMaxWidth().padding(start = 4.dp, top = 8.dp, bottom = 4.dp),
+                                    style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                            }
+                            items(faces, key = { it.id }, contentType = { "person-photo" }) { face ->
+                                val photo = byKey.getValue(face.mediaKey)
+                                Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceContainerLow) {
+                                    Column {
+                                        PeopleImage(vm, photo, null, Modifier.fillMaxWidth().aspectRatio(1f).clickable { onPhoto(photo) })
+                                        TextButton(onClick = { vm.separateFace(face.id) }, enabled = !busy) { Text("Different person") }
+                                    }
                                 }
                             }
                         }
@@ -242,6 +253,27 @@ internal fun PeopleScreen(vm: VaultViewModel, library: List<GalleryItem>, onBack
     }, confirmButton = { TextButton(onClick = { merge = false }) { Text("Cancel") } })
 }
 
+/** Matching ticks invalidate only this button, leaving the photo grid's composition intact. */
+@Composable
+private fun PeopleProgressButton(vm: VaultViewModel, account: Long, chat: Long?, onClick: () -> Unit) {
+    val percentFlow = remember(vm, account, chat) {
+        vm.peopleMatchProgress.map { progress ->
+            progress.takeIf { it.account == account && it.chat == chat }?.let {
+                when {
+                    it.indexGroups > 0 && it.preparedGroups < it.indexGroups -> PhotoBrowsePolicy.percent(it.preparedGroups, it.indexGroups)
+                    it.windowGroups > 0 -> PhotoBrowsePolicy.percent(it.scoredGroups, it.windowGroups)
+                    else -> PhotoBrowsePolicy.percent(it.checkedGroups, it.totalGroups)
+                }
+            }
+        }.distinctUntilChanged()
+    }
+    val percent by percentFlow.collectAsStateWithLifecycle(initialValue = null)
+    TextButton(onClick = onClick) {
+        Icon(Icons.Default.Info, "People analysis progress", Modifier.size(20.dp))
+        percent?.let { Text(" $it%", style = MaterialTheme.typography.labelSmall) }
+    }
+}
+
 @Composable
 internal fun PeopleImage(vm: VaultViewModel, photo: GalleryItem?, face: FaceSampleEntity?, modifier: Modifier) {
     val flow = remember(photo?.cloud?.key) { photo?.cloud?.let { vm.thumbnailState(it.key) } }
@@ -251,13 +283,14 @@ internal fun PeopleImage(vm: VaultViewModel, photo: GalleryItem?, face: FaceSamp
     }
     val cover = coverFlow?.collectAsStateWithLifecycle(initialValue = null)?.value
     val context = LocalContext.current
-    val model = remember(cover, photo?.deviceUri, state?.path, face?.id) {
+    val thumbnail = galleryThumbnailModel(photo, photo?.deviceUri ?: state?.path)
+    val model = remember(cover, thumbnail, photo?.deviceUri, state?.path, face?.id) {
+        if (face == null) return@remember thumbnail
         ImageRequest.Builder(context).data(cover ?: photo?.deviceUri ?: state?.path).apply {
-            if (cover != null && face != null) {
+            if (cover != null) {
                 memoryCacheKey("people-cover-v1:${face.accountId}:${face.chatId}:${face.id}:${cover.contentHashCode()}")
                 diskCachePolicy(CachePolicy.DISABLED)
             }
-            // The fallback is a whole image: preserve detail before the face transform is applied.
             size(512)
         }.build()
     }

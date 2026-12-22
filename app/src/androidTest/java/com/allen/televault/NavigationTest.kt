@@ -1,6 +1,7 @@
 package com.allen.televault
 
 import androidx.compose.ui.test.*
+import androidx.activity.compose.setContent
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.runtime.*
 import androidx.compose.ui.platform.testTag
@@ -23,19 +24,23 @@ import org.junit.Test
 
 class NavigationTest {
     @get:Rule val compose = createAndroidComposeRule<MainActivity>()
+    // MainActivity already owns a ComposeView. Replace that view's content for viewer fixtures.
+    private fun setScreen(content: @Composable () -> Unit) {
+        compose.runOnUiThread { compose.activity.setContent(content = content) }
+    }
     @Test fun primaryNavigationWorksWithoutTelegramCredentials() {
         compose.waitUntil(15_000) { compose.onAllNodesWithText("Skip").fetchSemanticsNodes().isNotEmpty() || compose.onAllNodesWithTag("hamburger_button").fetchSemanticsNodes().isNotEmpty() }
         if (compose.onAllNodesWithText("Skip").fetchSemanticsNodes().isNotEmpty()) compose.onNodeWithText("Skip").performClick()
         compose.waitUntil(15_000) { compose.onAllNodesWithTag("hamburger_button").fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithTag("hamburger_button").performClick()
         compose.onNodeWithTag("nav_photos").performClick()
-        compose.onNodeWithText("Search names, dates, or years").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Search photos").assertIsDisplayed()
         // Revisit the start tab after Settings has a saved back stack. It must not restore Settings.
         compose.onNodeWithTag("hamburger_button").performClick()
         compose.onNodeWithTag("nav_settings").performClick()
         compose.onNodeWithTag("hamburger_button").performClick()
         compose.onNodeWithTag("nav_photos").performClick()
-        compose.onNodeWithText("Search names, dates, or years").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Search photos").assertIsDisplayed()
         compose.onNodeWithTag("hamburger_button").performClick()
         compose.onNodeWithTag("nav_files").performClick()
         compose.waitUntil(5_000) { compose.onAllNodesWithText("A home for every file").fetchSemanticsNodes().isNotEmpty() }
@@ -54,7 +59,7 @@ class NavigationTest {
         val folder = ManagedFolderEntity("trips", 7, -100, null, "Trips", "trips", now, now)
         val image = CloudFileEntity("7:-100:1", "photo-1", 7, -100, 1, 4,
             "trip.jpg", "image/jpeg", 42, now, now, "ab".repeat(32), folder = "Trips", folderId = folder.id)
-        compose.setContent {
+        setScreen {
             var viewer by remember { mutableStateOf<CloudFileEntity?>(null) }
             Box {
                 DriveScreen(listOf(image), listOf(folder), null, AuthState(AuthStep.CLOSED), vm,
@@ -72,7 +77,7 @@ class NavigationTest {
     }
 
     @Test fun videoSurfaceIsAttachedWhilePreparationOverlayIsVisible() {
-        compose.setContent {
+        setScreen {
             VideoPlayerSurface(prepared = false, error = null) {
                 androidx.compose.ui.viewinterop.AndroidView(factory = { android.view.TextureView(it) },
                     modifier = androidx.compose.ui.Modifier.testTag("shared-video-player"))
@@ -86,7 +91,7 @@ class NavigationTest {
     }
 
     @Test fun preparedVideoRemovesPreparationOverlayAndKeepsPlayerSurface() {
-        compose.setContent {
+        setScreen {
             VideoPlayerSurface(prepared = true, error = null) {
                 androidx.compose.ui.viewinterop.AndroidView(factory = { android.view.TextureView(it) },
                     modifier = androidx.compose.ui.Modifier.testTag("shared-video-player"))
@@ -102,7 +107,7 @@ class NavigationTest {
         val vm = ViewModelProvider(compose.activity)[VaultViewModel::class.java]
         val video = GalleryItem("device-video", "clip.mp4", "content://test/video/1", 1,
             isVideo = true, status = "On device", deviceUri = "content://test/video/1")
-        compose.setContent { PhotoViewer(listOf(video), 0, vm, {}, {}, {}) }
+        setScreen { PhotoViewer(listOf(video), 0, vm, {}, {}, {}) }
 
         compose.onNodeWithTag("shared-video-player").assertExists()
     }
@@ -112,7 +117,7 @@ class NavigationTest {
         val originals = (0..7).map { index -> GalleryItem("refresh-$index", "photo-$index.jpg", "content://fixture/$index", 1,
             isVideo = false, status = "On device", deviceUri = "content://fixture/$index") }
         var library by mutableStateOf(originals)
-        compose.setContent { PhotoViewer(library, 7, vm, {}, {}, {}) }
+        setScreen { PhotoViewer(library, 7, vm, {}, {}, {}) }
         compose.waitForIdle()
         compose.runOnIdle { library = originals.take(5) }
         compose.waitForIdle()

@@ -1,5 +1,7 @@
 package com.allen.televault.core.navigation
 
+import com.allen.televault.core.common.pageEntrance
+import androidx.compose.animation.core.tween
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.BackHandler
@@ -82,12 +84,6 @@ fun TeleVaultApp(vm: VaultViewModel, prefs: Preferences) {
     val route = entry?.destination?.route ?: "photos"
     val auth by vm.auth.collectAsStateWithLifecycle()
     val destination by vm.destination.collectAsStateWithLifecycle()
-    val indexedFiles by vm.files.collectAsStateWithLifecycle()
-    val folderIndex by vm.folders.collectAsStateWithLifecycle()
-    val managedFolders = remember(folderIndex, auth.accountId, destination?.id) {
-        folderIndex.filter { it.accountId == auth.accountId && it.chatId == destination?.id }
-    }
-    val files = remember(indexedFiles, auth.accountId, destination?.id) { indexedFiles.filter { it.accountId == auth.accountId && it.chatId == destination?.id } }
     val busy by vm.busy.collectAsStateWithLifecycle()
     val message by vm.message.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
@@ -213,13 +209,18 @@ fun TeleVaultApp(vm: VaultViewModel, prefs: Preferences) {
         ) { insets ->
             Column(Modifier.fillMaxSize().padding(insets).imePadding()) {
                 if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-                NavHost(nav, startDestination = "photos", modifier = Modifier.weight(1f)) {
+                NavHost(nav, startDestination = "photos", modifier = Modifier.weight(1f).pageEntrance(route),
+                    enterTransition = { fadeIn(tween(160)) },
+                    exitTransition = { fadeOut(tween(90)) },
+                    popEnterTransition = { fadeIn(tween(160)) },
+                    popExitTransition = { fadeOut(tween(90)) },
+                ) {
                     composable("photos") { PhotosScreen(vm, auth, onConnect = { settings() }, onCloudFile = { detail = it }, selectionModeRequested = requestPhotosSelectionMode, onSelectionModeHandled = { requestPhotosSelectionMode = false }, freeUpWorkflowRequested = requestFreeUpWorkflow, onFreeUpWorkflowHandled = { requestFreeUpWorkflow = false }, onAddPhotos = {
                         if (uploadAllowed()) picker.launch(androidx.activity.result.PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
                     }) }
                     composable("files") {
                         key(auth.accountId, destination?.id) {
-                            DriveScreen(files, managedFolders, destination, auth, vm, onConnect = { settings() }, onFile = { file -> onDriveFileSelected(file, showMedia = { detail = null; driveViewerFile = it }, showDetails = ::openDocument) }, onDetails = { detail = it })
+                            FilesRoute(vm, destination, auth, onConnect = { settings() }, onFile = { file -> onDriveFileSelected(file, showMedia = { detail = null; driveViewerFile = it }, showDetails = ::openDocument) }, onDetails = { detail = it })
                         }
                     }
                     composable("backup") {
@@ -247,26 +248,53 @@ fun TeleVaultApp(vm: VaultViewModel, prefs: Preferences) {
             title = { Text("Opening document") }, text = { Row(verticalAlignment = Alignment.CenterVertically) {
                 CircularProgressIndicator(Modifier.size(24.dp)); Spacer(Modifier.width(12.dp)); Text("Preparing ${openingDocument?.name.orEmpty()}")
             } }, confirmButton = { TextButton(onClick = { documentJob?.cancel() }) { Text("Cancel") } })
-        detail?.let { file ->
+        CloudFileOverlays(vm, auth.accountId, destination?.id, detail, driveViewerFile, busy,
+            onCloseDetails = { detail = null }, onCloseViewer = { driveViewerFile = null },
+            onDownload = { selected -> driveViewerFile = null; detail = selected },
+            onExport = { selected -> saving = selected; export.launch(selected.name); detail = null })
+        AccountPanelOverlay(visible = showAccountPanel, onDismiss = { showAccountPanel = false }, vm = vm, onNavigateToPhotosAndSelect = { showAccountPanel = false; navigateDrawer("photos"); requestFreeUpWorkflow = true; requestPhotosSelectionMode = false }, onNavigateToBackupSettings = { showAccountPanel = false; navigateDrawer("backup") })
+    }
+}
+
+/** Catalog updates belong to Files and open overlays, not the entire navigation host. */
+@Composable
+private fun FilesRoute(vm: VaultViewModel, destination: Destination?, auth: AuthState,
+    onConnect: () -> Unit, onFile: (CloudFileEntity) -> Unit, onDetails: (CloudFileEntity) -> Unit) {
+    val snapshot by vm.filesSnapshot.collectAsStateWithLifecycle()
+    val folderIndex by vm.folders.collectAsStateWithLifecycle()
+    val files = if (snapshot.loadedFor(auth.accountId, destination?.id ?: 0L)) snapshot.items else emptyList()
+    val folders = remember(folderIndex, auth.accountId, destination?.id) {
+        folderIndex.filter { it.accountId == auth.accountId && it.chatId == destination?.id }
+    }
+    DriveScreen(files, folders, destination, auth, vm, onConnect, onFile, onDetails)
+}
+
+@Composable
+private fun CloudFileOverlays(vm: VaultViewModel, account: Long, chat: Long?, detail: CloudFileEntity?,
+    viewer: CloudFileEntity?, busy: Boolean, onCloseDetails: () -> Unit, onCloseViewer: () -> Unit,
+    onDownload: (CloudFileEntity) -> Unit, onExport: (CloudFileEntity) -> Unit) {
+    if (detail == null && viewer == null) return
+    val snapshot by vm.filesSnapshot.collectAsStateWithLifecycle()
+    val files = if (snapshot.loadedFor(account, chat ?: 0L)) snapshot.items else emptyList()
+    detail?.takeIf { it.accountId == account && it.chatId == chat }?.let { file ->
             val current = files.firstOrNull { it.key == file.key } ?: file
             var showVerification by remember(file.key) { mutableStateOf(false) }
-            AlertDialog(onDismissRequest = { detail = null }, icon = { Icon(fileIcon(current.mimeType), null) }, title = { Text(current.name, maxLines = 3, overflow = TextOverflow.Ellipsis) }, text = { Column(Modifier.verticalScroll(com.allen.televault.core.common.rememberTrackedScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            AlertDialog(onDismissRequest = onCloseDetails, icon = { Icon(fileIcon(current.mimeType), null) }, title = { Text(current.name, maxLines = 3, overflow = TextOverflow.Ellipsis) }, text = { Column(Modifier.verticalScroll(com.allen.televault.core.common.rememberTrackedScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text("${humanSize(current.size)} \u00b7 ${current.mimeType}")
                 Text("Stored ${date(current.uploadedAt)}", style = MaterialTheme.typography.bodySmall)
                 Text(if (current.folder.isBlank()) "My Drive" else current.folder, style = MaterialTheme.typography.bodySmall)
                 Button(onClick = { vm.download(current) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Icon(Icons.Default.Download, null); Spacer(Modifier.width(8.dp)); Text("Download") }
                 if (current.localPath != null) OutlinedButton(onClick = { vm.open(current) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Icon(Icons.AutoMirrored.Filled.OpenInNew, null); Spacer(Modifier.width(8.dp)); Text("Open") }
-                if (current.localPath != null) OutlinedButton(onClick = { saving = current; export.launch(current.name); detail = null }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Save a copy\u2026") }
+                if (current.localPath != null) OutlinedButton(onClick = { onExport(current) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Save a copy\u2026") }
                 TextButton(onClick = { showVerification = !showVerification }) { Text(if (showVerification) "Hide verification details" else "Verification details") }
                 if (showVerification) {
                     Text("Downloads are checked against the original size and SHA-256 before opening or sharing.", style = MaterialTheme.typography.bodySmall)
                     Text("Message ${current.messageId}\nSHA-256\n${current.sha256 ?: "Unavailable"}", style = MaterialTheme.typography.labelSmall)
                 }
-            } }, confirmButton = { TextButton(onClick = { detail = null }) { Text("Done") } })
+            } }, confirmButton = { TextButton(onClick = onCloseDetails) { Text("Done") } })
         }
-        DriveMediaViewerLayer(driveViewerFile, files, vm, onDismiss = { driveViewerFile = null }, onDownload = { selected -> driveViewerFile = null; detail = selected })
-        AccountPanelOverlay(visible = showAccountPanel, onDismiss = { showAccountPanel = false }, vm = vm, onNavigateToPhotosAndSelect = { showAccountPanel = false; navigateDrawer("photos"); requestFreeUpWorkflow = true; requestPhotosSelectionMode = false }, onNavigateToBackupSettings = { showAccountPanel = false; navigateDrawer("backup") })
-    }
+    DriveMediaViewerLayer(viewer?.takeIf { it.accountId == account && it.chatId == chat }, files, vm,
+        onDismiss = onCloseViewer, onDownload = onDownload)
 }
 
 @Composable

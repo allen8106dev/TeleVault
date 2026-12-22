@@ -21,6 +21,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
 import com.allen.televault.core.common.TrackScrolling
+import com.allen.televault.feature.collections.ThumbnailWindowEffect
 import com.allen.televault.feature.home.VaultViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -67,7 +68,7 @@ internal fun GalleryPreview(item: GalleryItem, vm: VaultViewModel, modifier: Mod
     val thumbnail = flow?.collectAsStateWithLifecycle()?.value
     Box(modifier.background(MaterialTheme.colorScheme.surfaceContainerHigh).clickable(onClick = onClick), contentAlignment = Alignment.Center) {
         Icon(if (item.isVideo) Icons.Default.Videocam else Icons.Default.Image, null)
-        AsyncImage(item.deviceUri ?: thumbnail?.path ?: item.uri, item.name, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+        AsyncImage(galleryThumbnailModel(item, item.deviceUri ?: thumbnail?.path ?: item.uri), item.name, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
         if (item.isVideo) Icon(Icons.Default.PlayArrow, "Video", Modifier.align(Alignment.BottomStart).padding(4.dp), tint = androidx.compose.ui.graphics.Color.White)
     }
 }
@@ -78,14 +79,7 @@ internal fun MediaBrowseGrid(title: String, items: List<GalleryItem>, vm: VaultV
     BackHandler(onBack = onBack)
     val state = rememberLazyGridState()
     TrackScrolling(state)
-    LaunchedEffect(items, state) {
-        snapshotFlow { state.layoutInfo.visibleItemsInfo.mapNotNull { it.key as? String }.toSet() }
-            .distinctUntilChanged().collect { keys ->
-                val files = items.filter { it.key in keys && it.deviceUri == null }.mapNotNull { it.cloud }
-                vm.thumbnailWindow("browse-grid", files, keys)
-            }
-    }
-    DisposableEffect(Unit) { onDispose { vm.thumbnailWindow("browse-grid", emptyList()) } }
+    ThumbnailWindowEffect("browse-grid", items, state, vm)
     Column(modifier.fillMaxSize()) {
         if (showHeader) Row(verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
@@ -95,7 +89,7 @@ internal fun MediaBrowseGrid(title: String, items: List<GalleryItem>, vm: VaultV
         if (items.isEmpty()) Text("No media here yet", Modifier.padding(24.dp))
         LazyVerticalGrid(GridCells.Fixed(3), state = state, contentPadding = PaddingValues(bottom = 100.dp),
             horizontalArrangement = Arrangement.spacedBy(3.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            items(items, key = { it.key }) { item -> GalleryPreview(item, vm, Modifier.aspectRatio(1f)) { onPhoto(item) } }
+            items(items, key = { it.key }, contentType = { "media" }) { item -> GalleryPreview(item, vm, Modifier.aspectRatio(1f)) { onPhoto(item) } }
         }
     }
 }
@@ -107,9 +101,13 @@ internal fun PhotoSearchScreen(vm: VaultViewModel, library: List<GalleryItem>, c
     var filter by rememberSaveable(category) { mutableStateOf(category) }
     val starred by vm.starredFiles.collectAsStateWithLifecycle()
     val device by vm.devicePhotos.collectAsStateWithLifecycle()
-    val albums = remember(device) { device.associate { it.uri to it.album } }
+    // A large MediaStore index must not be walked on the UI thread when Search opens.
+    val albums by produceState(emptyMap<String, String>(), device) {
+        value = withContext(Dispatchers.Default) { device.associate { it.uri to it.album } }
+    }
     val people = rememberPeoplePresentation(vm, library)
     val matches by produceState(emptyList<GalleryItem>(), library, query, filter, starred, albums, people) {
+        if (query.isNotBlank()) kotlinx.coroutines.delay(150)
         value = withContext(Dispatchers.Default) {
             val namedKeys = if (query.isBlank()) emptySet() else people.groups.filter { it.name.isNotBlank() && it.name.contains(query.trim(), true) }
                 .flatMap { people.photos[it.id].orEmpty() }.mapTo(hashSetOf()) { it.mediaKey }

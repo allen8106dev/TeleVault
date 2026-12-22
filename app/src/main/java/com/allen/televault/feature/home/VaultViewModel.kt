@@ -31,12 +31,11 @@ import javax.inject.Inject
 class VaultViewModel @Inject constructor(val repository: VaultRepository, private val preferences: VaultPreferences, private val media: DeviceMediaRepository,
     private val backup: BackupRepository, private val collections: CollectionsRepository, private val savedStateHandle: SavedStateHandle,
     private val telegramApiCredentials: TelegramApiCredentialsStore, private val peopleRepository: PeopleRepository, private val peopleAutomation: com.allen.televault.data.people.PeopleAutomation) : ViewModel() {
-    val people = combine(repository.provider.auth, repository.destination) { account, chat -> account.accountId to (chat?.id ?: 0L) }
-        .distinctUntilChanged().flatMapLatest { (account, chat) -> peopleRepository.observe(account, chat).onStart { emit(PeopleSnapshot(account, chat)) } }
+    private val selectedStorage = com.allen.televault.core.common.storageScope(repository.provider.auth, repository.destination)
+    val people = selectedStorage.flatMapLatest { (account, chat) -> peopleRepository.observe(account, chat).onStart { emit(PeopleSnapshot(account, chat)) } }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), PeopleSnapshot())
     val peopleProgress = peopleRepository.progress.asStateFlow()
-    val peopleScanStats = combine(repository.provider.auth, repository.destination) { account, chat -> account.accountId to (chat?.id ?: 0L) }
-        .distinctUntilChanged().flatMapLatest { (account, chat) -> peopleRepository.scanStats(account, chat).onStart { emit(com.allen.televault.data.people.PeopleScanStats()) } }
+    val peopleScanStats = selectedStorage.flatMapLatest { (account, chat) -> peopleRepository.scanStats(account, chat).onStart { emit(com.allen.televault.data.people.PeopleScanStats()) } }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), com.allen.televault.data.people.PeopleScanStats())
     val peopleReview = MutableStateFlow<com.allen.televault.data.people.PeopleReview?>(null)
     val peopleReviewLoading = MutableStateFlow(false)
@@ -81,6 +80,16 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
             peopleRepository.answerReview(pair.first.accountId, pair.first.chatId, pair, same)
             if (peopleReviewOpen) reviewPeople(reviewVisible)
             peopleAutomation.requestGrouping(pair.first.accountId, pair.first.chatId)
+        }
+    }
+    fun skipPeopleReview() {
+        val pair = peopleReview.value ?: return
+        reviewJob?.cancel()
+        peopleReview.value = null
+        action {
+            check(auth.value.accountId == pair.first.accountId && destination.value?.id == pair.first.chatId)
+            peopleRepository.skipReview(pair.first.accountId, pair.first.chatId, pair)
+            if (peopleReviewOpen) reviewPeople(reviewVisible)
         }
     }
     fun deferPeopleReview() {
@@ -130,21 +139,15 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
     val accountInfo = repository.provider.accountInfo
     val prefs = preferences.values.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
     val destination = repository.destination.asStateFlow()
-    val starredFiles = combine(auth, destination) { account, chat -> account.accountId to (chat?.id ?: 0L) }
-        .flatMapLatest { (account, chat) -> repository.starredFiles(account, chat).onStart { emit(emptySet()) } }
+    val starredFiles = selectedStorage.flatMapLatest { (account, chat) -> repository.starredFiles(account, chat).onStart { emit(emptySet()) } }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptySet())
     fun starFile(file: CloudFileEntity, starred: Boolean) = action { repository.starFile(file, starred) }
-    val storageStats = combine(auth, destination) { a, d -> a.accountId to (d?.id ?: 0L) }.flatMapLatest { (account, chat) -> repository.storageStats(account, chat) }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), CloudStorageStats(0, 0L))
-    val filesSnapshot = combine(auth, destination) { account, destination -> account.accountId to (destination?.id ?: 0) }
-        .flatMapLatest { (account, chat) ->
-            repository.files(account, chat).map { FilesSnapshot(loaded = true, items = it, accountId = account, chatId = chat) }
-                .onStart { emit(FilesSnapshot(accountId = account, chatId = chat)) }
-        }
+    val storageStats = selectedStorage.flatMapLatest { (account, chat) -> repository.storageStats(account, chat) }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), CloudStorageStats(0, 0L))
+    val filesSnapshot = scopedFileSnapshots(selectedStorage, repository::files)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), FilesSnapshot())
     val files = filesSnapshot.map { it.items }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
-    val folders = combine(auth, destination) { account, destination -> account.accountId to (destination?.id ?: 0) }
-        .flatMapLatest { (account, chat) -> repository.folders(account, chat) }
+    val folders = selectedStorage.flatMapLatest { (account, chat) -> repository.folders(account, chat) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
     val transfers = auth.map { it.accountId }.distinctUntilChanged().flatMapLatest { repository.transfers(it) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
@@ -204,6 +207,7 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
         repository.galleryTransfers(account, chat, uris)
     }.map(GalleryTransferSnapshot::forGalleryBadges)
         .distinctUntilChanged()
+        .flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
     val busy = MutableStateFlow(false)
     val message = MutableStateFlow<String?>(null)
@@ -274,8 +278,7 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
                 if (account == 0L) return@collectLatest
                 while (currentCoroutineContext().isActive) {
                     try {
-                        val released = repository.cleanupCompletedUploadStages(account)
-                        if (released > 0L) message.value = "Removed ${humanSize(released)} of temporary copies from completed uploads. Cloud files and device originals were kept."
+                        repository.cleanupCompletedUploadStages(account)
                     }
                     catch (cancelled: CancellationException) { throw cancelled }
                     catch (_: Exception) { /* Keep transfer state intact if storage cleanup fails. */ }
@@ -290,8 +293,7 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
                     if (account == 0L || chat == null || chat == 0L || auth.value.step != AuthStep.READY) return@collectLatest
                     while (currentCoroutineContext().isActive) {
                         try {
-                            val released = repository.trimTelegramMediaCache(account, chat)
-                            if (released > 0L) message.value = "Cleared ${humanSize(released)} of Telegram's local cache. Cloud files and device downloads were kept."
+                            if (viewing.value.key.isEmpty()) repository.trimTelegramMediaCache(account, chat)
                         }
                         catch (cancelled: CancellationException) { throw cancelled }
                         catch (_: Exception) { /* Cleanup is best effort; it must not interrupt Telegram or transfers. */ }
@@ -300,7 +302,6 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
                 }
         }
         loadDevicePhotos()
-        refreshCache()
     }
     fun action(success: String? = null, block: suspend () -> Unit) {
         if (busy.value) { message.value = "Another operation is in progress. Please wait for it to finish."; return }
@@ -444,21 +445,18 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
     fun wifi(value: Boolean) = action { preferences.wifi(value) }
     fun charging(value: Boolean) = action { preferences.charging(value) }
     fun refreshCache() { viewModelScope.launch {
-        repository.trimCache()
         cacheBytes.value = repository.cacheBytes()
     } }
     fun thumbnailWindow(files: List<CloudFileEntity>, visibleKeys: Set<String> = emptySet()) = photosThumbnails.window(files, visibleKeys)
     fun thumbnailWindow(consumer: String, files: List<CloudFileEntity>, visibleKeys: Set<String> = emptySet()) = photosThumbnails.window(consumer, files, visibleKeys)
     fun retryThumbnail(file: CloudFileEntity) = photosThumbnails.retry(file)
-    fun clearCache() = action("Preview cache cleared.") {
+    fun clearCache() = action {
         photosThumbnails.cancelAndReset()
         repository.clearCache()
         cacheBytes.value = repository.cacheBytes()
     }
-    fun releaseTelegramMediaCache() = action {
-        val released = repository.releaseTelegramMediaCache()
-        message.value = if (released > 0L) "Released ${humanSize(released)} of local Telegram copies. Cloud files and device downloads were kept."
-        else "No local Telegram copies could be released. Cloud files and device downloads were kept."
+    fun releaseTelegramMediaCache() = action("Telegram cache check finished.") {
+        repository.releaseTelegramMediaCache()
     }
     fun loadDevicePhotos() {
         // Activity resume and the permission callback can arrive together. Keep one MediaStore
@@ -555,16 +553,18 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
                 val account = auth.value.accountId
                 val chat = destination.value?.id ?: 0L
                 check(account != 0L && chat != 0L && auth.value.step == AuthStep.READY) { "Connect Telegram and select your storage destination first." }
-                val photos = if (selectedItems != null) selectedItems.distinctBy { it.uri }
+                val photos = if (selectedItems != null) withContext(Dispatchers.Default) { selectedItems.distinctBy { it.uri } }
                     else mutableListOf<DevicePhoto>().also { all -> media.scan(videos = true) { page -> all.addAll(page) } }
                 if (Build.VERSION.SDK_INT < 30) {
                     freeSpace.value = FreeSpaceState(scanId = scanId, scanned = photos.size, total = photos.size, skipped = photos.size,
                         result = "Analysis complete. Android 10 and earlier do not support this feature's scoped deletion flow; no items are eligible for removal.")
                     return@launch
                 }
-                val cloudFiles = cloudSnapshot.filter { it.accountId == account && it.chatId == chat &&
-                    (it.mimeType.startsWith("image/") || it.mimeType.startsWith("video/")) }
-                val cloudFilesByShape = cloudFiles.groupBy { it.size to it.mimeType }
+                val cloudFilesByShape = withContext(Dispatchers.Default) {
+                    cloudSnapshot.filter { it.accountId == account && it.chatId == chat &&
+                        (it.mimeType.startsWith("image/") || it.mimeType.startsWith("video/")) }
+                        .groupBy { it.size to it.mimeType }
+                }
                 val eligible = mutableListOf<FreeSpaceItem>()
                 val reasons = linkedMapOf<FreeUpSpacePolicy.SkipReason, Int>()
                 var processed = 0

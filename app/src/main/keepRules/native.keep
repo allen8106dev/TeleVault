@@ -1,0 +1,6 @@
+# TDLib's verified JNI binding is resolved by its Java binary name.
+-keep class org.drinkless.tdlib.JsonClient { *; }
+
+# ONNX Runtime requires this rule for its JNI/reflection bridge in optimized Android builds.
+# https://onnxruntime.ai/docs/build/android.html#note-proguard-rules-for-r8-minimization-android-app-builds-to-work
+-keep class ai.onnxruntime.** { *; }

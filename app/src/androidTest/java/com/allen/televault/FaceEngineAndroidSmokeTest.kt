@@ -12,10 +12,11 @@ import org.junit.Test
 import java.io.File
 import java.security.MessageDigest
 import java.util.UUID
+import kotlinx.coroutines.runBlocking
 
 /** Uses upstream test fixtures only, never the user's photos or Telegram account. */
 class FaceEngineAndroidSmokeTest {
-    @Test fun actualAndroidRuntimeDetectsAndRecognizesTheSampleAcrossScale() {
+    @Test fun actualAndroidRuntimeDetectsAndRecognizesTheSampleAcrossScale() = runBlocking {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.context
         assumeTrue("Use -PisolatedDeviceTests=true after fetching verified fixtures.",
@@ -38,7 +39,7 @@ class FaceEngineAndroidSmokeTest {
             val smaller = Bitmap.createScaledBitmap(original, original.width / 2, original.height / 2, true)
             try {
                 FaceEngine(models[0], models[1]).use { engine ->
-                    fun features(bitmap: Bitmap) = IntArray(bitmap.width * bitmap.height).let { pixels ->
+                    suspend fun features(bitmap: Bitmap) = IntArray(bitmap.width * bitmap.height).let { pixels ->
                         bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
                         engine.features(pixels, bitmap.width, bitmap.height)
                     }

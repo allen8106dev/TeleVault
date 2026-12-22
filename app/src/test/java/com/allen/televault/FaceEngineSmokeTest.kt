@@ -9,9 +9,10 @@ import org.junit.Test
 import java.io.File
 import java.security.MessageDigest
 import javax.imageio.ImageIO
+import kotlinx.coroutines.runBlocking
 
 class FaceEngineSmokeTest {
-    @Test fun pinnedModelsDetectAndRecognizeTheSameFaceAcrossImageScale() {
+    @Test fun pinnedModelsDetectAndRecognizeTheSameFaceAcrossImageScale() = runBlocking {
         val directory = listOf(File("build/face-models"), File("app/build/face-models")).firstOrNull { File(it,"sample.jpg").isFile }
         assumeTrue("Run python tools/fetch_face_test_models.py for the real inference smoke test.", directory != null)
         val folder = requireNotNull(directory)

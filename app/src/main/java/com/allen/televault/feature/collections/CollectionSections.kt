@@ -21,8 +21,33 @@ import com.allen.televault.feature.home.VaultViewModel
 import com.allen.televault.feature.photos.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import com.allen.televault.core.common.viewport
 
 internal data class DeviceAlbum(val name: String, val items: List<GalleryItem>)
+
+private class LibraryIndexScope(val account: Long, val destination: Long?, val library: List<GalleryItem>) {
+    override fun equals(other: Any?): Boolean = other is LibraryIndexScope && account == other.account &&
+        destination == other.destination && library === other.library
+    override fun hashCode(): Int = 31 * (31 * account.hashCode() + destination.hashCode()) + System.identityHashCode(library)
+}
+
+private data class LibraryIndex(val scope: LibraryIndexScope, val items: Map<String, GalleryItem>)
+
+@Composable
+private fun rememberLibraryIndex(vm: VaultViewModel, library: List<GalleryItem>): Map<String, GalleryItem> {
+    val auth by vm.auth.collectAsStateWithLifecycle()
+    val destination by vm.destination.collectAsStateWithLifecycle()
+    val scope = LibraryIndexScope(auth.accountId, destination?.id, library)
+    val index by produceState<LibraryIndex?>(null, scope) {
+        val items = withContext(Dispatchers.Default) {
+            library.asSequence().filter { item -> item.cloud?.let {
+                it.accountId == scope.account && it.chatId == scope.destination
+            } ?: true }.associateBy { it.key }
+        }
+        value = LibraryIndex(scope, items)
+    }
+    return index?.takeIf { it.scope == scope }?.items.orEmpty()
+}
 
 @Composable
 internal fun rememberDeviceAlbums(vm: VaultViewModel, library: List<GalleryItem>): List<DeviceAlbum> {
@@ -82,13 +107,13 @@ private fun <T> PreviewSection(title: String, values: List<T>, onViewAll: () -> 
 
 @Composable
 internal fun CollectionsHomeView(albums: List<AlbumWithCount>, binnedCount: Int, galleryItems: List<GalleryItem>, vm: VaultViewModel,
+    folders: List<DeviceAlbum>,
     onSelectCategory: (String) -> Unit, onOpenBin: () -> Unit, onOpenAlbum: (String) -> Unit,
     onCreateAlbum: () -> Unit, onRenameAlbum: (AlbumWithCount) -> Unit, onDeleteAlbum: (AlbumWithCount) -> Unit,
     onBackToPhotos: () -> Unit, onOpenDeviceAlbum: (String) -> Unit, onAllDeviceAlbums: () -> Unit,
     onAllAlbums: () -> Unit, onOpenPeople: (String?) -> Unit, modifier: Modifier = Modifier) {
-    val folders = rememberDeviceAlbums(vm, galleryItems)
-    val covers = remember(albums, galleryItems, folders) {
-        val byKey = galleryItems.associateBy { it.key }
+    val byKey = rememberLibraryIndex(vm, galleryItems)
+    val covers = remember(albums, byKey, folders) {
         (albums.mapNotNull { it.album.coverMediaKey?.let(byKey::get) } + folders.mapNotNull { it.items.firstOrNull() })
             .mapNotNull { it.cloud }.distinctBy { it.key }.take(20)
     }
@@ -118,7 +143,7 @@ internal fun CollectionsHomeView(albums: List<AlbumWithCount>, binnedCount: Int,
             Text("Video, Wi-Fi, charging and pause settings follow Backup. Only accessible media is shown.", Modifier.padding(top = 8.dp), style = MaterialTheme.typography.bodySmall)
         } }
         item { PreviewSection("Albums", albums, onAllAlbums, onCreateAlbum) { album ->
-            AlbumCard(album, galleryItems.firstOrNull { it.key == album.album.coverMediaKey }, vm,
+            AlbumCard(album, album.album.coverMediaKey?.let(byKey::get), vm,
                 onClick = { onOpenAlbum(album.album.id) }, onRename = { onRenameAlbum(album) }, onDelete = { onDeleteAlbum(album) })
         } }
         item { Column {
@@ -141,11 +166,17 @@ internal fun AllDeviceAlbumsView(folders: List<DeviceAlbum>, vm: VaultViewModel,
         }
         val state = rememberLazyGridState()
         com.allen.televault.core.common.TrackScrolling(state)
-        val visible by remember { derivedStateOf { state.layoutInfo.visibleItemsInfo.mapNotNull { it.key as? String }.toSet() } }
-        val covers = remember(folders, visible) { folders.filter { visible.isEmpty() || it.name in visible }.take(12)
-            .mapNotNull { it.items.firstOrNull()?.cloud } }
-        DisposableEffect(covers) {
-            vm.thumbnailWindow("device-album-covers", covers, covers.mapTo(hashSetOf()) { it.key })
+        LaunchedEffect(folders, state) {
+            snapshotFlow { state.viewport() }.collect {
+                val visible = state.layoutInfo.visibleItemsInfo
+                val shown = if (visible.isEmpty()) folders.take(12) else visible.take(12).mapNotNull { info ->
+                    folders.getOrNull(info.index)?.takeIf { it.name == info.key }
+                }
+                val covers = shown.mapNotNull { it.items.firstOrNull()?.takeIf { it.deviceUri == null }?.cloud }
+                vm.thumbnailWindow("device-album-covers", covers, covers.mapTo(hashSetOf()) { it.key })
+            }
+        }
+        DisposableEffect(Unit) {
             onDispose { vm.thumbnailWindow("device-album-covers", emptyList()) }
         }
         LazyVerticalGrid(GridCells.Adaptive(142.dp), state = state, contentPadding = PaddingValues(16.dp),
@@ -161,12 +192,18 @@ internal fun AllAlbumsView(albums: List<AlbumWithCount>, library: List<GalleryIt
     modifier: Modifier = Modifier) {
     val state = rememberLazyGridState()
     com.allen.televault.core.common.TrackScrolling(state)
-    val byKey = remember(library) { library.associateBy { it.key } }
-    val visible by remember { derivedStateOf { state.layoutInfo.visibleItemsInfo.mapNotNull { it.key as? String }.toSet() } }
-    val covers = remember(albums, byKey, visible) { albums.filter { visible.isEmpty() || it.album.id in visible }.take(12)
-        .mapNotNull { it.album.coverMediaKey?.let(byKey::get)?.cloud } }
-    DisposableEffect(covers) {
-        vm.thumbnailWindow("all-album-covers", covers, covers.mapTo(hashSetOf()) { it.key })
+    val byKey = rememberLibraryIndex(vm, library)
+    LaunchedEffect(albums, byKey, state) {
+        snapshotFlow { state.viewport() }.collect {
+            val visible = state.layoutInfo.visibleItemsInfo
+            val shown = if (visible.isEmpty()) albums.take(12) else visible.take(12).mapNotNull { info ->
+                albums.getOrNull(info.index)?.takeIf { it.album.id == info.key }
+            }
+            val covers = shown.mapNotNull { it.album.coverMediaKey?.let(byKey::get)?.takeIf { it.deviceUri == null }?.cloud }
+            vm.thumbnailWindow("all-album-covers", covers, covers.mapTo(hashSetOf()) { it.key })
+        }
+    }
+    DisposableEffect(Unit) {
         onDispose { vm.thumbnailWindow("all-album-covers", emptyList()) }
     }
     Column(modifier.fillMaxSize()) {

@@ -1,5 +1,6 @@
 package com.allen.televault.feature.collections
 
+import com.allen.televault.core.common.pageEntrance
 import android.app.Activity
 import androidx.compose.animation.*
 import androidx.compose.foundation.*
@@ -64,6 +65,7 @@ internal fun CollectionsScreen(
             else -> onBackToPhotos()
         }
     }
+    val pageModifier = modifier.pageEntrance(listOf(selectedCategory, showBin, selectedAlbumId, deviceAlbum, showAllDevice, showAllAlbums))
     if (selectedCategory != null) {
         val starred by vm.starredFiles.collectAsStateWithLifecycle()
         val photos by vm.devicePhotos.collectAsStateWithLifecycle()
@@ -77,13 +79,13 @@ internal fun CollectionsScreen(
             }
         }
         com.allen.televault.feature.photos.MediaBrowseGrid(selectedCategory.orEmpty(), matches, vm,
-            onBack = { selectedCategory = null }, onPhoto = onOpenViewer, modifier = modifier)
+            onBack = { selectedCategory = null }, onPhoto = onOpenViewer, modifier = pageModifier)
     } else if (showBin) {
         BinDetailView(
             items = binnedMedia,
             vm = vm,
             onBack = { showBin = false },
-            modifier = modifier,
+            modifier = pageModifier,
         )
     } else if (selectedAlbumWithCount != null) {
         val albumItemsFlow = remember(selectedAlbumWithCount.album.id) {
@@ -101,12 +103,12 @@ internal fun CollectionsScreen(
             onAddPhotos = { showAddPhotosForAlbum = selectedAlbumWithCount.album.id },
             onRename = { albumToRename = selectedAlbumWithCount.album },
             onDelete = { albumToDelete = selectedAlbumWithCount },
-            modifier = modifier,
+            modifier = pageModifier,
         )
     } else if (deviceAlbum != null) {
         val folder = deviceFolders.firstOrNull { it.name == deviceAlbum }
         com.allen.televault.feature.photos.MediaBrowseGrid(deviceAlbum.orEmpty(), folder?.items.orEmpty(), vm,
-            onBack = { deviceAlbum = null }, onPhoto = onOpenViewer, modifier = modifier) {
+            onBack = { deviceAlbum = null }, onPhoto = onOpenViewer, modifier = pageModifier) {
             val prefs by vm.backupPrefs.collectAsStateWithLifecycle()
             val auth by vm.auth.collectAsStateWithLifecycle()
             val destination by vm.destination.collectAsStateWithLifecycle()
@@ -122,13 +124,14 @@ internal fun CollectionsScreen(
                 style = androidx.compose.material3.MaterialTheme.typography.bodySmall)
         }
     } else if (showAllDevice) {
-        AllDeviceAlbumsView(deviceFolders, vm, onOpen = { deviceAlbum = it }, onBack = { showAllDevice = false }, modifier)
+        AllDeviceAlbumsView(deviceFolders, vm, onOpen = { deviceAlbum = it }, onBack = { showAllDevice = false }, pageModifier)
     } else if (showAllAlbums) {
         AllAlbumsView(albums, galleryItems, vm, onBack = { showAllAlbums = false }, onCreate = { showCreateDialog = true },
-            onOpen = { selectedAlbumId = it }, onRename = { albumToRename = it.album }, onDelete = { albumToDelete = it }, modifier = modifier)
+            onOpen = { selectedAlbumId = it }, onRename = { albumToRename = it.album }, onDelete = { albumToDelete = it }, modifier = pageModifier)
     } else {
         CollectionsHomeView(
             albums = albums,
+            folders = deviceFolders,
             binnedCount = binnedCount,
             galleryItems = galleryItems,
             vm = vm,
@@ -143,7 +146,7 @@ internal fun CollectionsScreen(
             onAllDeviceAlbums = { showAllDevice = true },
             onAllAlbums = { showAllAlbums = true },
             onOpenPeople = onOpenPeople,
-            modifier = modifier,
+            modifier = pageModifier,
         )
     }
 

@@ -5,6 +5,18 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ViewerInteractionPolicyTest {
+    @Test fun pinchAnchorsTheSamePixelAsTheCentroidMoves() {
+        val first = ViewerInteractionPolicy.transform(ImageTransform(), 2f, 25f, 70f, 5f, -3f, 100f, 100f, 1f)
+        assertEquals(ImageTransform(2f, 30f, -23f), first)
+        val next = ViewerInteractionPolicy.transform(first, 1.5f, 30f, 67f, 0f, 0f, 100f, 100f, 1f)
+        assertEquals(ImageTransform(3f, 55f, -43f), next)
+        assertEquals(ImageTransform(), ViewerInteractionPolicy.transform(next, .1f, 30f, 67f, 2f, 2f, 100f, 100f, 1f))
+    }
+    @Test fun zoomLimitDoesNotDriftAndPointerLiftCannotIntroduceNaN() {
+        val atLimit = ImageTransform(5f, -10f, 50f)
+        assertEquals(atLimit, ViewerInteractionPolicy.transform(atLimit, 1.25f, 80f, 0f, 0f, 0f, 100f, 100f, 1f))
+        assertEquals(atLimit, ViewerInteractionPolicy.transform(atLimit, 1f, Float.NaN, Float.NaN, 0f, 0f, 100f, 100f, 1f))
+    }
     @Test fun doubleTapZoomsTowardTheTapAndSecondTapRestoresFit() {
         val next = ViewerInteractionPolicy.doubleTap(1f, 25f, 25f, 100f, 100f, 1f)
         assertEquals(2.5f, next.scale, 0f)

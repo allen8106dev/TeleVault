@@ -3,6 +3,8 @@ package com.allen.televault.core.common
 import androidx.compose.foundation.gestures.ScrollableState
 import androidx.compose.runtime.*
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
@@ -15,7 +17,10 @@ internal class InteractiveWorkBudget {
         if (active) owners.add(owner) else owners.remove(owner)
         busy.value = owners.isNotEmpty()
     }
-    suspend fun awaitIdle() { busy.first { !it } }
+    suspend fun awaitIdle() {
+        currentCoroutineContext().ensureActive()
+        if (busy.value) busy.first { !it }
+    }
     companion object { val shared = InteractiveWorkBudget() }
 }
 

@@ -1,6 +1,7 @@
 package com.allen.televault.feature.photos
 
-import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.Animatable
+import kotlinx.coroutines.launch
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.lazy.grid.LazyGridItemScope
@@ -51,10 +52,21 @@ internal fun Modifier.photoGridPinch(mode: Int, onModeChanged: (Int) -> Unit, en
 /** Keep the old visual tile size while the grid animates each tile into its new row. */
 @Composable
 internal fun LazyGridItemScope.photoTileTransition(columns: Int, aspect: Float): Modifier {
-    val animatedAspect by animateFloatAsState(aspect, tween(320), label = "Photo aspect ratio")
-    val animatedColumns by animateFloatAsState(columns.toFloat(), tween(320), label = "Photo tile size")
-    return Modifier.animateItem(placementSpec = tween(320)).graphicsLayer {
-        scaleX = columns / animatedColumns
-        scaleY = columns / animatedColumns
-    }.aspectRatio(animatedAspect)
+    var previousColumns by remember { mutableIntStateOf(columns) }
+    var previousAspect by remember { mutableFloatStateOf(aspect) }
+    // Ordinary scroll/reuse needs no animators, effects, layers or placement bookkeeping.
+    if (previousColumns == columns && previousAspect == aspect) return Modifier.aspectRatio(aspect)
+    val width = remember { Animatable(previousColumns.toFloat()) }
+    val ratio = remember { Animatable(previousAspect) }
+    LaunchedEffect(columns, aspect) {
+        kotlinx.coroutines.coroutineScope {
+            launch { width.animateTo(columns.toFloat(), tween(260)) }
+            launch { ratio.animateTo(aspect, tween(260)) }
+        }
+        previousColumns = columns
+        previousAspect = aspect
+    }
+    return Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null, placementSpec = tween(260))
+        .graphicsLayer { scaleX = columns / width.value; scaleY = scaleX }
+        .aspectRatio(ratio.value)
 }

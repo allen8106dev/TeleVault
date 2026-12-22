@@ -40,7 +40,28 @@ internal object PhotoEditRenderer {
         val crop = edits.crop.pixels(rotatedW, rotatedH)
         val out = Bitmap.createBitmap(crop[2] - crop[0], crop[3] - crop[1], Bitmap.Config.ARGB_8888)
         try {
-            val canvas = Canvas(out)
+            draw(Canvas(out), source, edits, out.width.toFloat(), out.height.toFloat(), paint(edits))
+            return out
+        } catch (error: Throwable) { out.recycle(); throw error }
+    }
+
+    fun paint(edits: MediaEdits) = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+        colorFilter = ColorMatrixColorFilter(ColorMatrix(edits.colorMatrix()))
+    }
+
+    /** The editor draws onto the existing display canvas. Export uses identical transforms. */
+    fun draw(canvas: Canvas, source: Bitmap, edits: MediaEdits, width: Float, height: Float, paint: Paint) {
+        val rotatedW = if (edits.turns % 2 == 0) source.width else source.height
+        val rotatedH = if (edits.turns % 2 == 0) source.height else source.width
+        val crop = edits.crop.pixels(rotatedW, rotatedH)
+        val w = (crop[2] - crop[0]).toFloat()
+        val h = (crop[3] - crop[1]).toFloat()
+        val scale = minOf(width / w, height / h)
+        val save = canvas.save()
+        try {
+            canvas.translate((width - w * scale) / 2, (height - h * scale) / 2)
+            canvas.scale(scale, scale)
+            canvas.clipRect(0f, 0f, w, h)
             canvas.translate(-crop[0].toFloat(), -crop[1].toFloat())
             if (edits.flip) { canvas.translate(rotatedW.toFloat(), 0f); canvas.scale(-1f, 1f) }
             when (edits.turns) {
@@ -48,10 +69,8 @@ internal object PhotoEditRenderer {
                 2 -> { canvas.translate(rotatedW.toFloat(), rotatedH.toFloat()); canvas.rotate(180f) }
                 3 -> { canvas.translate(0f, rotatedH.toFloat()); canvas.rotate(270f) }
             }
-            canvas.drawBitmap(source, 0f, 0f, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
-                colorFilter = ColorMatrixColorFilter(ColorMatrix(edits.colorMatrix()))
-            })
-            return out
-        } catch (error: Throwable) { out.recycle(); throw error }
+            // Explicit source/destination geometry also avoids density scaling on the UI canvas.
+            canvas.drawBitmap(source, null, Rect(0, 0, source.width, source.height), paint)
+        } finally { canvas.restoreToCount(save) }
     }
 }

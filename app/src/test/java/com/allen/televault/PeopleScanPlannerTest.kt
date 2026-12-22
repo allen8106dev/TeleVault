@@ -4,6 +4,8 @@ import com.allen.televault.data.people.*
 import com.allen.televault.domain.model.DevicePhoto
 import org.junit.Assert.*
 import org.junit.Test
+import com.allen.televault.domain.people.PeoplePolicy
+import kotlin.random.Random
 
 class PeopleScanPlannerTest {
     @Test fun yieldingToUploadsDoesNotSpinAnotherEmptyBatch() {
@@ -48,5 +50,25 @@ class PeopleScanPlannerTest {
         assertEquals(101, batch.pending)
         assertTrue(batch.more)
         assertEquals(24, batch.sources.size)
+    }
+
+    @Test fun boundedSelectionKeepsTheSamePriorityOrderAndPendingCounts() {
+        val random = Random(421)
+        repeat(30) {
+            val shuffled = (0..250).map(::photo).shuffled(random)
+            val sources = shuffled + shuffled.take(10)
+            val scans = shuffled.filter { random.nextBoolean() }.associate { source ->
+                source.key to if (random.nextBoolean()) source.signature else "old-signature"
+            }
+            val blocked = shuffled.filter { random.nextInt(5) == 0 }.map { it.key }.toSet()
+            val pending = sources.distinctBy { it.key }.filter { scans[it.key] != it.signature }
+            val ready = pending.filter { it.key !in blocked }.sortedWith(compareBy<com.allen.televault.data.people.PeoplePhotoSource> {
+                PeoplePolicy.priority(scans[it.key], it.signature)
+            }.thenBy { it.device?.createdAt ?: it.cloud?.createdAt ?: 0L }.thenBy { it.key })
+            val batch = PeopleScanPlanner.next(sources, scans, { it.key !in blocked }, limit = 17)
+            assertEquals(ready.take(17), batch.sources)
+            assertEquals(pending.size, batch.pending)
+            assertEquals(ready.size > 17, batch.more)
+        }
     }
 }

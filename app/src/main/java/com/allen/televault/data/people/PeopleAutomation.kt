@@ -7,6 +7,7 @@ import com.allen.televault.data.preferences.VaultPreferences
 import com.allen.televault.data.repository.VaultRepository
 import com.allen.televault.domain.model.AuthStep
 import com.allen.televault.domain.model.DevicePhoto
+import com.allen.televault.core.common.InteractiveWorkBudget
 import dagger.hilt.EntryPoint
 import dagger.hilt.InstallIn
 import dagger.hilt.android.EntryPointAccessors
@@ -48,18 +49,22 @@ class PeopleAutomation @Inject constructor(
                     database.dao().observePeopleSettings(auth.accountId, chat).map { rows ->
                         val enabled = rows.any { it.key == "people_enabled_${auth.accountId}_$chat" && it.value == "1" }
                         val paused = rows.any { it.key == "people_paused_${auth.accountId}_$chat" && it.value == "1" }
-                        Schedule(auth.accountId, chat, auth.step == AuthStep.READY && enabled && !paused, prefs.wifiOnly, prefs.chargingOnly,
+                        val active = enabled && !paused
+                        Schedule(auth.accountId, chat, active, auth.step == AuthStep.READY && active, prefs.wifiOnly, prefs.chargingOnly,
                             rows.any { it.key == "people_cloud_${auth.accountId}_$chat" && it.value == "1" })
                     }.distinctUntilChanged()
                 }.distinctUntilChanged().collectLatest { state ->
                     // Only one account/destination schedule may be active. Durable worker guards also recheck it.
                     val scopeTag = "people-scope-${state.account}-${state.chat}"
                     val policyTag = "people-policy-${state.wifi}-${state.charging}-${state.cloud}"
+                    // During cold/offline startup the Telegram identity may not be available yet.
+                    // Keep already-enqueued, locally scoped grouping work intact until it is.
+                    if (state.account == 0L || state.chat == 0L) return@collectLatest
                     for (info in work.getWorkInfosByTag(TAG).get().filterNot { it.state.isFinished }) {
-                        if (PeopleWorkPolicy.shouldCancel(state.enabled, scopeTag, policyTag, info.tags))
+                        if (PeopleWorkPolicy.shouldCancel(state.enabled, state.scansEnabled, scopeTag, policyTag, info.tags))
                             work.cancelWorkById(info.id).result.awaitCompletion()
                     }
-                    if (!state.enabled || state.account == 0L || state.chat == 0L) return@collectLatest
+                    if (!state.enabled) return@collectLatest
                     val constraints = Constraints.Builder().setRequiredNetworkType(if (state.wifi) NetworkType.UNMETERED else NetworkType.CONNECTED)
                         .setRequiresCharging(state.charging).setRequiresStorageNotLow(true).setRequiresBatteryNotLow(true).build()
                     val input = workDataOf("account" to state.account, "chat" to state.chat)
@@ -71,6 +76,7 @@ class PeopleAutomation @Inject constructor(
                             .setInputData(input).addTag(TAG).addTag(scopeTag).addTag(PeopleWorkPolicy.GROUPING_TAG)
                             .addTag(PeopleWorkPolicy.LOCAL_POLICY_TAG).build())
                     requestGrouping(state.account, state.chat)
+                    if (!state.scansEnabled) return@collectLatest
                     coroutineScope {
                         launch {
                             database.dao().observePeopleMembership(state.account, state.chat).distinctUntilChanged()
@@ -116,12 +122,11 @@ class PeopleAutomation @Inject constructor(
     }
 
     suspend fun runGrouping(account: Long, chat: Long): Boolean {
-        val auth = withTimeoutOrNull(30_000) { vault.provider.auth.first { it.step != AuthStep.STARTING } } ?: return true
-        if (auth.step != AuthStep.READY || auth.accountId != account || preferences.destination(account) != chat || !people.active(account, chat)) return false
-        if (vault.destination.value?.id != chat) {
-            withTimeoutOrNull(30_000) { vault.destination.first { it?.id == chat } } ?: return false
-        }
-        fun current() = vault.provider.auth.value.accountId == account && vault.destination.value?.id == chat
+        // Comparing encrypted features already stored for this opted-in scope is local work.
+        // It must not wait for TDLib, cloud recovery, or an in-memory destination to be ready.
+        if (account == 0L || chat == 0L || preferences.destination(account) != chat || !people.active(account, chat)) return false
+        fun current() = vault.provider.auth.value.let { it.accountId == account || it.accountId == 0L } &&
+            vault.destination.value?.id?.let { it == chat } != false
         repeat(4) { if (!people.consolidate(account, chat, ::current)) return false }
         return true
     }
@@ -150,15 +155,21 @@ class PeopleAutomation @Inject constructor(
         val binned = database.dao().binnedMedia(account)
         val hidden = binned.flatMap { listOfNotNull(it.mediaKey, it.deviceUri, it.cloudKey) }.toSet()
         val photos = mutableListOf<DevicePhoto>()
-        if (media.access().images || media.access().selected) media.scan(false) { page -> photos += page.filter { it.uri !in hidden } }
-        val files = database.dao().observeFiles(account, chat).first().filter { it.key !in hidden && it.mimeType.startsWith("image/") && it.sha256?.matches(Regex("[a-f0-9]{64}")) == true }
+        if (media.access().images || media.access().selected) media.scan(false) { page ->
+            InteractiveWorkBudget.shared.awaitIdle()
+            photos += page.filter { it.uri !in hidden }
+        }
+        InteractiveWorkBudget.shared.awaitIdle()
+        val shaPattern = Regex("[a-f0-9]{64}")
+        val files = database.dao().observeFiles(account, chat).first().filter { it.key !in hidden && it.mimeType.startsWith("image/") && it.sha256?.matches(shaPattern) == true }
         val cloud = database.dao().metadata("people_cloud_${account}_$chat")?.value == "1"
         val localByUri = photos.associateBy { it.uri }
         val completedScans = database.dao().faceScans(account, chat).mapTo(hashSetOf()) { it.mediaKey }
         val uploaded = database.dao().completedPeopleUploads(account, chat).groupBy { it.transfer.cloudKey }
         val linked = mutableSetOf<String>()
         val sources = mutableListOf<PeoplePhotoSource>()
-        for (file in files) {
+        for ((index, file) in files.withIndex()) {
+            if (index % 128 == 0) InteractiveWorkBudget.shared.awaitIdle()
             currentCoroutineContext().ensureActive()
             val evidence = uploaded[file.key]?.firstOrNull()
             val local = evidence?.transfer?.sourceUri?.let(localByUri::get)?.takeIf {
@@ -181,7 +192,8 @@ class PeopleAutomation @Inject constructor(
         } ?: true
     }
 
-    private data class Schedule(val account: Long, val chat: Long, val enabled: Boolean, val wifi: Boolean, val charging: Boolean, val cloud: Boolean)
+    private data class Schedule(val account: Long, val chat: Long, val enabled: Boolean, val scansEnabled: Boolean,
+        val wifi: Boolean, val charging: Boolean, val cloud: Boolean)
     companion object { const val TAG = "people-analysis" }
 }
 

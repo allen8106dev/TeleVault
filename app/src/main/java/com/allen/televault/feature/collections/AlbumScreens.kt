@@ -20,13 +20,41 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import coil3.compose.rememberAsyncImagePainter
+import coil3.compose.AsyncImage
+import com.allen.televault.feature.photos.galleryThumbnailModel
 import com.allen.televault.feature.photos.GalleryItem
 import com.allen.televault.data.local.AlbumItemEntity
 import com.allen.televault.data.local.AlbumWithCount
 import com.allen.televault.feature.home.VaultViewModel
 import com.allen.televault.feature.photos.PhotosThumbnailState
 import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+/** Preserve the original key priority while preparing a large album away from composition. */
+internal fun resolveAlbumMedia(albumId: String, albumItems: List<AlbumItemEntity>, library: List<GalleryItem>): List<GalleryItem> {
+    val byKey = library.associateBy { it.key }
+    val byCloud = library.mapNotNull { item -> item.cloud?.key?.let { it to item } }.toMap()
+    val byDevice = library.mapNotNull { item -> item.deviceUri?.let { it to item } }.toMap()
+    return albumItems.asSequence().filter { it.albumId == albumId }.mapNotNull { entity ->
+        byKey[entity.mediaKey] ?: entity.cloudKey?.let(byCloud::get) ?: entity.deviceUri?.let(byDevice::get)
+    }.toList()
+}
+
+private class AlbumResolutionScope(
+    val account: Long,
+    val destination: Long?,
+    val albumId: String,
+    val items: List<AlbumItemEntity>,
+    val library: List<GalleryItem>,
+) {
+    override fun equals(other: Any?): Boolean = other is AlbumResolutionScope && account == other.account &&
+        destination == other.destination && albumId == other.albumId && items === other.items && library === other.library
+    override fun hashCode(): Int = 31 * (31 * (31 * (31 * account.hashCode() + destination.hashCode()) + albumId.hashCode()) +
+        System.identityHashCode(items)) + System.identityHashCode(library)
+}
+
+private data class AlbumResolution(val scope: AlbumResolutionScope, val items: List<GalleryItem>)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -42,21 +70,27 @@ internal fun AlbumDetailView(
     onDelete: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val itemsByKey = remember(galleryItems) { galleryItems.associateBy { it.key } }
-    val itemsByCloudKey = remember(galleryItems) { galleryItems.filter { it.cloud != null }.associateBy { it.cloud!!.key } }
-    val itemsByDeviceUri = remember(galleryItems) { galleryItems.filter { it.deviceUri != null }.associateBy { it.deviceUri!! } }
-
-    val resolvedItems = remember(albumItems, itemsByKey, itemsByCloudKey, itemsByDeviceUri) {
-        albumItems.mapNotNull { entity ->
-            itemsByKey[entity.mediaKey]
-                ?: entity.cloudKey?.let { itemsByCloudKey[it] }
-                ?: entity.deviceUri?.let { itemsByDeviceUri[it] }
+    val auth by vm.auth.collectAsStateWithLifecycle()
+    val destination by vm.destination.collectAsStateWithLifecycle()
+    val resolutionScope = AlbumResolutionScope(auth.accountId, destination?.id, albumWithCount.album.id, albumItems, galleryItems)
+    val resolution by produceState<AlbumResolution?>(null, resolutionScope) {
+        if (albumWithCount.album.accountId == auth.accountId) {
+            val items = withContext(Dispatchers.Default) {
+                val scopedLibrary = galleryItems.filter { item -> item.cloud?.let {
+                    it.accountId == resolutionScope.account && it.chatId == resolutionScope.destination
+                } ?: true }
+                resolveAlbumMedia(resolutionScope.albumId, albumItems, scopedLibrary)
+            }
+            value = AlbumResolution(resolutionScope, items)
         }
     }
+    val resolvedItems = resolution?.takeIf { it.scope == resolutionScope }?.items
 
-    var selectionMode by rememberSaveable { mutableStateOf(false) }
-    val selectedKeys = remember { mutableStateListOf<String>() }
+    var selectionMode by rememberSaveable(albumWithCount.album.id) { mutableStateOf(false) }
+    val selectedKeys = remember(albumWithCount.album.id) { mutableStateListOf<String>() }
     var showMenu by remember { mutableStateOf(false) }
+    // Keep the scroll position while a refreshed index is prepared in the background.
+    val gridState = rememberLazyGridState()
 
     Column(modifier = modifier.fillMaxSize()) {
         // App bar for album
@@ -156,7 +190,9 @@ internal fun AlbumDetailView(
             }
         }
 
-        if (resolvedItems.isEmpty()) {
+        if (resolvedItems == null) {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+        } else if (resolvedItems.isEmpty()) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -187,7 +223,6 @@ internal fun AlbumDetailView(
                 }
             }
         } else {
-            val gridState = rememberLazyGridState()
             com.allen.televault.core.common.TrackScrolling(gridState)
             ThumbnailWindowEffect("album:${albumWithCount.album.id}", resolvedItems, gridState, vm)
             LazyVerticalGrid(
@@ -226,9 +261,8 @@ internal fun AlbumDetailView(
                     ) {
                         val image = item.deviceUri ?: thumbnail.path
                         if (image != null) {
-                            val painter = rememberAsyncImagePainter(image)
-                            Image(
-                                painter = painter,
+                            AsyncImage(
+                                model = galleryThumbnailModel(item, image),
                                 contentDescription = item.name,
                                 modifier = Modifier.fillMaxSize(),
                                 contentScale = ContentScale.Crop
@@ -363,8 +397,7 @@ internal fun AddPhotosToAlbumDialog(
                                     }
                             ) {
                                 if (image != null) {
-                                    val painter = rememberAsyncImagePainter(image)
-                                    Image(painter, item.name, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                                    AsyncImage(galleryThumbnailModel(item, image), item.name, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
                                 } else {
                                     Icon(
                                         if (item.isVideo) Icons.Default.Videocam else Icons.Default.Image,

@@ -44,7 +44,19 @@ android {
                 enable = false
             }
         }
+        create("performance") {
+            // Local, release-like measurements without changing the established release signing/build.
+            initWith(getByName("release"))
+            signingConfig = signingConfigs.getByName("debug")
+            isDebuggable = false
+            matchingFallbacks += "release"
+            optimization { enable = true }
+            if (providers.gradleProperty("isolatedDeviceTests").orNull == "true") {
+                applicationIdSuffix = ".devicecheck"
+            }
+        }
     }
+    if (providers.gradleProperty("performanceDeviceTests").orNull == "true") testBuildType = "performance"
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_11
         targetCompatibility = JavaVersion.VERSION_11
@@ -97,6 +109,9 @@ dependencies {
     androidTestImplementation(libs.androidx.espresso.core)
     androidTestImplementation(libs.androidx.junit)
     debugImplementation(libs.androidx.compose.ui.test.manifest)
+    if (providers.gradleProperty("performanceDeviceTests").orNull == "true") {
+        add("performanceImplementation", libs.androidx.compose.ui.test.manifest)
+    }
     debugImplementation(libs.androidx.compose.ui.tooling)
 }
 

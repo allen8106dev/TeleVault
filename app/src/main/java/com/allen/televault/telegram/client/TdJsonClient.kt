@@ -39,7 +39,7 @@ class TdJsonClient @Inject constructor(@param:ApplicationContext private val con
     private val mutableAccountInfo = MutableStateFlow<AccountInfo?>(null)
     val accountInfo = mutableAccountInfo.asStateFlow()
     @Volatile private var profilePhotoFileId: Int = 0
-    private var clientId = 0
+    @Volatile private var clientId = 0
     @Volatile private var credentials: TelegramApiCredentialsStore.Credentials? = null
     private var receiveJob: Job? = null
     private val initializing = AtomicBoolean(false)
@@ -49,7 +49,12 @@ class TdJsonClient @Inject constructor(@param:ApplicationContext private val con
     val outgoingStorageChats: MutableSet<Long> = ConcurrentHashMap.newKeySet()
     val trackedFiles: MutableSet<Int> = ConcurrentHashMap.newKeySet()
 
-    @Synchronized fun start() {
+    // Keystore, preferences and the native linker can block for hundreds of milliseconds.
+    // Both Application startup and the Connect button call this from Main. Serialize the
+    // actual initialization on IO; a second request observes the already-created client.
+    fun start() { scope.launch { startClient() } }
+
+    @Synchronized private fun startClient() {
         if (clientId != 0) return
         credentials = runCatching { apiCredentials.load() }.getOrNull()
         if (credentials == null) {

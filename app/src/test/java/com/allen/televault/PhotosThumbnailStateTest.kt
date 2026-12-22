@@ -113,4 +113,22 @@ class PhotosThumbnailStateTest {
             assertEquals(4, requests.size)
         } finally { loader.cancelAndReset() }
     }
+
+    @Test fun missingThumbnailIsNotRepeatedOnEveryScrollButCanPromoteAndReenter() = runBlocking {
+        val calls = mutableListOf<Boolean>()
+        val first = file(1)
+        val loader = PhotosThumbnailState(this, { item, fallback ->
+            if (item == first) calls += fallback
+            null
+        }, { "error" })
+        try {
+            repeat(4) { loader.window(listOf(first, file(2L + it))); yield() }
+            repeat(4) { loader.window(listOf(first, file(6L + it)), setOf(first.key)); yield() }
+            assertEquals(listOf(false, true), calls)
+            loader.window(emptyList())
+            loader.window(listOf(first))
+            yield()
+            assertEquals(listOf(false, true, false), calls)
+        } finally { loader.cancelAndReset() }
+    }
 }

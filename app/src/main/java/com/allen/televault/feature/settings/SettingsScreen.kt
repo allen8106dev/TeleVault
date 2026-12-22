@@ -1,5 +1,6 @@
 package com.allen.televault.feature.settings
 
+import com.allen.televault.core.common.pageEntrance
 import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
@@ -61,6 +62,7 @@ internal fun SettingsScreen(
     val candidates by vm.candidates.collectAsStateWithLifecycle()
     val cache by vm.cacheBytes.collectAsStateWithLifecycle()
     var section by rememberSaveable { mutableStateOf(initialSection) }
+    LaunchedEffect(section) { if (section == "Storage") vm.refreshCache() }
     var create by remember { mutableStateOf(false) }
     var logout by remember { mutableStateOf(false) }
     var info by remember { mutableStateOf<String?>(null) }
@@ -83,7 +85,7 @@ internal fun SettingsScreen(
     )
     val pageScroll = rememberLazyListState()
     com.allen.televault.core.common.TrackScrolling(pageScroll)
-    LazyColumn(state = pageScroll, contentPadding = PaddingValues(bottom = 28.dp)) {
+    LazyColumn(modifier = Modifier.pageEntrance(section), state = pageScroll, contentPadding = PaddingValues(bottom = 28.dp)) {
         if (prefs.setupPending) item {
             Surface(Modifier.fillMaxWidth().padding(16.dp), shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.primaryContainer) {
                 Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -182,7 +184,7 @@ internal fun SettingsScreen(
                     item {
                         ListItem(
                             headlineContent = { Text("Telegram local copies") },
-                            supportingContent = { Text("Targets about 128 MB of Telegram files. While open and connected, TeleVault trims on launch and every 6 hours; cloud files can be downloaded again. Clear now removes local copies immediately.") },
+                            supportingContent = { Text("Kept for faster viewing. TeleVault trims these copies automatically only when device storage is low.") },
                             trailingContent = {
                                 TextButton(
                                     onClick = vm::releaseTelegramMediaCache,

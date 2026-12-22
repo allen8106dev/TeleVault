@@ -23,7 +23,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import coil3.compose.rememberAsyncImagePainter
+import coil3.compose.AsyncImage
+import com.allen.televault.feature.photos.galleryThumbnailModel
 import com.allen.televault.feature.photos.GalleryItem
 import com.allen.televault.feature.photos.createMediaDeleteRequest
 import com.allen.televault.data.local.BinnedMediaEntity
@@ -123,7 +124,7 @@ internal fun BinDetailView(
                     ) {
                         val image = item.deviceUri ?: thumbnail.path
                         if (image != null) {
-                            Image(rememberAsyncImagePainter(image), item.name, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                            AsyncImage(galleryThumbnailModel(item, image), item.name, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
                         } else {
                             Icon(if (item.isVideo) Icons.Default.Videocam else Icons.Default.Image, null, Modifier.align(Alignment.Center).size(32.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                         }

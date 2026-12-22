@@ -11,6 +11,10 @@ import coil3.request.ImageRequest
 import coil3.request.SuccessResult
 import com.allen.televault.data.local.DeviceGridThumbnail
 import com.allen.televault.domain.model.DevicePhoto
+import com.allen.televault.feature.photos.GalleryItem
+import com.allen.televault.feature.photos.previewRequest
+import com.allen.televault.feature.photos.cachedPreview
+import com.allen.televault.feature.photos.displayRequest
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
@@ -51,6 +55,21 @@ class DeviceGridThumbnailTest {
             assertNotEquals(uri.toString(), keys.key(DeviceGridThumbnail(photo), options))
             assertNotEquals(keys.key(DeviceGridThumbnail(photo), options),
                 keys.key(DeviceGridThumbnail(photo.copy(modifiedAt = 2)), options))
+            val item = GalleryItem(photo.uri, photo.name, photo.uri, 1, false, "On device",
+                devicePhoto = photo, deviceUri = photo.uri)
+            val tile = loader.execute(item.previewRequest(context, photo.uri)) as SuccessResult
+            assertSame((tile.image as coil3.BitmapImage).bitmap, item.cachedPreview(loader))
+            val opening = loader.execute(item.previewRequest(context, photo.uri)) as SuccessResult
+            assertEquals(coil3.decode.DataSource.MEMORY_CACHE, opening.dataSource)
+            val display = loader.execute(item.displayRequest(context, photo.uri, 960)) as SuccessResult
+            assertNotEquals(tile.memoryCacheKey, display.memoryCacheKey)
+            assertTrue(display.image.width > tile.image.width)
+            val reopened = loader.execute(item.displayRequest(context, photo.uri, 960)) as SuccessResult
+            assertEquals(coil3.decode.DataSource.MEMORY_CACHE, reopened.dataSource)
+            val modified = item.copy(devicePhoto = photo.copy(generationModified = 99))
+            assertNull(modified.cachedPreview(loader))
+            val fresh = loader.execute(modified.displayRequest(context, photo.uri, 960)) as SuccessResult
+            assertNotEquals(display.memoryCacheKey, fresh.memoryCacheKey)
         } finally {
             resolver.delete(uri, null, null)
         }

@@ -10,6 +10,9 @@ import com.allen.televault.domain.repository.CloudStorageProvider
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.withPermit
 
 /** Account/destination-scoped read APIs for the durable cloud catalog and transfer history. */
@@ -21,17 +24,19 @@ internal class CloudCatalogRepository(
     private val bootCount: () -> Int,
 ) {
     private fun starPrefix(account: Long, chat: Long) = "star_${account}_${chat}:"
-    fun starred(account: Long, chat: Long) = dao.observeMetadataPrefix(starPrefix(account, chat)).map { rows -> rows.map { it.value }.toSet() }
+    fun starred(account: Long, chat: Long) = dao.observeMetadataPrefix(starPrefix(account, chat))
+        .distinctUntilChanged().map { rows -> rows.map { it.value }.toSet() }
+        .distinctUntilChanged().flowOn(Dispatchers.Default)
     suspend fun star(file: CloudFileEntity, starred: Boolean) {
         check(provider.currentAccountId() == file.accountId && selectedDestination() == file.chatId)
         val key = starPrefix(file.accountId, file.chatId) + file.key
         if (starred) dao.metadata(AppMetadataEntity(key, file.key)) else dao.deleteMetadata(key)
     }
-    fun files(account: Long, chat: Long) = dao.observeFiles(account, chat)
+    fun files(account: Long, chat: Long) = dao.observeFiles(account, chat).distinctUntilChanged().flowOn(Dispatchers.Default)
     fun storageStats(account: Long, chat: Long): Flow<CloudStorageStats> =
         if (account == 0L || chat == 0L) flowOf(CloudStorageStats(0, 0L)) else dao.observeStorageStats(account, chat)
-    fun folders(account: Long, chat: Long) = dao.observeFolders(account, chat)
-    fun transfers(account: Long) = dao.observeTransfers(account)
+    fun folders(account: Long, chat: Long) = dao.observeFolders(account, chat).distinctUntilChanged().flowOn(Dispatchers.Default)
+    fun transfers(account: Long) = dao.observeTransfers(account).distinctUntilChanged().flowOn(Dispatchers.Default)
     suspend fun delete(file: CloudFileEntity) = operationGate.withPermit {
         check(provider.currentAccountId() == file.accountId)
         check(selectedDestination() == file.chatId) { "Choose the storage that owns this file before deleting it." }

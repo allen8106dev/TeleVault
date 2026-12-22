@@ -1,5 +1,6 @@
 package com.allen.televault.feature.photos
 
+import com.allen.televault.core.common.pageEntrance
 import androidx.compose.ui.zIndex
 import android.Manifest
 import android.annotation.SuppressLint
@@ -15,7 +16,6 @@ import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.*
 import androidx.compose.foundation.*
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.*
@@ -34,6 +34,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.painter.ColorPainter
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -52,7 +54,7 @@ import kotlinx.coroutines.launch
 import androidx.core.net.toUri
 import androidx.navigation.compose.*
 import coil3.compose.AsyncImage
-import coil3.compose.AsyncImagePainter
+import coil3.SingletonImageLoader
 import com.allen.televault.data.local.*
 import com.allen.televault.domain.model.*
 import com.allen.televault.feature.home.isVideo
@@ -68,10 +70,12 @@ import java.util.Locale
 import java.util.UUID
 import com.allen.televault.core.navigation.EmptyState
 
-internal data class GalleryItem(val key: String, val name: String, val uri: Any?, val createdAt: Long, val isVideo: Boolean, val status: String, val cloud: CloudFileEntity? = null, val deviceUri: String? = null, val size: Long = 0, val mimeType: String = cloud?.mimeType.orEmpty()) {
+internal data class GalleryItem(val key: String, val name: String, val uri: Any?, val createdAt: Long, val isVideo: Boolean, val status: String, val cloud: CloudFileEntity? = null, val deviceUri: String? = null, val size: Long = 0, val mimeType: String = cloud?.mimeType.orEmpty(), val devicePhoto: DevicePhoto? = null) {
     val isGif get() = mimeType.equals("image/gif", true) || name.endsWith(".gif", true)
     fun selectable() = GallerySelectable(key, size, createdAt, isVideo, deviceUri, cloud?.key, name, mimeType)
 }
+
+private val emptyThumbnail = PhotosThumbnailState.UiState()
 
 private data class GallerySnapshot(
     val scope: GallerySnapshotScope? = null,
@@ -82,6 +86,10 @@ private data class GallerySnapshot(
     val sections: List<Pair<String, List<GalleryItem>>> = emptyList(),
     val memories: List<Pair<Int, List<GalleryItem>>> = emptyList(),
     val photosByUri: Map<String, DevicePhoto> = emptyMap(),
+    val cloudByKey: Map<String, CloudFileEntity> = emptyMap(),
+    val device: List<DevicePhoto> = emptyList(),
+    val cloudCount: Int = 0,
+    val deviceCount: Int = 0,
     val exclusions: List<Set<String>> = emptyList(),
 ) {
     val timelineMonths = TimelineMonths(sections)
@@ -94,6 +102,7 @@ internal class GallerySnapshotScope(
     private val device: List<DevicePhoto>,
     private val files: List<CloudFileEntity>,
     private val transfers: List<GalleryTransferRecord>,
+    private val contentMatches: Map<String, DevicePhoto> = emptyMap(),
 ) {
     fun canDisplayFor(accountId: Long, destinationId: Long, source: String): Boolean =
         this.accountId == accountId && this.destinationId == destinationId && this.source == source
@@ -102,7 +111,7 @@ internal class GallerySnapshotScope(
     // Compose recomposition while still invalidating readiness whenever a source emits a new list.
     override fun equals(other: Any?): Boolean = other is GallerySnapshotScope &&
         accountId == other.accountId && destinationId == other.destinationId && source == other.source &&
-        device === other.device && files === other.files && transfers === other.transfers
+        device === other.device && files === other.files && transfers === other.transfers && contentMatches === other.contentMatches
 
     override fun hashCode(): Int {
         var result = accountId.hashCode()
@@ -111,6 +120,7 @@ internal class GallerySnapshotScope(
         result = 31 * result + System.identityHashCode(device)
         result = 31 * result + System.identityHashCode(files)
         result = 31 * result + System.identityHashCode(transfers)
+        result = 31 * result + System.identityHashCode(contentMatches)
         return result
     }
 }
@@ -126,13 +136,12 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
     val selectedDestination by vm.destination.collectAsStateWithLifecycle()
     val destinationId = selectedDestination?.id ?: 0L
     val fileIndex by vm.filesSnapshot.collectAsStateWithLifecycle()
-    val files = remember(fileIndex.items, auth.accountId, destinationId) {
-        fileIndex.items.filter { it.accountId == auth.accountId && it.chatId == destinationId }
-    }
+    // The Room query is scoped. Reject a stale snapshot in constant time during account changes.
+    val files = if (fileIndex.loadedFor(auth.accountId, destinationId)) fileIndex.items else emptyList()
     val filesLoaded = fileIndex.loadedFor(auth.accountId, destinationId)
     val contentMatches by vm.galleryContentMatches.collectAsStateWithLifecycle()
     val indexedTransfers by vm.galleryTransfers.collectAsStateWithLifecycle()
-    val transfers = remember(indexedTransfers, auth.accountId) { indexedTransfers.filter { it.transfer.accountId == auth.accountId } }
+    val transfers = indexedTransfers
     val albums by vm.albums.collectAsStateWithLifecycle()
     val binnedMedia by vm.binnedMedia.collectAsStateWithLifecycle()
     val highlightedAction by vm.highlightedMediaAction.collectAsStateWithLifecycle()
@@ -141,6 +150,9 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
     val gridState = rememberLazyGridState()
     val scrubbing = remember(gridState) { mutableStateOf(false) }
     val context = LocalContext.current
+    val imageLoader = remember(context) { SingletonImageLoader.get(context) }
+    val tileColor = MaterialTheme.colorScheme.surfaceContainer
+    val tilePlaceholder = remember(tileColor) { ColorPainter(tileColor) }
     val hapticView = androidx.compose.ui.platform.LocalView.current
     // "source" is now controlled from Collections; Photos tab always shows All
     var source by rememberSaveable { mutableStateOf("All") }
@@ -194,27 +206,15 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
     val mediaAccess by vm.mediaAccess.collectAsStateWithLifecycle()
     val mediaIndexState by vm.mediaIndexState.collectAsStateWithLifecycle()
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { vm.loadDevicePhotos() }
-    val cloudByKey = remember(files) { files.associateBy { it.key } }
-    val verifiedContentByUri = remember(contentMatches, files, cloudByKey, auth.accountId, destinationId) {
-        val matchesFromHash = contentMatches.mapNotNull { (key, photo) ->
-            cloudByKey[key]?.takeIf { it.accountId == auth.accountId && it.chatId == destinationId }
-                ?.let { photo.uri to it }
-        }
-        val matchesFromDownloaded = files.filter {
-            it.accountId == auth.accountId && it.chatId == destinationId && GalleryLocalCopyPolicy.isDeviceMediaUri(it.localPath)
-        }.map { it.localPath!! to it }
-        (matchesFromHash + matchesFromDownloaded).groupBy({ it.first }, { it.second }).mapValues { it.value.first() }
-    }
-    val galleryDevice = remember(device, contentMatches) { (device + contentMatches.values).distinctBy { it.uri } }
     val binnedKeys = remember(binnedMedia) { binnedMedia.map { it.mediaKey }.toSet() }
     val binnedUris = remember(binnedMedia) { binnedMedia.mapNotNull { it.deviceUri }.toSet() }
     val binnedClouds = remember(binnedMedia) { binnedMedia.mapNotNull { it.cloudKey }.toSet() }
     val binScope = remember(binnedKeys, binnedUris, binnedClouds) { listOf(binnedKeys, binnedUris, binnedClouds) }
     // Scope readiness to the actual input data too. Account/destination alone can match an older
     // snapshot while MediaStore or the Room file query is still publishing its first result.
-    val galleryScope = GallerySnapshotScope(auth.accountId, destinationId, filterScope, galleryDevice, files, transfers)
+    val galleryScope = GallerySnapshotScope(auth.accountId, destinationId, filterScope, device, files, transfers, contentMatches)
     var gallerySnapshot by remember { mutableStateOf(GallerySnapshot()) }
-    LaunchedEffect(files, galleryDevice, verifiedContentByUri, filterScope, transfers, auth.accountId, destinationId, binnedKeys, binnedUris, binnedClouds) {
+    LaunchedEffect(galleryScope, binnedKeys, binnedUris, binnedClouds) {
         // Catalog/backup updates must not replace the grid's anchors during a drag or fling.
         // Account/destination/filter changes and Bin exclusions bypass this wait.
         val deferUpdate = gallerySnapshot.scope?.canDisplayFor(auth.accountId, destinationId, filterScope) == true &&
@@ -223,6 +223,19 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
         val nextSnapshot = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
         android.os.Trace.beginSection("TeleVault.Gallery.build")
         try {
+        val cloudByKey = files.associateBy { it.key }
+        val verifiedContentByUri = buildMap {
+            contentMatches.forEach { (key, photo) ->
+                cloudByKey[key]?.takeIf { it.accountId == auth.accountId && it.chatId == destinationId }
+                    ?.let { putIfAbsent(photo.uri, it) }
+            }
+            files.forEach { file ->
+                file.localPath?.takeIf(GalleryLocalCopyPolicy::isDeviceMediaUri)?.let { putIfAbsent(it, file) }
+            }
+        }
+        val galleryDevice = (device + contentMatches.values).distinctBy { it.uri }
+        val cloudByIdentity = files.associateBy { it.id to it.size }
+        val uploadsBySourceUri = GalleryReconciliation.indexUploads(auth.accountId, destinationId, transfers)
         fun build(includeCloud: Boolean, includeLocal: Boolean): List<GalleryItem> {
             val cloud = if (!includeCloud) emptyList() else files.filter { it.mimeType.startsWith("image/") || it.mimeType.startsWith("video/") }.map {
                 // Only MediaStore content URIs are user-visible device media. Private retained
@@ -242,14 +255,12 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
                     size = it.size
                 )
             }
-            val cloudByIdentity = files.associateBy { it.id to it.size }
-            val uploadsBySourceUri = GalleryReconciliation.indexUploads(auth.accountId, destinationId, transfers)
             val localAssociations = if (!includeLocal) emptyList() else galleryDevice.map { photo ->
                 val association = GalleryReconciliation.associateIndexed(auth.accountId, destinationId, photo, uploadsBySourceUri, cloudByKey, cloudByIdentity, verifiedContentByUri[photo.uri])
                 val transfer = association.transfer
                 val confirmed = association.cloud
                 association to GalleryItem(photo.uri, photo.name, photo.uri, photo.createdAt, photo.mimeType.startsWith("video/"),
-                    when { confirmed != null -> "Device & cloud"; transfer?.state == "FAILED" -> "Backup failed"; transfer != null && transfer.state !in setOf("COMPLETED", "CANCELLED") -> "Backing up"; association.changedSinceBackup -> "Changed since backup"; else -> "On device" }, cloud = confirmed, deviceUri = photo.uri, size = photo.size, mimeType = photo.mimeType)
+                    when { confirmed != null -> "Device & cloud"; transfer?.state == "FAILED" -> "Backup failed"; transfer != null && transfer.state !in setOf("COMPLETED", "CANCELLED") -> "Backing up"; association.changedSinceBackup -> "Changed since backup"; else -> "On device" }, cloud = confirmed, deviceUri = photo.uri, size = photo.size, mimeType = photo.mimeType, devicePhoto = photo)
             }
             val matched = GalleryReconciliation.matchedCloudKeys(localAssociations.map { it.first })
             return (cloud.filter { it.key !in matched } + localAssociations.map { it.second }).sortedByDescending { it.createdAt }
@@ -275,6 +286,10 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
             memories = library.mapNotNull { item -> PhotoDiscovery.memoryYear(item.createdAt, today)?.let { it to item } }
                 .groupBy({ it.first }, { it.second }).toList().sortedByDescending { it.first },
             photosByUri = galleryDevice.associateBy { it.uri },
+            cloudByKey = cloudByKey,
+            device = galleryDevice,
+            cloudCount = library.count { it.cloud != null },
+            deviceCount = library.count { it.deviceUri != null },
             exclusions = binScope,
         )
         } finally { android.os.Trace.endSection() }
@@ -294,8 +309,10 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
     val galleryPositions = if (snapshotScopeMatches) gallerySnapshot.positions else emptyMap()
     val gallerySections = gallerySnapshot.sections
     val localPhotoByUri = gallerySnapshot.photosByUri
-    val cloudMediaCount = remember(libraryItems) { libraryItems.count { it.cloud != null } }
-    val deviceMediaCount = remember(libraryItems) { libraryItems.count { it.deviceUri != null } }
+    val cloudByKey = if (snapshotScopeMatches) gallerySnapshot.cloudByKey else emptyMap()
+    val galleryDevice = if (snapshotScopeMatches) gallerySnapshot.device else device
+    val cloudMediaCount = if (snapshotScopeMatches) gallerySnapshot.cloudCount else 0
+    val deviceMediaCount = if (snapshotScopeMatches) gallerySnapshot.deviceCount else 0
     LaunchedEffect(gallerySnapshot.scope, gallerySelectables, localPhotoByUri) {
         selection.updateMedia(gallerySelectables, localPhotoByUri) { month(it.createdAt) }
     }
@@ -322,8 +339,9 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
             snapshotFlow {
                 val items = gridState.layoutInfo.visibleItemsInfo
                 Triple(items.firstOrNull()?.key, items.lastOrNull()?.key, gridState.isScrollInProgress || scrubbing.value)
-            }.distinctUntilChanged().collectLatest { (_, _, scrolling) ->
-                if (scrolling) {
+            }.map { (first, last, scrolling) -> if (scrolling) null else first to last }
+                .distinctUntilChanged().collectLatest { settled ->
+                if (settled == null) {
                     // Reconciliation launches its own jobs. Cancel them explicitly when the
                     // next gesture starts so hashing cannot continue competing with decoding.
                     vm.reconcileGalleryWindow(emptyList(), emptyList(), files, auth.accountId, destinationId)
@@ -339,29 +357,52 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
                 }
             }
         }
-        var lastThumbnailVisibleKeys: List<String>? = null
+        var lastThumbnailFiles: List<String>? = null
+        var lastThumbnailVisibleKeys: Set<String>? = null
         snapshotFlow {
             val visibleItems = gridState.layoutInfo.visibleItemsInfo
             Triple(visibleItems.firstOrNull()?.key as? String, visibleItems.lastOrNull()?.key as? String,
                 gridState.isScrollInProgress || scrubbing.value)
-        }.distinctUntilChanged().collectLatest { (_, _, _) ->
+        }.distinctUntilChanged().collectLatest { (_, _, moving) ->
+            // A fling may cross multiple rows per frame. Draw warm tiles immediately, and
+            // coalesce cloud requests until the same range survives a few frames.
+            if (moving) kotlinx.coroutines.delay(48)
             val visible = gridState.layoutInfo.visibleItemsInfo.mapNotNull { it.key as? String }
             val positions = visible.mapNotNull(galleryPositions::get)
             if (positions.isEmpty()) {
-                if (!lastThumbnailVisibleKeys.isNullOrEmpty()) {
+                if (lastThumbnailFiles == null || !lastThumbnailFiles.isNullOrEmpty()) {
                     vm.thumbnailWindow("photos", emptyList())
-                    lastThumbnailVisibleKeys = emptyList()
+                    lastThumbnailFiles = emptyList()
+                    lastThumbnailVisibleKeys = emptySet()
                 }
                 return@collectLatest
             }
-            val radius = columns * 5
+            val radius = columns * if (moving) 1 else 4
             val first = (positions.min() - radius).coerceAtLeast(0)
             val last = (positions.max() + radius).coerceAtMost(gallery.size - 1)
             val thumbnailFiles = gallery.subList(first, last + 1).asSequence()
-                .filter { it.deviceUri == null }.mapNotNull { it.cloud }.distinctBy { it.key }.toList()
-            if (lastThumbnailVisibleKeys != visible) {
-                vm.thumbnailWindow("photos", thumbnailFiles, visible.toSet())
-                lastThumbnailVisibleKeys = visible
+                .filter { it.deviceUri == null && (!moving || it.cachedPreview(imageLoader) == null) }
+                .mapNotNull { it.cloud }.distinctBy { it.key }.toList()
+            val thumbnailKeys = thumbnailFiles.map { it.key }
+            val visibleCloudKeys = if (moving) emptySet() else positions.asSequence().mapNotNull(gallery::getOrNull)
+                .filter { it.deviceUri == null }.mapNotNull { it.cloud?.key }.toSet()
+            // Device-only rows have no Telegram thumbnail work. Avoid rebuilding all
+            // consumers' cloud request windows for every such row during a fling.
+            if (lastThumbnailFiles != thumbnailKeys || lastThumbnailVisibleKeys != visibleCloudKeys) {
+                vm.thumbnailWindow("photos", thumbnailFiles, visibleCloudKeys)
+                lastThumbnailFiles = thumbnailKeys
+                lastThumbnailVisibleKeys = visibleCloudKeys
+            }
+            // Skip fast flings. collectLatest cancels stale preloads on a jump or reversal.
+            if (Build.VERSION.SDK_INT >= 29) {
+                if (!moving) kotlinx.coroutines.delay(90L)
+                for (index in nearbyPhotos(positions.min(), positions.max(), gallery.size, columns,
+                    forward = !gridState.lastScrolledBackward, moving = moving)) {
+                    val item = gallery[index]
+                    val uri = item.deviceUri ?: continue
+                    if (item.devicePhoto != null && item.cachedPreview(imageLoader) == null)
+                        imageLoader.execute(item.previewRequest(context, uri))
+                }
             }
         }
     }
@@ -446,7 +487,7 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
         pendingFreeUpWorkflow = false
     }
 
-    Box(Modifier.fillMaxSize()) {
+    Box(Modifier.fillMaxSize().pageEntrance(peopleVisible to photosTab)) {
         // Main content area – either timeline or collections
         if (peopleVisible) {
             peoplePageState.SaveableStateProvider("people:${auth.accountId}:$destinationId") {
@@ -657,20 +698,27 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
                                     }
                                 }
                                 items(items, key = { it.key }, contentType = { "media" }) { item ->
-                                    DisposableEffect(item.key) { onDispose { selection.releaseItemState(item.key) } }
-                                    val selectedFlow = remember(item.key) { selection.itemState(item.key) }
-                                    val selected by selectedFlow.collectAsStateWithLifecycle()
-                                    val thumbnailFlow = remember(item.cloud?.key, item.deviceUri) { item.cloud?.takeIf { item.deviceUri == null }?.let { vm.thumbnailState(it.key) } }
-                                    val thumbnail by (thumbnailFlow?.collectAsStateWithLifecycle() ?: remember { mutableStateOf(PhotosThumbnailState.UiState()) })
+                                    val selected = if (selectionMode) {
+                                        DisposableEffect(item.key) { onDispose { selection.releaseItemState(item.key) } }
+                                        val selectedFlow = remember(item.key) { selection.itemState(item.key) }
+                                        selectedFlow.collectAsStateWithLifecycle().value
+                                    } else false
+                                    // A cache hit needs neither a lifecycle observer nor an image-loader job.
+                                    val pixels = remember(item, imageLoader) { item.cachedPreview(imageLoader)?.asImageBitmap() }
+                                    val thumbnail = if (pixels == null && item.deviceUri == null && item.cloud != null) {
+                                        val thumbnailFlow = remember(item.cloud.key) { vm.thumbnailState(item.cloud.key) }
+                                        thumbnailFlow.collectAsStateWithLifecycle().value
+                                    } else emptyThumbnail
                                     val image = item.deviceUri ?: thumbnail.path
-                                    val localPhoto = item.deviceUri?.let(localPhotoByUri::get)
-                                    val imageModel = remember(image, localPhoto) {
-                                        if (Build.VERSION.SDK_INT >= 29 && localPhoto != null) DeviceGridThumbnail(localPhoto)
-                                        else image
-                                    }
                                     var imageFailed by remember(image) { mutableStateOf(false) }
-                                    val aspect = naturalMediaAspect(item, image, zoomMode == 2)
-                                    Box(photoTileTransition(columns, if (zoomMode == 2) aspect else 1f).background(MaterialTheme.colorScheme.surfaceContainer).combinedClickable(
+                                    val fit = zoomMode == 2
+                                    val scale = if (fit) ContentScale.Fit else ContentScale.Crop
+                                    val aspect = when {
+                                        !fit -> 1f
+                                        pixels != null -> pixels.width.toFloat() / pixels.height
+                                        else -> naturalMediaAspect(item, image, true)
+                                    }
+                                    Box(photoTileTransition(columns, aspect).clickable(
                                         onClick = {
                                             if (suppressClickKey == item.key) {
                                                 suppressClickKey = null
@@ -680,7 +728,6 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
                                             }
                                             else viewer = item
                                         },
-                                        onLongClick = null
                                     )) {
                                         if (item.isGif) Surface(Modifier.zIndex(1f).align(Alignment.BottomStart).padding(4.dp),
                                             color = Color.Black.copy(alpha = .65f), shape = RoundedCornerShape(4.dp)) {
@@ -688,14 +735,19 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
                                                 style = MaterialTheme.typography.labelSmall)
                                         }
                                         val thumbnailError = thumbnail.error
-                                        if (image != null) AsyncImage(
-                                            model = imageModel,
+                                        if (pixels != null) Image(pixels, item.name, Modifier.fillMaxSize(), contentScale = scale)
+                                        else if (image != null) AsyncImage(
+                                            model = galleryThumbnailModel(item, image),
                                             contentDescription = item.name,
                                             modifier = Modifier.fillMaxSize(),
-                                            contentScale = if (zoomMode == 2) ContentScale.Fit else ContentScale.Crop,
-                                            onState = { imageFailed = it is AsyncImagePainter.State.Error },
+                                            placeholder = tilePlaceholder,
+                                            contentScale = scale,
+                                            onError = { imageFailed = true },
+                                            onSuccess = { imageFailed = false },
                                         )
-                                        else Icon(if (item.isVideo) Icons.Default.Videocam else Icons.Default.Image, null, Modifier.align(Alignment.Center).size(32.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        else Box(Modifier.fillMaxSize().background(tileColor), contentAlignment = Alignment.Center) {
+                                            Icon(if (item.isVideo) Icons.Default.Videocam else Icons.Default.Image, null, Modifier.size(32.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        }
                                         if (thumbnailError != null || imageFailed) {
                                             Surface(Modifier.align(Alignment.TopEnd).padding(4.dp), color = MaterialTheme.colorScheme.errorContainer.copy(alpha = .96f), shape = RoundedCornerShape(6.dp)) {
                                                 Row(Modifier.padding(start = 6.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -710,13 +762,13 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
                                             hasVerifiedCloud = item.cloud != null
                                         )
                                         if (storageIndicator == MediaStorageIndicator.CLOUD || item.isVideo) {
-                                            Surface(Modifier.align(Alignment.BottomStart).padding(4.dp), color = MaterialTheme.colorScheme.surface.copy(alpha = .94f), shape = RoundedCornerShape(4.dp)) {
-                                                Row(Modifier.padding(4.dp), horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically) {
-                                                    if (storageIndicator == MediaStorageIndicator.CLOUD) {
-                                                        Icon(Icons.Default.CloudDone, if (item.deviceUri != null) "Verified cloud backup" else "Stored in cloud", Modifier.size(14.dp))
-                                                    }
-                                                    if (item.isVideo) Icon(Icons.Default.PlayArrow, "Video", Modifier.size(14.dp))
+                                            Row(Modifier.align(Alignment.BottomStart).padding(4.dp)
+                                                .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(4.dp)).padding(4.dp),
+                                                horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically) {
+                                                if (storageIndicator == MediaStorageIndicator.CLOUD) {
+                                                    Icon(Icons.Default.CloudDone, if (item.deviceUri != null) "Verified cloud backup" else "Stored in cloud", Modifier.size(14.dp))
                                                 }
+                                                if (item.isVideo) Icon(Icons.Default.PlayArrow, "Video", Modifier.size(14.dp))
                                             }
                                         }
                                         if (selected) {
@@ -924,7 +976,7 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
         onOperationFinished = { exitSelection() },
     )
     viewer?.let { selected ->
-        val initial = gallery.indexOfFirst { it.key == selected.key }.coerceAtLeast(0)
+        val initial = galleryPositions[selected.key] ?: 0
         PhotoViewer(gallery, initial, vm, onDismiss = { viewer = null }, onDownload = { file -> viewer = null; onCloudFile(file) }, onBackup = { uri -> viewer = null; vm.upload(listOf(uri.toUri())) })
     }
     if (memoryViewer.isNotEmpty()) PhotoViewer(memoryViewer, 0, vm,
@@ -945,6 +997,24 @@ private fun MemoryStrip(memories: List<Pair<Int, List<GalleryItem>>>, vm: VaultV
         Text("Rediscover moments from your library", Modifier.padding(horizontal = 16.dp, vertical = 4.dp), style = MaterialTheme.typography.bodySmall)
         val memoriesScroll = androidx.compose.foundation.lazy.rememberLazyListState()
         com.allen.televault.core.common.TrackScrolling(memoriesScroll)
+        val context = LocalContext.current
+        val screen = androidx.compose.ui.platform.LocalWindowInfo.current.containerSize
+        LaunchedEffect(covers, screen, memoriesScroll) {
+            snapshotFlow { memoriesScroll.firstVisibleItemIndex to memoriesScroll.isScrollInProgress }
+                .collectLatest { (_, moving) ->
+                    if (moving) return@collectLatest
+                    kotlinx.coroutines.delay(250)
+                    com.allen.televault.core.common.InteractiveWorkBudget.shared.awaitIdle()
+                    val loader = SingletonImageLoader.get(context)
+                    val side = displaySide(screen.width, screen.height, detail = false)
+                    // Only the first two visible local stills. Never fetch a cloud original here.
+                    for (info in memoriesScroll.layoutInfo.visibleItemsInfo.take(2)) {
+                        val cover = covers.getOrNull(info.index) ?: continue
+                        if (!cover.isVideo && !cover.isGif && cover.deviceUri != null)
+                            loader.execute(cover.displayRequest(context, cover.deviceUri, side))
+                    }
+                }
+        }
         androidx.compose.foundation.lazy.LazyRow(state = memoriesScroll, contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             items(memories.take(8), key = { it.first }) { (year, items) ->
                 val cover = items.first()
@@ -955,7 +1025,7 @@ private fun MemoryStrip(memories: List<Pair<Int, List<GalleryItem>>>, vm: VaultV
                     Column {
                         Box(Modifier.fillMaxWidth().height(112.dp), contentAlignment = Alignment.Center) {
                             Icon(Icons.Default.AutoAwesome, null, tint = MaterialTheme.colorScheme.primary)
-                            AsyncImage(model = cover.deviceUri ?: state?.path, contentDescription = "Memories from $year", contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                            AsyncImage(model = galleryThumbnailModel(cover, cover.deviceUri ?: state?.path), contentDescription = "Memories from $year", contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
                         }
                         Text("On this day, $year", Modifier.padding(start = 12.dp, end = 12.dp, top = 10.dp), style = MaterialTheme.typography.titleSmall)
                         Text("${items.size} moments", Modifier.padding(start = 12.dp, end = 12.dp, bottom = 12.dp), style = MaterialTheme.typography.bodySmall)

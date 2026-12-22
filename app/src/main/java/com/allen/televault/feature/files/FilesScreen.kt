@@ -1,5 +1,6 @@
 package com.allen.televault.feature.files
 
+import com.allen.televault.core.common.pageEntrance
 import android.net.Uri
 import android.content.Intent
 import android.content.ClipData
@@ -144,7 +145,10 @@ internal fun DriveScreen(files: List<CloudFileEntity>, folders: List<ManagedFold
     com.allen.televault.core.common.TrackScrolling(listState)
     val browsingScope = listOf(query, kind, folderId, currentPath, sort, starredOnly)
     var resolvedScope by remember { mutableStateOf<List<Any?>?>(null) }
-    val visibleSnapshot by produceState<List<CloudFileEntity>?>(null, files, query, kind, folderId, currentPath, sort, starredOnly, starred) {
+    // File rows can be large; Compose effect keys use this wrapper's identity comparison rather
+    // than walking every row for equality on unrelated recompositions.
+    val filesKey = FilesSnapshotKey(files)
+    val visibleSnapshot by produceState<List<CloudFileEntity>?>(null, filesKey, query, kind, folderId, currentPath, sort, starredOnly, starred) {
         if (resolvedScope != browsingScope) value = null
         if (query.isNotBlank()) kotlinx.coroutines.delay(180)
         val next = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
@@ -155,9 +159,13 @@ internal fun DriveScreen(files: List<CloudFileEntity>, folders: List<ManagedFold
         resolvedScope = browsingScope
     }
     val visible = visibleSnapshot.orEmpty()
-    val gridRows = remember(visible) { visible.chunked(2) }
     LaunchedEffect(query, kind, folderId, starredOnly) { selected = emptySet() }
-    LaunchedEffect(files) { val keys = files.map { it.key }.toSet(); selected = selected.intersect(keys) }
+    LaunchedEffect(filesKey) {
+        val keys = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+            files.mapTo(HashSet(files.size)) { it.key }
+        }
+        selected = selected.intersect(keys)
+    }
     BackHandler(enabled = folderId != null || query.isNotEmpty() || kind != FileKind.ALL || selected.isNotEmpty() || starredOnly) {
         when {
             selected.isNotEmpty() -> selected = emptySet()
@@ -178,7 +186,7 @@ internal fun DriveScreen(files: List<CloudFileEntity>, folders: List<ManagedFold
             }
         }.asReversed()
     }
-    Column(Modifier.fillMaxSize()) {
+    Column(Modifier.fillMaxSize().pageEntrance(folderId to kind)) {
     if (sharing) { LinearProgressIndicator(Modifier.fillMaxWidth()); Text("Preparing verified file for sharing…", Modifier.padding(horizontal = 20.dp), style = MaterialTheme.typography.bodySmall) }
     if (selected.isNotEmpty()) Row(Modifier.fillMaxWidth().horizontalScroll(com.allen.televault.core.common.rememberTrackedScrollState()).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
         Text("${selected.size} selected", Modifier.padding(horizontal = 8.dp))
@@ -249,9 +257,13 @@ internal fun DriveScreen(files: List<CloudFileEntity>, folders: List<ManagedFold
                     if (auth.step != AuthStep.READY || destination == null) OutlinedButton(onClick = onConnect) { Text("Set up storage") }
                 })
         } else if (grid) {
-            items(gridRows, key = { row -> row.joinToString { it.key } }, contentType = { "file-grid-row" }) { row ->
+            items(count = (visible.size + 1) / 2,
+                key = { index -> visible[index * 2].key }, contentType = { "file-grid-row" }) { rowIndex ->
                 Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    row.forEach { file ->
+                    repeat(2) { column ->
+                        val file = visible.getOrNull(rowIndex * 2 + column)
+                        if (file == null) { Spacer(Modifier.weight(1f)); return@repeat }
+                        key(file.key) {
                         Surface(shape = RoundedCornerShape(12.dp), color = if (file.key in selected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
                             modifier = Modifier.weight(1f).combinedClickable(onClick = { open(file) }, onLongClick = { toggle(file) })) {
                             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -261,15 +273,15 @@ internal fun DriveScreen(files: List<CloudFileEntity>, folders: List<ManagedFold
                                 IconButton(onClick = { actionFile = file }, modifier = Modifier.align(Alignment.End)) { Icon(Icons.Default.MoreVert, "Actions for ${file.name}") }
                             }
                         }
+                        }
                     }
-                    if (row.size == 1) Spacer(Modifier.weight(1f))
                 }
             }
         } else {
             items(visible, key = { it.key }, contentType = { "file-row" }) { file ->
                 ListItem(modifier = Modifier.combinedClickable(onClick = { open(file) }, onLongClick = { toggle(file) }),
                     headlineContent = { Text(file.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                    supportingContent = { Text("${humanSize(file.size)} · ${date(file.uploadedAt)}${if (query.isNotBlank() && file.folder.isNotBlank()) " · ${file.folder}" else ""}") },
+                    supportingContent = { Text(remember(file.size, file.uploadedAt, file.folder, query.isNotBlank()) { "${humanSize(file.size)} · ${date(file.uploadedAt)}${if (query.isNotBlank() && file.folder.isNotBlank()) " · ${file.folder}" else ""}" }) },
                     leadingContent = { Surface(color = MaterialTheme.colorScheme.primaryContainer, shape = RoundedCornerShape(10.dp)) { Icon(if (file.key in selected) Icons.Default.CheckCircle else if (file.key in starred) Icons.Default.Star else fileIcon(file.mimeType), null, Modifier.padding(12.dp), tint = MaterialTheme.colorScheme.primary) } },
                     trailingContent = { IconButton(onClick = { actionFile = file }) { Icon(Icons.Default.MoreVert, "Actions for ${file.name}") } },
                     colors = ListItemDefaults.colors(containerColor = if (file.key in selected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surface))
@@ -299,10 +311,8 @@ internal fun DriveScreen(files: List<CloudFileEntity>, folders: List<ManagedFold
         Text("This permanently removes the selected Telegram messages and their cloud originals. It cannot be undone. Device originals are kept.\n\n" + deleting.take(5).joinToString("\n") { it.name } + if (deleting.size > 5) "\n…and ${deleting.size - 5} more" else "")
     }, confirmButton = { TextButton(onClick = { val confirmed = deleting; deleting = emptyList(); selected = emptySet(); vm.deleteFiles(confirmed) }, enabled = !busy) { Text("Delete permanently") } }, dismissButton = { TextButton(onClick = { deleting = emptyList() }) { Text("Keep files") } })
     if (bulkMove.isNotEmpty()) AlertDialog(onDismissRequest = { bulkMove = emptyList() }, title = { Text("Move ${bulkMove.size} files") }, text = {
-        Column(Modifier.heightIn(max = 400.dp).verticalScroll(com.allen.televault.core.common.rememberTrackedScrollState())) {
-            fun move(id: String?) { val chosen = bulkMove; bulkMove = emptyList(); selected = emptySet(); vm.moveFiles(chosen, id) }
-            TextButton(onClick = { move(null) }, enabled = !busy) { Text("My Drive") }
-            folders.sortedBy { managedPath(folders, it.id) }.forEach { folder -> TextButton(onClick = { move(folder.id) }, enabled = !busy) { Text(managedPath(folders, folder.id)) } }
+        FolderMoveChoices(folders, 400.dp, enabled = !busy) { id ->
+            val chosen = bulkMove; bulkMove = emptyList(); selected = emptySet(); vm.moveFiles(chosen, id)
         }
     }, confirmButton = { TextButton(onClick = { bulkMove = emptyList() }) { Text("Cancel") } })
     if (createDialog) AlertDialog(onDismissRequest = { createDialog = false }, title = { Text("Create folder") },
@@ -314,20 +324,41 @@ internal fun DriveScreen(files: List<CloudFileEntity>, folders: List<ManagedFold
         confirmButton = { TextButton(onClick = { renameTarget = null; vm.renameFolder(target.id, folderName) }, enabled = folderName.isNotBlank()) { Text("Save") } },
         dismissButton = { TextButton(onClick = { renameTarget = null }) { Text("Cancel") } }) }
     moveTarget?.let { file -> AlertDialog(onDismissRequest = { moveTarget = null }, title = { Text("Move ${file.name}") },
-        text = { Column(Modifier.heightIn(max = 420.dp).verticalScroll(com.allen.televault.core.common.rememberTrackedScrollState())) {
-            TextButton(onClick = { moveTarget = null; vm.moveFile(file, null) }) { Text("My Drive") }
-            folders.sortedBy { managedPath(folders, it.id) }.forEach { target ->
-                TextButton(onClick = { moveTarget = null; vm.moveFile(file, target.id) }) { Text(managedPath(folders, target.id)) }
-            }
-        } }, confirmButton = { TextButton(onClick = { moveTarget = null }) { Text("Cancel") } }) }
+        text = { FolderMoveChoices(folders, 420.dp) { id -> moveTarget = null; vm.moveFile(file, id) } },
+        confirmButton = { TextButton(onClick = { moveTarget = null }) { Text("Cancel") } }) }
+}
+
+@Composable
+private fun FolderMoveChoices(folders: List<ManagedFolderEntity>, maxHeight: androidx.compose.ui.unit.Dp,
+    enabled: Boolean = true, onMove: (String?) -> Unit) {
+    val folderKey = FolderSnapshotKey(folders)
+    val snapshot by produceState<Pair<List<ManagedFolderEntity>, List<FolderMoveChoice>>?>(null, folderKey) {
+        value = null
+        value = folders to kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { folderMoveChoices(folders) }
+    }
+    val choices = snapshot?.takeIf { it.first === folders }?.second
+    val state = rememberLazyListState()
+    com.allen.televault.core.common.TrackScrolling(state)
+    LazyColumn(Modifier.fillMaxWidth().heightIn(max = maxHeight), state = state) {
+        item(key = "root") { TextButton(onClick = { onMove(null) }, enabled = enabled) { Text("My Drive") } }
+        if (choices == null) item(key = "loading") { CircularProgressIndicator(Modifier.size(24.dp)) }
+        else items(choices.orEmpty(), key = { "folder:${it.id}" }) { choice ->
+            TextButton(onClick = { onMove(choice.id) }, enabled = enabled) { Text(choice.path) }
+        }
+    }
+}
+
+private class FolderSnapshotKey(val folders: List<ManagedFolderEntity>) {
+    override fun equals(other: Any?): Boolean = other is FolderSnapshotKey && folders === other.folders
+    override fun hashCode(): Int = System.identityHashCode(folders)
+}
+
+private class FilesSnapshotKey(val files: List<CloudFileEntity>) {
+    override fun equals(other: Any?): Boolean = other is FilesSnapshotKey && files === other.files
+    override fun hashCode(): Int = System.identityHashCode(files)
 }
 private fun managedPath(folders: List<ManagedFolderEntity>, id: String): String {
-    val byId = folders.associateBy { it.id }
-    val parts = mutableListOf<String>()
-    var node = byId[id]
-    var remaining = 32
-    while (node != null && remaining-- > 0) { parts.add(node.name); node = node.parentId?.let(byId::get) }
-    return parts.asReversed().joinToString("/")
+    return managedFolderPath(folders.associateBy { it.id }, id)
 }
 
 private fun fileIcon(mime: String): ImageVector = when { mime.startsWith("image/") -> Icons.Default.Image; mime.startsWith("video/") -> Icons.Default.Videocam; mime.startsWith("audio/") -> Icons.Default.AudioFile; mime == "application/pdf" -> Icons.Default.PictureAsPdf; mime.contains("zip") -> Icons.Default.FolderZip; else -> Icons.AutoMirrored.Filled.InsertDriveFile }
