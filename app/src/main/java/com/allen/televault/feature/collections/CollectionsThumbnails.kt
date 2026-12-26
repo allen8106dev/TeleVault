@@ -14,7 +14,7 @@ import com.allen.televault.data.local.CloudFileEntity
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.distinctUntilChanged
-import com.allen.televault.core.common.viewport
+import com.allen.televault.core.common.settledViewports
 
 /** Visible indices refer directly to this grid's items; discard stale layout information. */
 internal fun collectionThumbnailWindow(
@@ -49,7 +49,7 @@ internal fun ThumbnailWindowEffect(
         if (initialCloud.isNotEmpty()) vm.thumbnailWindow(consumer, initialCloud, emptySet())
     }
     LaunchedEffect(consumer, items, gridState) {
-        snapshotFlow { gridState.viewport() }.map {
+        gridState.settledViewports().map {
             val visible = gridState.layoutInfo.visibleItemsInfo.map { it.index to it.key }
             collectionThumbnailWindow(items, visible) // null keeps the previous window until layout is ready
         }.filterNotNull().distinctUntilChanged().collect { (cloudFiles, visible) -> vm.thumbnailWindow(consumer, cloudFiles, visible) }

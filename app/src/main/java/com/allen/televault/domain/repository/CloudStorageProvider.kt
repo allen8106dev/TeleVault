@@ -17,8 +17,14 @@ interface AuthenticationRepository {
 interface CloudStorageProvider : AuthenticationRepository {
     suspend fun currentAccountId(): Long
     suspend fun discoverDestinations(): List<Destination>
+    suspend fun searchDestinations(name: String): List<Destination> =
+        discoverDestinations().filter { it.title.contains(name, ignoreCase = true) }
     suspend fun verifyDestination(chatId: Long): Destination
     suspend fun createDestination(): Destination
+    suspend fun createNamedDestination(title: String): Destination {
+        require(title == "TeleVault")
+        return createDestination()
+    }
     suspend fun upload(chatId: Long, file: File, metadata: FileMetadata, onProgress: suspend (Long) -> Unit, onPending: suspend (Long) -> Unit): CloudFile
     /** Resolves one durable message reference left by an interrupted upload, when the provider supports it. */
     suspend fun resolvePendingUpload(chatId: Long, messageId: Long): CloudFile? = null

@@ -159,7 +159,7 @@ private val media: DeviceMediaRepository,) {
     }
     suspend fun restoreDestination(): Boolean = cloudDestination.restore()
     suspend fun selectDestination(id: Long) = cloudDestination.select(id)
-    suspend fun createDestination() = cloudDestination.create()
+    suspend fun createDestination(name: String = "") = cloudDestination.create(name)
     fun files(account: Long, chat: Long) = cloudCatalog.files(account, chat)
     fun storageStats(account: Long, chat: Long): Flow<CloudStorageStats> = cloudCatalog.storageStats(account, chat)
     fun folders(account: Long, chat: Long) = cloudCatalog.folders(account, chat)
@@ -201,6 +201,28 @@ private val media: DeviceMediaRepository,) {
     suspend fun renameFolder(folderId: String, rawName: String) = cloudFolders.rename(folderId, rawName)
     suspend fun moveFile(file: CloudFileEntity, folderId: String?) = cloudFolders.moveFile(file, folderId)
     suspend fun renameFile(file: CloudFileEntity, name: String) = cloudFolders.renameFile(file, name)
+    internal suspend fun restoreLibraryFolder(account: Long, chat: Long, path: String) {
+        cloudFolders.ensureFolderPath(account, chat, path)
+    }
+    internal suspend fun queueLibraryCopy(account: Long, chat: Long, encrypted: ByteArray,
+        marker: (String) -> AppMetadataEntity?): String {
+        preparePeopleDestination(account, chat)
+        val id = UUID.randomUUID().toString()
+        val directory = File(context.noBackupFilesDir, "upload_staging/$id")
+        check(directory.mkdirs())
+        val source = File(directory, "library.source")
+        try {
+            source.writeBytes(encrypted)
+            dao.queueCopy(TransferEntity(id, account, chat, TransferDirection.UPLOAD.name,
+                name = "TeleVault-${System.currentTimeMillis()}.tvault", sourceUri = "tvault-library:$id",
+                mimeType = "application/vnd.televault.library", totalBytes = source.length()), marker(id))
+        } catch (error: Exception) {
+            source.delete()
+            throw error
+        }
+        schedule(id)
+        return id
+    }
     suspend fun queueUpload(uris: List<Uri>): Int = withContext(Dispatchers.IO) {
         val account = provider.currentAccountId()
         val chat = requireNotNull(destination.value) { "Choose a private storage channel in Settings first." }
@@ -301,7 +323,7 @@ private val media: DeviceMediaRepository,) {
             "This item changed while you were reviewing it. Reopen Transfers and check its current status."
         }
         check(dao.byMetadataId(current.accountId, current.chatId, current.id) == null) {
-            "The cloud index now contains this upload. Rebuild the index before retrying."
+            "This upload is already in your library. Sync your library before retrying."
         }
         check(dao.requeueAmbiguousBackupAfterConfirmedAbsence(id, current.accountId, current.chatId, expectedMessageId) == 1) {
             "This item changed while you were reviewing it. Reopen Transfers and check its current status."
@@ -322,7 +344,7 @@ private val media: DeviceMediaRepository,) {
         check(transfer.accountId == provider.currentAccountId())
         if (TransferState.valueOf(transfer.state) in TransferRules.terminal) return
         dao.state(id, TransferState.CANCELLED.name, if (transfer.direction == TransferDirection.UPLOAD.name && transfer.pendingMessageId != null)
-            "Stopped locally. Telegram may already have accepted this upload. Rebuild the cloud index to reconcile it." else null)
+            "Stopped locally. Telegram may already have accepted this upload. Sync your library to check its status." else null)
         transfers.cancelUniqueWork(id)
     }
     suspend fun logout() {
@@ -341,7 +363,7 @@ private val media: DeviceMediaRepository,) {
             try {
                 withTimeout(45_000) { provider.auth.first { it.step !in setOf(AuthStep.STARTING, AuthStep.CLOSING) && (it.step != AuthStep.READY || it.accountId != 0L) } }
                 check(provider.currentAccountId() == transfer.accountId) { "Reconnect the account that queued this transfer." }
-                check(transfer.state == TransferState.QUEUED.name) { "This transfer was interrupted. Rebuild your cloud index before retrying." }
+                check(transfer.state == TransferState.QUEUED.name) { "This transfer was interrupted. Sync your library before retrying." }
                 state(id, TransferState.PREPARING)
                 if (transfer.direction == TransferDirection.UPLOAD.name) {
                     check(preferences.destination(transfer.accountId) == transfer.chatId) { "The storage destination changed. This upload is suspended." }
@@ -377,7 +399,7 @@ private val media: DeviceMediaRepository,) {
                             onUploadProgress(bytes)
                         }
                     },
-                    onPending = { messageId -> check(dao.pending(id, messageId) == 1) { "Transfer was cancelled after sending. Rebuild your index to reconcile." } })
+                    onPending = { messageId -> check(dao.pending(id, messageId) == 1) { "Transfer was cancelled after sending. Sync your library to reconcile." } })
                     ensureNotCancelled(id)
                     state(id, TransferState.VERIFYING)
                     dao.confirm(cloud, id)
@@ -386,7 +408,7 @@ private val media: DeviceMediaRepository,) {
                     cleanupStage(transfer)
                 } else {
                     downloadStage = "locating the cloud file"
-                    val file = requireNotNull(dao.file(requireNotNull(transfer.cloudKey))) { "Rebuild the cloud index to locate this file." }
+                    val file = requireNotNull(dao.file(requireNotNull(transfer.cloudKey))) { "Sync your library to locate this file." }
                     state(id, TransferState.DOWNLOADING)
                     val budget = preferences.values.first().cacheMb * 1024L * 1024
                     downloadStage = "checking for an existing local copy"
@@ -439,7 +461,7 @@ private val media: DeviceMediaRepository,) {
                 withContext(NonCancellable) {
                     val current = dao.transfer(id)
                     if (current != null && current.state !in TransferRules.terminal.map { it.name })
-                        dao.state(id, TransferState.FAILED.name, "Transfer interrupted. Rebuild the cloud index before retrying; Telegram may have accepted an upload.")
+                        dao.state(id, TransferState.FAILED.name, "Transfer interrupted. Sync your library before retrying; Telegram may have accepted an upload.")
                 }
                 throw cancelled
             } catch (exception: Exception) {
@@ -496,7 +518,10 @@ private val media: DeviceMediaRepository,) {
         var total = 0L
         val digest = MessageDigest.getInstance("SHA-256")
         try {
-            context.contentResolver.openInputStream(original.sourceUri.toUri()).use { input ->
+            val stream = if (original.sourceUri == "tvault-library:${original.id}") {
+                File(directory, "library.source").inputStream()
+            } else context.contentResolver.openInputStream(original.sourceUri.toUri())
+            stream.use { input ->
                 requireNotNull(input) { "Cannot read this file. Choose it again in the file picker." }
                 file.outputStream().use { output ->
                     val buffer = ByteArray(256 * 1024)
@@ -951,7 +976,7 @@ private val media: DeviceMediaRepository,) {
             is DownloadIoStageException -> error.message ?: "The download failed during file I/O."
             is SecurityException -> "Access to this file expired. Select it again in Android's file picker."
             is java.io.IOException -> "A file could not be read or written. Check free space and try again."
-            is TimeoutCancellationException -> "The operation timed out. Check your connection and rebuild the cloud index before retrying an upload."
+            is TimeoutCancellationException -> "The operation timed out. Check your connection and sync your library before retrying an upload."
             else -> error.message?.take(280) ?: "The operation could not be completed. Please retry."
         }
 }}

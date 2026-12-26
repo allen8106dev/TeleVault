@@ -1,5 +1,35 @@
 # TeleVault
 
+## Build and scroll verification (2026-12-27)
+
+All variants compile the same app sources. Release now enables the R8 optimization also used by the non-debuggable `performance` variant. Debug remains debuggable and unoptimized, so use the optimized variant when checking release-like scrolling. On the connected Xiaomi, an in-place performance APK update kept the existing package install date. Under the same eight 95 ms swipe settings, the earlier debug run measured 69/120 janky frames (57.50%); the updated optimized build measured 3/257 (1.17%). The comparison script passed; main-work p95 fell from 79.21 ms to 2.90 ms and presentation-interval p95 from 99.67 ms to 16.78 ms.
+
+The required debug assembly, 360 unit tests, debug lint and Android-test APK assembly passed. Lint reported 0 errors and 55 warnings. The Android-test APK was assembled but not run on the phone. Live Telegram flows and library restore remain unverified.
+
+## Simpler setup and navigation (2026-12-26)
+
+**Backup** shows one status, progress and the last verified backup date. Expand Transfers for individual items, retries and cancellation. For a manual scan, open the account panel and choose Back up now. On Android 13 and later, the app asks for notification permission after sign-in outside Backup.
+
+**Drive** is the new name for Files. The Filter menu includes starred items and file types. The three-dot menu keeps file actions together and asks for confirmation before deletion. In **Settings > Private Storage**, search by channel name or choose a name when creating your first vault. A new name keeps the TeleVault prefix for discovery. Sync library refreshes the selected channel without creating a new one.
+
+Verification for this UI pass included both debug APK builds and 360 passing unit tests. Lint reported 0 errors and 55 warnings. Device interactions and live Telegram flows remain unverified.
+
+## Encrypted library backup (2026-12-26)
+
+In **Settings > Library backup**, connect Telegram, choose your private storage and recover its cloud index. Choose **Back up library**, enter a recovery passphrase of at least 12 characters twice, and keep it outside the app. You can opt into daily copies of changes on unmetered networks. Check **Backup** for verified completion before relying on a copy.
+
+After reinstalling, sign in to the same account, select the same channel, rebuild the index and choose **Restore** beside a saved copy. Enter the original passphrase. Restore before running a new People scan. Existing face assignments are preserved. Each encrypted `.tvault` file is a separate version in Files. Turning off future copies or forgetting People does not erase old copies.
+
+The copy includes People names, face patterns, grouping decisions, albums, folders and stars. Back up the actual photos and files separately. Device-only links depend on the original MediaStore entries remaining available. Sessions, API credentials, permissions, settings, Bin state, caches and transfer history are excluded. Copies are limited to 24 MiB. Live recovery and daily scheduling still need device verification.
+
+Debug app and Android-test APK assembly passed, as did 357 host tests. Debug lint reported 0 errors and 70 warnings. Live restore, daily execution and scroll timing remain unverified.
+
+## Browsing and controls (2026-12-26)
+
+Use the menu for Photos, Files, Backup and Settings. In Photos, the bottom bar switches between the timeline and Collections and opens search. In Files, clear active type and star filters together with the crossed-out filter button. Tap anywhere on a network preference row to change it.
+
+For scroll regression checks, capture matching reports with `scripts/measure_scroll.py` on the same device, build type, timeline position and cache conditions. Run `python scripts/check_scroll.py before.json after.json`. The comparison flags p95 increases above 15% by default. Repeat noisy runs before drawing conclusions.
+
 ## Selecting photos (2026-12-22)
 
 Long-press a photo to select it. Memories stays in place while you select photos. Drag across other photos to extend the selection, or drag to an edge to scroll through more rows.

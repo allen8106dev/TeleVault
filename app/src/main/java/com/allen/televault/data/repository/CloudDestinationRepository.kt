@@ -44,18 +44,25 @@ internal class CloudDestinationRepository(
         destination.value = verified
     }
 
-    suspend fun create() = destinationMutex.withLock {
+    suspend fun create(name: String = "") = destinationMutex.withLock {
+        val title = storageTitle(name)
         val account = provider.currentAccountId()
         check(preferences.destination(account) == 0L) { "A storage destination is already configured. Restore it before creating another." }
         val candidates = provider.discoverDestinations()
-        check(candidates.isEmpty()) { "A TeleVault channel already exists. Choose it from Find existing storage to avoid duplicates." }
+        check(candidates.isEmpty()) { "You already have a vault. Choose it from your existing storage." }
         check(!preferences.creationPending(account)) { "A previous creation attempt has an uncertain result. Find existing storage in Telegram before trying again; automatic channel recreation is disabled." }
         preferences.creationPending(account, true)
         val backup = preferences.backup.first()
         if (backup.account == account) preferences.backup(backup.copy(enabled = false, paused = true))
-        val created = provider.createDestination()
+        val created = if (title == "TeleVault") provider.createDestination() else provider.createNamedDestination(title)
         preferences.destination(account, created.id)
         preferences.creationPending(account, false)
         destination.value = created
     }
+}
+
+internal fun storageTitle(name: String): String {
+    val clean = name.trim()
+    require(clean.length <= 80 && clean.none(Char::isISOControl)) { "Use up to 80 characters for the storage name." }
+    return if (clean.isEmpty() || clean.equals("TeleVault", true)) "TeleVault" else "TeleVault - $clean"
 }

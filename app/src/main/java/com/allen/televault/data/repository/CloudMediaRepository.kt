@@ -136,7 +136,7 @@ internal class CloudMediaRepository(
 
     private fun requireUnchangedMedia(current: CloudFileEntity, refreshed: CloudFileEntity) {
         if (refreshed.id != current.id || refreshed.sha256 != current.sha256 || refreshed.size != current.size)
-            throw IllegalStateException("Telegram metadata changed. The cloud index was refreshed; reopen this item to load its current version.")
+            throw IllegalStateException("Telegram metadata changed. Your library was refreshed. Reopen this item.")
     }
 
     private suspend fun viewMediaCurrent(file: CloudFileEntity, progress: (Long) -> Unit, verifying: () -> Unit, ready: suspend (File) -> Unit) {

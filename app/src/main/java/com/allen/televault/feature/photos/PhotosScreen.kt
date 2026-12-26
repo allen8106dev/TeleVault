@@ -9,13 +9,14 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
-import android.app.Activity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.BackHandler
-import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.*
 import androidx.compose.foundation.*
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.*
@@ -162,6 +163,7 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
     var zoomMode by rememberSaveable { mutableIntStateOf(1) }
     val columns = PhotoBrowsePolicy.columns(zoomMode)
     var memoryViewer by remember(auth.accountId, destinationId) { mutableStateOf<List<GalleryItem>>(emptyList()) }
+    var memoryViewerInitial by remember(auth.accountId, destinationId) { mutableIntStateOf(0) }
     val today = java.time.LocalDate.now()
     val filterScope = "$source|$searchQuery|$mediaType|$today"
     LaunchedEffect(query) { kotlinx.coroutines.delay(180); searchQuery = query }
@@ -184,11 +186,9 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
     var pendingFreeUpWorkflow by remember { mutableStateOf(false) }
     var freeUpRefreshReady by remember { mutableStateOf(false) }
     var freeUpScanId by remember { mutableStateOf<Long?>(null) }
-    var selectionScan by remember { mutableStateOf<VaultViewModel.FreeSpaceState?>(null) }
     var shareInProgress by remember { mutableStateOf(false) }
     fun exitSelection() {
         selection.clear()
-        selectionScan = null
         freeUpScanId = null
         selectionMode = false
         vm.highlightedMediaAction.value = null
@@ -197,7 +197,7 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
     DisposableEffect(Unit) { onDispose { exitSelection(); vm.cancelFreeUpScan(); vm.thumbnailWindow("photos", emptyList()) } }
     LaunchedEffect(auth.accountId, selectedDestination?.id) {
         showFreeSpaceReview = false
-        viewer = null; memoryViewer = emptyList(); vm.closeMedia(); exitSelection()
+        viewer = null; memoryViewer = emptyList(); memoryViewerInitial = 0; vm.closeMedia(); exitSelection()
         pendingFreeUpWorkflow = false
         freeUpScanId = null
         vm.cancelFreeUpScan()
@@ -318,15 +318,12 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
     }
     val scope = rememberCoroutineScope()
     val freeUpSelectionEnabled by produceState(false, selectionSummary, gallerySnapshot, auth, destinationId,
-        filesLoaded, mediaRefreshFailed, freeUpScanId, selectionScan, freeSpace.scanning) {
+        filesLoaded, mediaRefreshFailed, freeSpace.scanning) {
         value = false
         if (selectionSummary.selectedCount == 0 || freeSpace.scanning || !filesLoaded || mediaRefreshFailed ||
             auth.step != AuthStep.READY || Build.VERSION.SDK_INT < 30) return@produceState
         val selectedItems = selection.selectedItems()
-        val covered = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
-            selectionScan?.coversSelection(freeUpScanId, selectedItems, localPhotoByUri, cloudByKey, auth.accountId, destinationId) == true
-        }
-        value = covered || selectedItems.isNotEmpty() && selectedItems.all { item ->
+        value = selectedItems.isNotEmpty() && selectedItems.all { item ->
             vm.canOfferFreeUpSpace(item.deviceUri?.let(localPhotoByUri::get), item.cloudKey?.let(cloudByKey::get))
         }
     }
@@ -337,9 +334,11 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
         }
         launch {
             snapshotFlow {
-                val items = gridState.layoutInfo.visibleItemsInfo
-                Triple(items.firstOrNull()?.key, items.lastOrNull()?.key, gridState.isScrollInProgress || scrubbing.value)
-            }.map { (first, last, scrolling) -> if (scrolling) null else first to last }
+                if (gridState.isScrollInProgress || scrubbing.value) null else {
+                    val items = gridState.layoutInfo.visibleItemsInfo
+                    items.firstOrNull()?.key to items.lastOrNull()?.key
+                }
+            }
                 .distinctUntilChanged().collectLatest { settled ->
                 if (settled == null) {
                     // Reconciliation launches its own jobs. Cancel them explicitly when the
@@ -477,21 +476,19 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
             vm.highlightedMediaAction.value = null
             return@LaunchedEffect
         }
-        selection.updateMediaAndSelect(gallerySelectables, localPhotoByUri, eligibleKeys) { month(it.createdAt) }
-        // Keep the source scan while reviewing a subset, including when verification is cancelled.
-        selectionScan = freeSpace
-        // This effect is keyed by pendingFreeUpWorkflow. Clear it only after the
-        // suspending selection update, otherwise recomposition cancels our own work.
-        selectionMode = true
-        vm.highlightedMediaAction.value = VaultViewModel.MediaAction.FreeUpSpace
+        showFreeSpaceReview = true
         pendingFreeUpWorkflow = false
     }
 
-    Box(Modifier.fillMaxSize().pageEntrance(peopleVisible to photosTab)) {
+    Box(Modifier.fillMaxSize()) {
+        Box(Modifier.matchParentSize().pageEntrance(peopleVisible to photosTab)) {
         // Main content area – either timeline or collections
         if (peopleVisible) {
             peoplePageState.SaveableStateProvider("people:${auth.accountId}:$destinationId") {
-                PeopleScreen(vm, libraryItems, onBack = { peopleVisible = false; initialPersonId = null }, onPhoto = { memoryViewer = listOf(it) }, onConnect = onConnect, initialPersonId = initialPersonId)
+                PeopleScreen(vm, libraryItems, onBack = { peopleVisible = false; initialPersonId = null }, onPhoto = { items, initial ->
+                    memoryViewer = items
+                    memoryViewerInitial = initial
+                }, onConnect = onConnect, initialPersonId = initialPersonId)
             }
         } else if (photosTab == 1) {
             // Collections tab
@@ -504,7 +501,7 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
                 deviceMediaCount = deviceMediaCount,
                 binnedCount = binnedMedia.size,
                 galleryItems = libraryItems,
-                onOpenViewer = { memoryViewer = listOf(it) },
+                onOpenViewer = { memoryViewerInitial = 0; memoryViewer = listOf(it) },
                 onOpenPeople = { initialPersonId = it; peopleVisible = true },
                 onBackToPhotos = { photosTab = 0 },
                 modifier = Modifier.fillMaxSize().padding(bottom = 80.dp),
@@ -682,15 +679,15 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
                         ) {
                             if (showMemories) {
                                 item(key = "memories", span = { GridItemSpan(maxLineSpan) }, contentType = "memories") {
-                                    MemoryStrip(gallerySnapshot.memories, vm, enabled = !selectionMode, onOpen = { memoryViewer = it })
+                                    MemoryStrip(gallerySnapshot.memories, vm, enabled = !selectionMode, onOpen = { memoryViewerInitial = 0; memoryViewer = it })
                                 }
                             }
                             gallerySections.forEach { (month, items) ->
                                 item(span = { GridItemSpan(maxLineSpan) }, key = "month:$month", contentType = "month-header") {
-                                    val monthSelection by selection.groupState(month).collectAsStateWithLifecycle()
+                                    val monthSelection = if (selectionMode) selection.groupState(month).collectAsStateWithLifecycle().value else null
                                     Row(Modifier.fillMaxWidth().height(64.dp).padding(start = 16.dp, end = 8.dp, top = 12.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                                         Text(month, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-                                        if (selectionMode && monthSelection.totalCount > 0) TextButton(onClick = {
+                                        if (monthSelection != null && monthSelection.totalCount > 0) TextButton(onClick = {
                                             val totalSelected = selection.summary.value.selectedCount
                                             if (monthSelection.allSelected && monthSelection.selectedCount == totalSelected && GallerySelection.shouldExitAfterDeselect(totalSelected)) exitSelection()
                                             else scope.launch { selection.toggleGroup(month) }
@@ -790,53 +787,54 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
             peoplePageState.SaveableStateProvider("search:${auth.accountId}:$destinationId") {
             PhotoSearchScreen(vm, libraryItems, searchCategory,
                 onBack = { searchVisible = false }, onPeople = { initialPersonId = it; peopleVisible = true },
-                onPhoto = { memoryViewer = listOf(it) })
+                onPhoto = { memoryViewerInitial = 0; memoryViewer = listOf(it) })
             }
         }
+        }
         // Floating Photos/Collections navigation bar
-        val navBarInsets = WindowInsets.navigationBars.asPaddingValues()
         AnimatedVisibility(
             visible = !selectionMode && !peopleVisible && !searchVisible,
-            enter = slideInVertically { it } + fadeIn(),
-            exit = slideOutVertically { it } + fadeOut(),
+            enter = slideInVertically(androidx.compose.animation.core.tween(190)) { it / 2 } + fadeIn(),
+            exit = slideOutVertically(androidx.compose.animation.core.tween(140)) { it / 2 } + fadeOut(),
             modifier = Modifier.align(Alignment.BottomCenter),
         ) {
-            Box(
-                modifier = Modifier.padding(bottom = maxOf(navBarInsets.calculateBottomPadding(), 8.dp) + 8.dp, start = 16.dp, end = 16.dp)
+            Surface(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp).widthIn(max = 318.dp),
+                shape = RoundedCornerShape(32.dp),
+                shadowElevation = 5.dp,
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
             ) {
-                Surface(
-                    shape = RoundedCornerShape(50),
-                    tonalElevation = 8.dp,
-                    shadowElevation = 6.dp,
-                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                Row(
+                    modifier = Modifier.padding(4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        listOf("Photos" to Icons.Default.PhotoLibrary, "Collections" to Icons.Default.FolderSpecial).forEachIndexed { index, (label, icon) ->
-                            val selected = photosTab == index
-                            Surface(
-                                onClick = { photosTab = index },
-                                shape = RoundedCornerShape(50),
-                                color = if (selected) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent,
-                                contentColor = if (selected) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.height(40.dp),
-                            ) {
+                    Row(Modifier.weight(1f).selectableGroup(), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                        listOf("Photos", "Collections").forEachIndexed { index, label ->
+                                val selected = photosTab == index
+                                val fill by animateColorAsState(
+                                    if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent,
+                                    animationSpec = androidx.compose.animation.core.tween(160), label = "Tab background",
+                                )
+                                val ink = if (selected) MaterialTheme.colorScheme.onPrimaryContainer
+                                    else MaterialTheme.colorScheme.onSurfaceVariant
                                 Row(
-                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    Modifier.weight(if (index == 0) .88f else 1.12f).heightIn(min = 48.dp)
+                                        .clip(RoundedCornerShape(24.dp)).background(fill)
+                                        .selectable(selected, role = Role.Tab) { photosTab = index }
+                                        .padding(horizontal = 4.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
-                                    Icon(icon, null, Modifier.size(18.dp))
-                                    Text(label, style = MaterialTheme.typography.labelLarge, fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal)
+                                    Text(label, color = ink, style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                        maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
                                 }
                             }
-                        }
-                        FilledTonalIconButton(onClick = { searchCategory = "All"; searchVisible = true }, modifier = Modifier.size(40.dp)) {
-                            Icon(Icons.Default.Search, "Search photos")
-                        }
+                    }
+                    Spacer(Modifier.width(10.dp))
+                    FilledIconButton(onClick = { searchCategory = "All"; searchVisible = true },
+                        modifier = Modifier.size(48.dp)) {
+                        Icon(Icons.Default.Search, "Search photos")
                     }
                 }
             }
@@ -855,7 +853,7 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
                 vm.highlightedMediaAction.value = VaultViewModel.MediaAction.FreeUpSpace
                 scope.launch {
                     if (!filesLoaded) {
-                        vm.message.value = "Wait for the cloud index to finish loading before verifying local backups."
+                        vm.message.value = "Wait for your library to load before verifying local backups."
                         return@launch
                     }
                     val photos = selection.selectedPhotos()
@@ -898,7 +896,7 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
                         val uris = selected.map { item ->
                             item.deviceUri?.toUri() ?: item.cloudKey?.let { key ->
                                 val cloud = files.firstOrNull { it.key == key }
-                                    ?: error("A selected cloud item is unavailable. Refresh the cloud index and try again.")
+                                    ?: error("A selected cloud item is unavailable. Sync your library and try again.")
                                 vm.prepareShareUri(cloud)
                             } ?: error("A selected item is unavailable to share.")
                         }
@@ -979,10 +977,10 @@ internal fun PhotosScreen(vm: VaultViewModel, auth: AuthState, onConnect: () -> 
         val initial = galleryPositions[selected.key] ?: 0
         PhotoViewer(gallery, initial, vm, onDismiss = { viewer = null }, onDownload = { file -> viewer = null; onCloudFile(file) }, onBackup = { uri -> viewer = null; vm.upload(listOf(uri.toUri())) })
     }
-    if (memoryViewer.isNotEmpty()) PhotoViewer(memoryViewer, 0, vm,
-        onDismiss = { memoryViewer = emptyList() },
-        onDownload = { file -> memoryViewer = emptyList(); onCloudFile(file) },
-        onBackup = { uri -> memoryViewer = emptyList(); vm.upload(listOf(uri.toUri())) })
+    if (memoryViewer.isNotEmpty()) PhotoViewer(memoryViewer, memoryViewerInitial, vm,
+        onDismiss = { memoryViewer = emptyList(); memoryViewerInitial = 0 },
+        onDownload = { file -> memoryViewer = emptyList(); memoryViewerInitial = 0; onCloudFile(file) },
+        onBackup = { uri -> memoryViewer = emptyList(); memoryViewerInitial = 0; vm.upload(listOf(uri.toUri())) })
 }
 
 @Composable
@@ -1057,73 +1055,39 @@ internal fun GalleryFreeSpaceReview(
 ) {
     if (!visible) return
     val state by vm.freeSpace.collectAsStateWithLifecycle()
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    var confirmDelete by remember { mutableStateOf(false) }
-    var preparing by remember { mutableStateOf(false) }
-    var preparationError by remember { mutableStateOf<String?>(null) }
-    val deleteConsent = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
-        scope.launch {
-            try {
-                vm.finishFreeUpDeletion(result.resultCode == Activity.RESULT_OK)
-            } finally {
-                preparing = false
-                onOperationFinished()
-            }
-        }
-    }
+    val deletion = rememberFreeUpSpaceDeletionController(vm, onOperationFinished)
+    var showPreview by remember { mutableStateOf(false) }
+    val eligible = remember(state.eligible, state.selectedUris) { state.eligible.filter { it.photo.uri in state.selectedUris } }
     AlertDialog(
-        onDismissRequest = { if (!preparing) { if (state.scanning) vm.cancelFreeUpScan(); onDismiss() } },
-        title = { Text(if (state.scanning) "Verifying selected media" else "Review free up space") },
+        onDismissRequest = { if (!deletion.preparing) { if (state.scanning) vm.cancelFreeUpScan(); onDismiss() } },
+        title = { Text(if (state.scanning) "Checking media" else "Free up space") },
         text = {
-            Column(Modifier.verticalScroll(com.allen.televault.core.common.rememberTrackedScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (state.scanning) {
                     LinearProgressIndicator(progress = { if (state.total > 0) state.scanned.toFloat() / state.total else 0f }, Modifier.fillMaxWidth())
-                    Text("Verified ${state.scanned} of ${state.total} selected items")
-                    Text("No other library items are being checked.", style = MaterialTheme.typography.bodySmall)
+                    Text("Checking ${state.scanned} of ${state.total}")
                 } else {
-                    Text("${state.total} selected · ${state.eligible.size} eligible · ${humanSize(state.eligible.sumOf { it.photo.size })} estimated reclaimable")
-                    Text("${state.skipped} skipped. Skipped files will remain untouched.")
-                    state.eligible.take(100).forEach { item -> Text("${item.photo.name} · ${humanSize(item.photo.size)}", style = MaterialTheme.typography.bodySmall) }
-                    if (state.eligible.size > 100) Text("Showing the first 100 of ${state.eligible.size} eligible items. Android deletion consent runs in groups of up to 100.", style = MaterialTheme.typography.bodySmall)
-                    state.skipReasons.forEach { (reason, count) -> Text("$count · ${reason.userLabel}", style = MaterialTheme.typography.bodySmall) }
-                    Text("Only local originals are removed. Telegram copies stay in your channel. Cloud-only media may need downloading again to view offline.", style = MaterialTheme.typography.bodySmall)
-                    preparationError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-                    state.result?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                    Text("${eligible.size} items · ${humanSize(eligible.sumOf { it.photo.size })}", style = MaterialTheme.typography.titleSmall)
+                    if (eligible.isEmpty()) Text("No items are ready to remove.", style = MaterialTheme.typography.bodySmall)
+                    Text("Verified Telegram copies stay safe. Items that could not be verified stay on your device.", style = MaterialTheme.typography.bodySmall)
+                    if (state.skipped > 0) Text("${state.skipped} items will stay on your device.", style = MaterialTheme.typography.bodySmall)
+                    TextButton(onClick = { showPreview = !showPreview }, enabled = eligible.isNotEmpty()) {
+                        Text(if (showPreview) "Hide media" else "View media")
+                    }
+                    if (showPreview && eligible.isNotEmpty()) FreeUpMediaGrid(eligible, Modifier.fillMaxWidth().height(220.dp))
+                    deletion.error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+                    state.result?.takeUnless { it == "Analysis complete." }?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
                 }
             }
         },
         confirmButton = {
-            if (state.scanning) TextButton(onClick = { vm.cancelFreeUpScan(); onDismiss() }) { Text("Cancel verification") }
-            else if (preparing) Text("Rechecking originals...")
-            else if (state.eligible.isNotEmpty()) TextButton(onClick = { confirmDelete = true }) { Text("Review ${state.eligible.size} eligible") }
+            if (state.scanning) TextButton(onClick = { vm.cancelFreeUpScan(); onDismiss() }) { Text("Cancel") }
+            else if (deletion.preparing) Text("Preparing…")
+            else if (eligible.isNotEmpty()) TextButton(onClick = deletion.start) { Text("Free up ${eligible.size}") }
             else TextButton(onClick = onDismiss) { Text("Done") }
         },
-        dismissButton = { if (!state.scanning && !preparing) TextButton(onClick = onDismiss) { Text("Back") } },
+        dismissButton = { if (!state.scanning && !deletion.preparing) TextButton(onClick = onDismiss) { Text("Close") } },
     )
-    if (confirmDelete) AlertDialog(onDismissRequest = { confirmDelete = false },
-        title = { Text("Remove verified local originals?") },
-        text = { Text("TeleVault will recheck each item immediately before requesting Android deletion consent. Up to 100 items are processed in this consent batch. Cloud files and unselected items are not deleted.") },
-        confirmButton = { TextButton(onClick = {
-            confirmDelete = false
-            preparing = true
-            preparationError = null
-            scope.launch {
-                try {
-                    val uris = vm.prepareFreeUpDeletion()
-                    if (Build.VERSION.SDK_INT >= 30) {
-                        val request = createMediaDeleteRequest(context, uris)
-                        deleteConsent.launch(IntentSenderRequest.Builder(request.intentSender).build())
-                    } else error("Android deletion consent is unavailable on this version.")
-                } catch (cancelled: kotlinx.coroutines.CancellationException) {
-                    throw cancelled
-                } catch (error: Exception) {
-                    preparing = false
-                    preparationError = error.message ?: "Selected items were left untouched."
-                }
-            }
-        }) { Text("Continue to Android") } },
-        dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Cancel") } })
 }
 
 internal fun date(value: Long) = SimpleDateFormat("d MMM yyyy", Locale.getDefault()).format(Date(value))

@@ -1,6 +1,8 @@
 package com.allen.televault.feature.account
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.ui.semantics.Role
 import androidx.compose.animation.*
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -217,7 +219,6 @@ private fun AccountPanelContent(
             item {
                 AccountInfoCard(
                     authStep = auth.step,
-                    accountId = auth.accountId,
                     accountInfo = accountInfo,
                     busy = busy,
                     onSignOut = { showLogoutConfirm = true },
@@ -291,7 +292,6 @@ private fun AccountPanelContent(
 @Composable
 private fun AccountInfoCard(
     authStep: AuthStep,
-    accountId: Long,
     accountInfo: AccountInfo?,
     busy: Boolean,
     onSignOut: () -> Unit,
@@ -385,13 +385,7 @@ private fun AccountInfoCard(
                         )
                     }
 
-                    if (accountId != 0L) {
-                        Text(
-                            text = "Account ID $accountId",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.outline,
-                        )
-                    }
+
                 }
             }
 
@@ -536,26 +530,8 @@ private fun BackupControlCard(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "Automatic backup",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Text(
-                        text = "Status: $statusText",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-
-                Switch(
-                    checked = isEnabledForCurrentDestination,
-                    onCheckedChange = { enable ->
+                modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp).testTag("account_backup_switch")
+                    .toggleable(isEnabledForCurrentDestination, enabled = !busy, role = Role.Switch, onValueChange = { enable ->
                         if (auth.step != com.allen.televault.domain.model.AuthStep.READY) {
                             vm.message.value = "Connect Telegram before setting up automatic backup."
                         } else if (destinationId == null) {
@@ -569,17 +545,32 @@ private fun BackupControlCard(
                                 onNavigateToBackupSettings()
                             }
                         }
-                    },
-                    enabled = !busy,
-                    modifier = Modifier.testTag("account_backup_switch"),
-                )
+                    }),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Automatic backup",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = statusText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+
+                Switch(checked = isEnabledForCurrentDestination, onCheckedChange = null, enabled = !busy)
             }
 
             HorizontalDivider()
 
             // Wi-Fi requirement
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp).testTag("account_wifi_switch")
+                    .toggleable(prefs?.wifiOnly != false, enabled = !busy, role = Role.Switch, onValueChange = { vm.wifi(it) }),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -595,17 +586,13 @@ private fun BackupControlCard(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                Switch(
-                    checked = prefs?.wifiOnly != false,
-                    onCheckedChange = { vm.wifi(it) },
-                    enabled = !busy,
-                    modifier = Modifier.testTag("account_wifi_switch"),
-                )
+                Switch(checked = prefs?.wifiOnly != false, onCheckedChange = null, enabled = !busy)
             }
 
             // Charging requirement
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp).testTag("account_charging_switch")
+                    .toggleable(prefs?.chargingOnly == true, enabled = !busy, role = Role.Switch, onValueChange = { vm.charging(it) }),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -621,14 +608,16 @@ private fun BackupControlCard(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                Switch(
-                    checked = prefs?.chargingOnly == true,
-                    onCheckedChange = { vm.charging(it) },
-                    enabled = !busy,
-                    modifier = Modifier.testTag("account_charging_switch"),
-                )
+                Switch(checked = prefs?.chargingOnly == true, onCheckedChange = null, enabled = !busy)
             }
 
+            if (isEnabledForCurrentDestination && !backupPrefs.paused) {
+                TextButton(onClick = vm::backupNow, enabled = !busy && !isCooldownActive) {
+                    Icon(Icons.Default.Sync, null)
+                    Spacer(Modifier.width(8.dp))
+                    Text("Back up now")
+                }
+            }
             OutlinedButton(
                 onClick = onNavigateToBackupSettings,
                 modifier = Modifier.fillMaxWidth(),

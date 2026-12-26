@@ -146,7 +146,7 @@ class BackupRepository @Inject constructor(
     suspend fun preview(videos: Boolean, albums: Set<String>): BackupPreview {
         val account = vault.provider.currentAccountId()
         val chat = requireNotNull(vault.destination.value) { "Choose your private storage first." }.id
-        check(dao.metadata("last_index_$account:$chat") != null) { "Rebuild the cloud index before enabling backup, so existing files can be reconciled." }
+        check(dao.metadata("last_index_$account:$chat") != null) { "Sync your library before enabling backup, so existing files can be reconciled." }
         var count = 0
         val available = mutableMapOf<String, Int>()
         media.scan(videos) { page -> page.forEach {
@@ -167,7 +167,7 @@ class BackupRepository @Inject constructor(
         val account = vault.provider.currentAccountId()
         val chat = vault.destination.value?.id ?: 0L
         check(backup.account == account && backup.chat == chat && account != 0L && chat != 0L) { "Backup needs initial setup." }
-        check(dao.metadata("last_index_${account}:${chat}") != null) { "Complete cloud recovery before enabling backup." }
+        check(dao.metadata("last_index_${account}:${chat}") != null) { "Sync your library before enabling backup." }
         preferences.backup(backup.copy(enabled = true, paused = false))
         enqueue(backup.copy(enabled = true, paused = false), preferences.values.first(), ExistingWorkPolicy.KEEP)
     }
@@ -181,7 +181,7 @@ class BackupRepository @Inject constructor(
         check(reviewed.account == account && reviewed.chat == chat &&
             vault.provider.currentAccountId() == account && vault.destination.value?.id == chat) { "Storage changed. Try again." }
         check(settings.first() == old) { "Backup settings changed. Try again." }
-        check(dao.metadata("last_index_$account:$chat") != null) { "Complete cloud recovery before enabling backup." }
+        check(dao.metadata("last_index_$account:$chat") != null) { "Sync your library before enabling backup." }
         val next = BackupAlbumSelection.change(old, account, chat, reviewed.albums.keys, album, enabled)
         dao.metadata(AppMetadataEntity("backup_scan_$account:$chat", "0"))
         preferences.backup(next)
@@ -202,7 +202,7 @@ class BackupRepository @Inject constructor(
     }
     suspend fun retryAmbiguousAfterConfirmedAbsence(id: String, expectedMessageId: Long) = mutex.withLock {
         val backup = settings.first(); requireActive(backup)
-        check(dao.metadata("last_index_${backup.account}:${backup.chat}") != null) { "Complete cloud recovery before retrying this backup." }
+        check(dao.metadata("last_index_${backup.account}:${backup.chat}") != null) { "Sync your library before retrying this backup." }
         val transfer = requireNotNull(dao.transfer(id))
         check(transfer.accountId == backup.account && transfer.chatId == backup.chat) { "This item belongs to another account or storage destination." }
         vault.retryAmbiguousBackupAfterConfirmedAbsence(id, expectedMessageId)
@@ -233,7 +233,7 @@ class BackupRepository @Inject constructor(
         try {
             withTimeout(45_000) { vault.provider.auth.first { it.step != AuthStep.STARTING && (it.step != AuthStep.READY || it.accountId != 0L) } }
             requireActive(backup)
-            check(dao.metadata("last_index_$account:$chat") != null) { "Complete cloud recovery before automatic backup." }
+            check(dao.metadata("last_index_$account:$chat") != null) { "Sync your library before automatic backup." }
             vault.provider.verifyDestination(chat)
             vault.reconcileBackup(account, chat)
             dao.backupPending(account, chat).filter { it.state == "FAILED" && it.pendingMessageId == null }.forEach {

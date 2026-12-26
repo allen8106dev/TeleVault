@@ -117,6 +117,25 @@ data class BinnedMediaEntity(
 
 @Dao
 interface VaultDao {
+    @Query("SELECT * FROM people WHERE accountId = :account AND chatId = :chat ORDER BY id")
+    suspend fun libraryPeople(account: Long, chat: Long): List<PersonEntity>
+    @Query("SELECT * FROM face_samples WHERE accountId = :account AND chatId = :chat ORDER BY id")
+    suspend fun libraryFaces(account: Long, chat: Long): List<FaceSampleEntity>
+    @Query("SELECT * FROM managed_folders WHERE accountId = :account AND chatId = :chat ORDER BY id")
+    suspend fun libraryFolders(account: Long, chat: Long): List<ManagedFolderEntity>
+    @Transaction suspend fun queueCopy(transfer: TransferEntity, marker: AppMetadataEntity?) {
+        upsertTransfer(transfer)
+        if (marker != null) metadata(marker)
+    }
+    @Query("SELECT * FROM albums WHERE accountId = :account ORDER BY id")
+    suspend fun libraryAlbums(account: Long): List<AlbumEntity>
+    @Query("SELECT * FROM cloud_files WHERE accountId = :account AND chatId = :chat AND mimeType = 'application/vnd.televault.library' ORDER BY messageId DESC")
+    fun libraryCopies(account: Long, chat: Long): Flow<List<CloudFileEntity>>
+    @Query("SELECT `key` FROM app_metadata WHERE substr(`key`, 1, length(:prefix)) = :prefix ORDER BY `key`")
+    suspend fun libraryDecisions(prefix: String): List<String>
+    @Query("SELECT value FROM app_metadata WHERE substr(`key`, 1, length(:prefix)) = :prefix ORDER BY `key`")
+    suspend fun libraryStars(prefix: String): List<String>
+
     // Picker reads are scoped and exclude the Bin in SQL, including device/cloud aliases.
     @Query("""SELECT * FROM cloud_files AS f WHERE f.accountId = :account AND f.chatId = :chat
         AND f.messageId > 0 AND f.size >= 0 AND LENGTH(f.sha256) = 64

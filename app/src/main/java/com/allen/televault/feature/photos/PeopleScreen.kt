@@ -1,6 +1,6 @@
 package com.allen.televault.feature.photos
 
-import com.allen.televault.core.common.viewport
+import com.allen.televault.core.common.settledViewports
 
 import com.allen.televault.core.common.pageEntrance
 import androidx.activity.compose.BackHandler
@@ -42,7 +42,7 @@ import com.allen.televault.data.local.PersonEntity
 import com.allen.televault.feature.home.VaultViewModel
 
 @Composable
-internal fun PeopleScreen(vm: VaultViewModel, library: List<GalleryItem>, onBack: () -> Unit, onPhoto: (GalleryItem) -> Unit, onConnect: () -> Unit, initialPersonId: String? = null) {
+internal fun PeopleScreen(vm: VaultViewModel, library: List<GalleryItem>, onBack: () -> Unit, onPhoto: (List<GalleryItem>, Int) -> Unit, onConnect: () -> Unit, initialPersonId: String? = null) {
     val auth by vm.auth.collectAsStateWithLifecycle()
     val destination by vm.destination.collectAsStateWithLifecycle()
     val snapshot by vm.people.collectAsStateWithLifecycle()
@@ -102,6 +102,9 @@ internal fun PeopleScreen(vm: VaultViewModel, library: List<GalleryItem>, onBack
     var merge by remember { mutableStateOf(false) }
     var menu by remember { mutableStateOf(false) }
     val person = groups.firstOrNull { it.id == selected }
+    val personViewerItems = remember(person?.id, data.photos, byKey) {
+        person?.let { selected -> data.photos[selected.id].orEmpty().mapNotNull { byKey[it.mediaKey] } }.orEmpty()
+    }
     val displayedFaces = if (person == null) data.overview else data.photos[person.id].orEmpty()
     DisposableEffect(Unit) { onDispose { vm.stopPeopleReview(); vm.thumbnailWindow("people", emptyList()) } }
     BackHandler { if (selected != null) selected = null else onBack() }
@@ -162,7 +165,7 @@ internal fun PeopleScreen(vm: VaultViewModel, library: List<GalleryItem>, onBack
                 val grid = rememberLazyGridState()
                 val facesById = remember(displayedFaces) { displayedFaces.associateBy { it.id } }
                 LaunchedEffect(displayedFaces, byKey, covers, person?.id, grid) {
-                    snapshotFlow { grid.viewport() }.collect {
+                    grid.settledViewports().collect {
                         val keys = peopleVisibleMediaKeys(grid.layoutInfo.visibleItemsInfo.map { it.key }, person != null, covers, facesById)
                         val visible = keys.mapNotNull(byKey::get)
                         val files = visible.filter { it.deviceUri == null }.mapNotNull { it.cloud }
@@ -200,7 +203,10 @@ internal fun PeopleScreen(vm: VaultViewModel, library: List<GalleryItem>, onBack
                                 val photo = byKey.getValue(face.mediaKey)
                                 Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceContainerLow) {
                                     Column {
-                                        PeopleImage(vm, photo, null, Modifier.fillMaxWidth().aspectRatio(1f).clickable { onPhoto(photo) })
+                                        PeopleImage(vm, photo, null, Modifier.fillMaxWidth().aspectRatio(1f).clickable {
+                                            val index = personViewerItems.indexOfFirst { it.key == photo.key }.coerceAtLeast(0)
+                                            onPhoto(personViewerItems, index)
+                                        })
                                         TextButton(onClick = { vm.separateFace(face.id) }, enabled = !busy) { Text("Different person") }
                                     }
                                 }
@@ -216,7 +222,7 @@ internal fun PeopleScreen(vm: VaultViewModel, library: List<GalleryItem>, onBack
     if (showProgress) PeopleProgressDialog(vm, onDismiss = { showProgress = false })
     if (consent) AlertDialog(onDismissRequest = { consent = false }, title = { Text("Find people in your photos?") }, text = {
         Column(Modifier.heightIn(max = 420.dp).verticalScroll(com.allen.televault.core.common.rememberTrackedScrollState())) {
-            Text("Group people automatically on this device. Recognition models download once (about 37 MB). Face data stays here. You can correct a match or forget the index at any time.")
+            Text("Group people automatically on this device. Recognition models download once (about 37 MB). Face data stays here unless you save an encrypted library copy. You can correct a match or forget the index at any time.")
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Checkbox(includeCloud, { includeCloud = it })
                 Text("Include cloud-only photos (${images.count { it.deviceUri == null && it.cloud != null }})")

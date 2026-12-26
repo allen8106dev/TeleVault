@@ -21,7 +21,7 @@ import com.allen.televault.feature.home.VaultViewModel
 import com.allen.televault.feature.photos.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import com.allen.televault.core.common.viewport
+import com.allen.televault.core.common.settledViewports
 
 internal data class DeviceAlbum(val name: String, val items: List<GalleryItem>)
 
@@ -167,7 +167,7 @@ internal fun AllDeviceAlbumsView(folders: List<DeviceAlbum>, vm: VaultViewModel,
         val state = rememberLazyGridState()
         com.allen.televault.core.common.TrackScrolling(state)
         LaunchedEffect(folders, state) {
-            snapshotFlow { state.viewport() }.collect {
+            state.settledViewports().collect {
                 val visible = state.layoutInfo.visibleItemsInfo
                 val shown = if (visible.isEmpty()) folders.take(12) else visible.take(12).mapNotNull { info ->
                     folders.getOrNull(info.index)?.takeIf { it.name == info.key }
@@ -194,7 +194,7 @@ internal fun AllAlbumsView(albums: List<AlbumWithCount>, library: List<GalleryIt
     com.allen.televault.core.common.TrackScrolling(state)
     val byKey = rememberLibraryIndex(vm, library)
     LaunchedEffect(albums, byKey, state) {
-        snapshotFlow { state.viewport() }.collect {
+        state.settledViewports().collect {
             val visible = state.layoutInfo.visibleItemsInfo
             val shown = if (visible.isEmpty()) albums.take(12) else visible.take(12).mapNotNull { info ->
                 albums.getOrNull(info.index)?.takeIf { it.album.id == info.key }

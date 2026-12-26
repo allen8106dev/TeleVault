@@ -17,6 +17,12 @@ internal class InteractiveWorkBudget {
         if (active) owners.add(owner) else owners.remove(owner)
         busy.value = owners.isNotEmpty()
     }
+    // Coil cancels fetches when a cell leaves the viewport. Give transient cells
+    // time to disappear before issuing a MediaStore binder call during a fling.
+    suspend fun beforePreviewDecode() {
+        if (busy.value) delay(64)
+        currentCoroutineContext().ensureActive()
+    }
     suspend fun awaitIdle() {
         currentCoroutineContext().ensureActive()
         if (busy.value) busy.first { !it }

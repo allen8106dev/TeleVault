@@ -41,7 +41,7 @@ android {
         }
         release {
             optimization {
-                enable = false
+                enable = true
             }
         }
         create("performance") {
@@ -69,6 +69,16 @@ android {
     if (providers.gradleProperty("isolatedDeviceTests").orNull == "true") {
         // Optional verified fixtures belong to the isolated test APK only.
         sourceSets.getByName("androidTest").assets.directories.add(layout.buildDirectory.dir("face-models").get().asFile.absolutePath)
+    }
+}
+
+// Connected test runners uninstall the target during cleanup. Never let them use
+// the application ID that holds a user's session, even when a phone reconnects.
+if (providers.gradleProperty("isolatedDeviceTests").orNull != "true") {
+    tasks.configureEach {
+        if (name.startsWith("connected") && name.endsWith("AndroidTest")) {
+            doFirst { error("Connected tests require -PisolatedDeviceTests=true to protect installed TeleVault data.") }
+        }
     }
 }
 

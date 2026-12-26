@@ -149,7 +149,10 @@ internal fun DriveScreen(files: List<CloudFileEntity>, folders: List<ManagedFold
     // than walking every row for equality on unrelated recompositions.
     val filesKey = FilesSnapshotKey(files)
     val visibleSnapshot by produceState<List<CloudFileEntity>?>(null, filesKey, query, kind, folderId, currentPath, sort, starredOnly, starred) {
-        if (resolvedScope != browsingScope) value = null
+        if (resolvedScope != browsingScope) {
+            if (resolvedScope != null) listState.requestScrollToItem(0)
+            value = null
+        }
         if (query.isNotBlank()) kotlinx.coroutines.delay(180)
         val next = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
             FileBrowsing.visible(if (starredOnly) files.filter { it.key in starred } else files, query, kind, folderId, currentPath, sort, global = starredOnly)
@@ -199,23 +202,13 @@ internal fun DriveScreen(files: List<CloudFileEntity>, folders: List<ManagedFold
     LazyColumn(Modifier.weight(1f), state = listState, contentPadding = PaddingValues(bottom = 96.dp)) {
         item {
             OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp), singleLine = true,
-                placeholder = { Text("Search all files and folders") }, leadingIcon = { Icon(Icons.Default.Search, null) },
+                placeholder = { Text("Search Drive") }, leadingIcon = { Icon(Icons.Default.Search, null) },
                 trailingIcon = { if (query.isNotEmpty()) IconButton(onClick = { query = "" }) { Icon(Icons.Default.Close, "Clear file search") } }, shape = RoundedCornerShape(28.dp))
-        }
-        item {
-            Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text(if (starredOnly) "Starred" else if (query.isNotBlank()) "Search results" else if (folderId == null) "My Drive" else current?.name ?: "My Drive", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-                if (folderId != null) IconButton(onClick = { folderId = current?.parentId }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back to parent folder") }
-                TextButton(onClick = { folderName = ""; createDialog = true }, enabled = destination != null && auth.step == AuthStep.READY) {
-                    Icon(Icons.Default.CreateNewFolder, null); Text("New folder")
-                }
-            }
         }
         if (folderId != null && query.isBlank() && !starredOnly) item {
             Row(Modifier.horizontalScroll(com.allen.televault.core.common.rememberTrackedScrollState()).padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                TextButton(onClick = { folderId = null }) { Text("My Drive") }
+                IconButton(onClick = { folderId = current?.parentId }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back to parent folder") }
+                TextButton(onClick = { folderId = null }) { Text("Drive") }
                 breadcrumbs.forEach { folder ->
                     Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, Modifier.size(16.dp))
                     TextButton(onClick = { folderId = folder.id }) { Text(folder.name, maxLines = 1) }
@@ -224,20 +217,41 @@ internal fun DriveScreen(files: List<CloudFileEntity>, folders: List<ManagedFold
         }
         item {
             Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-              Row(Modifier.weight(1f).horizontalScroll(com.allen.televault.core.common.rememberTrackedScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                Box {
-                    FilterChip(kind != FileKind.ALL, { typeMenu = true }, label = { Text(kind.label) }, trailingIcon = { Icon(Icons.Default.ArrowDropDown, null) })
+                val filtered = kind != FileKind.ALL || starredOnly
+                Box(Modifier.weight(1f)) {
+                    FilterChip(
+                        selected = filtered, onClick = { typeMenu = true },
+                        label = { Text(when {
+                            starredOnly && kind != FileKind.ALL -> "Starred ${kind.label.lowercase()}"
+                            starredOnly -> "Starred"
+                            filtered -> kind.label
+                            else -> "Filter"
+                        }, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        leadingIcon = { Icon(Icons.Default.FilterList, null, Modifier.size(18.dp)) },
+                    )
                     DropdownMenu(typeMenu, { typeMenu = false }) {
-                        FileKind.entries.forEach { value -> DropdownMenuItem(text = { Text(value.label) }, leadingIcon = { if (kind == value) Icon(Icons.Default.Check, null) }, onClick = { kind = value; typeMenu = false }) }
+                        DropdownMenuItem(text = { Text("Starred only") },
+                            leadingIcon = { Icon(if (starredOnly) Icons.Default.Star else Icons.Default.StarBorder, null) },
+                            onClick = { starredOnly = !starredOnly; typeMenu = false })
+                        HorizontalDivider()
+                        FileKind.entries.forEach { value ->
+                            DropdownMenuItem(text = { Text(value.label) },
+                                leadingIcon = { if (kind == value) Icon(Icons.Default.Check, null) },
+                                onClick = { kind = value; typeMenu = false })
+                        }
+                        if (filtered) DropdownMenuItem(text = { Text("Clear filters") },
+                            onClick = { kind = FileKind.ALL; starredOnly = false; typeMenu = false })
                     }
                 }
-                FilterChip(starredOnly, { starredOnly = !starredOnly }, label = { Text("Starred") }, leadingIcon = { Icon(Icons.Default.Star, null, Modifier.size(16.dp)) })
-              }
                 Box {
                     IconButton(onClick = { sortMenu = true }) { Icon(Icons.AutoMirrored.Filled.Sort, "Sort files: $sort") }
                     DropdownMenu(sortMenu, { sortMenu = false }) {
                         listOf("Newest", "Name", "Size").forEach { value -> DropdownMenuItem(text = { Text(value) }, leadingIcon = { if (sort == value) Icon(Icons.Default.Check, null) }, onClick = { sort = value; sortMenu = false }) }
                     }
+                }
+                IconButton(onClick = { folderName = ""; createDialog = true },
+                    enabled = destination != null && auth.step == AuthStep.READY && query.isBlank() && !starredOnly) {
+                    Icon(Icons.Default.CreateNewFolder, "New folder")
                 }
                 IconButton(onClick = { grid = !grid }) { Icon(if (grid) Icons.AutoMirrored.Filled.ViewList else Icons.Default.GridView, if (grid) "Switch to list view" else "Switch to grid view") }
             }
@@ -266,11 +280,13 @@ internal fun DriveScreen(files: List<CloudFileEntity>, folders: List<ManagedFold
                         key(file.key) {
                         Surface(shape = RoundedCornerShape(12.dp), color = if (file.key in selected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
                             modifier = Modifier.weight(1f).combinedClickable(onClick = { open(file) }, onLongClick = { toggle(file) })) {
-                            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Column(Modifier.padding(start = 14.dp, end = 8.dp, top = 6.dp, bottom = 14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                                 Icon(if (file.key in selected) Icons.Default.CheckCircle else if (file.key in starred) Icons.Default.Star else fileIcon(file.mimeType), null, Modifier.size(34.dp), tint = MaterialTheme.colorScheme.primary)
+                                IconButton(onClick = { actionFile = file }) { Icon(Icons.Default.MoreVert, "Actions for ${file.name}") }
+                                }
                                 Text(file.name, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleSmall)
                                 Text(humanSize(file.size), style = MaterialTheme.typography.bodySmall)
-                                IconButton(onClick = { actionFile = file }, modifier = Modifier.align(Alignment.End)) { Icon(Icons.Default.MoreVert, "Actions for ${file.name}") }
                             }
                         }
                         }
@@ -291,16 +307,29 @@ internal fun DriveScreen(files: List<CloudFileEntity>, folders: List<ManagedFold
     }
     actionFile?.let { file -> ModalBottomSheet(onDismissRequest = { actionFile = null }) {
         Column(Modifier.verticalScroll(com.allen.televault.core.common.rememberTrackedScrollState()).padding(bottom = 24.dp)) {
-        Text(file.name, Modifier.padding(horizontal = 24.dp, vertical = 12.dp), style = MaterialTheme.typography.titleMedium)
-        Text("${humanSize(file.size)} · Cloud file", Modifier.padding(horizontal = 24.dp), style = MaterialTheme.typography.bodySmall)
-        TextButton(onClick = { actionFile = null; onDetails(file) }, modifier = Modifier.fillMaxWidth()) { Text("Details") }
-        TextButton(onClick = { actionFile = null; vm.starFile(file, file.key !in starred) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text(if (file.key in starred) "Remove star" else "Star on this device") }
-        TextButton(onClick = { actionFile = null; renameFile = file; newFileName = file.name }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Rename") }
-        TextButton(onClick = { actionFile = null; moveTarget = file }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Move") }
-        TextButton(onClick = { actionFile = null; vm.download(file) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Download") }
-        TextButton(onClick = { actionFile = null; share(file) }, enabled = !busy && !sharing, modifier = Modifier.fillMaxWidth()) { Text("Share") }
-        TextButton(onClick = { actionFile = null; toggle(file) }, modifier = Modifier.fillMaxWidth()) { Text("Select for batch actions") }
-        TextButton(onClick = { actionFile = null; deleting = listOf(file) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Delete from cloud", color = MaterialTheme.colorScheme.error) }
+            ListItem(
+                headlineContent = { Text(file.name, maxLines = 2, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold) },
+                supportingContent = { Text(humanSize(file.size)) },
+                leadingContent = { Icon(fileIcon(file.mimeType), null, tint = MaterialTheme.colorScheme.primary) },
+                trailingContent = {
+                    IconButton(onClick = { actionFile = null; vm.starFile(file, file.key !in starred) }, enabled = !busy) {
+                        Icon(if (file.key in starred) Icons.Default.Star else Icons.Default.StarBorder,
+                            if (file.key in starred) "Remove star" else "Star file", tint = MaterialTheme.colorScheme.primary)
+                    }
+                },
+                colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+            )
+            HorizontalDivider(Modifier.padding(horizontal = 20.dp))
+            FileAction("Download", Icons.Default.Download, !busy) { actionFile = null; vm.download(file) }
+            FileAction("Share", Icons.Default.Share, !busy && !sharing) { actionFile = null; share(file) }
+            FileAction("Move", Icons.AutoMirrored.Filled.DriveFileMove, !busy) { actionFile = null; moveTarget = file }
+            FileAction("Rename", Icons.Default.Edit, !busy) { actionFile = null; renameFile = file; newFileName = file.name }
+            FileAction(if (file.key in selected) "Deselect" else "Select", Icons.Default.CheckCircleOutline) { actionFile = null; toggle(file) }
+            FileAction("Details", Icons.Default.Info) { actionFile = null; onDetails(file) }
+            HorizontalDivider(Modifier.padding(horizontal = 20.dp))
+            FileAction("Delete from cloud", Icons.Default.DeleteOutline, !busy, destructive = true) {
+                actionFile = null; deleting = listOf(file)
+            }
         Spacer(Modifier.height(16.dp))
         }
     } }
@@ -340,7 +369,7 @@ private fun FolderMoveChoices(folders: List<ManagedFolderEntity>, maxHeight: and
     val state = rememberLazyListState()
     com.allen.televault.core.common.TrackScrolling(state)
     LazyColumn(Modifier.fillMaxWidth().heightIn(max = maxHeight), state = state) {
-        item(key = "root") { TextButton(onClick = { onMove(null) }, enabled = enabled) { Text("My Drive") } }
+        item(key = "root") { TextButton(onClick = { onMove(null) }, enabled = enabled) { Text("Drive") } }
         if (choices == null) item(key = "loading") { CircularProgressIndicator(Modifier.size(24.dp)) }
         else items(choices.orEmpty(), key = { "folder:${it.id}" }) { choice ->
             TextButton(onClick = { onMove(choice.id) }, enabled = enabled) { Text(choice.path) }
@@ -363,3 +392,18 @@ private fun managedPath(folders: List<ManagedFolderEntity>, id: String): String 
 
 private fun fileIcon(mime: String): ImageVector = when { mime.startsWith("image/") -> Icons.Default.Image; mime.startsWith("video/") -> Icons.Default.Videocam; mime.startsWith("audio/") -> Icons.Default.AudioFile; mime == "application/pdf" -> Icons.Default.PictureAsPdf; mime.contains("zip") -> Icons.Default.FolderZip; else -> Icons.AutoMirrored.Filled.InsertDriveFile }
 private fun date(value: Long) = SimpleDateFormat("d MMM yyyy", Locale.getDefault()).format(Date(value))
+
+@Composable
+private fun FileAction(label: String, icon: ImageVector, enabled: Boolean = true, destructive: Boolean = false, action: () -> Unit) {
+    val color = when {
+        !enabled -> MaterialTheme.colorScheme.onSurface.copy(alpha = .38f)
+        destructive -> MaterialTheme.colorScheme.error
+        else -> MaterialTheme.colorScheme.onSurface
+    }
+    Row(Modifier.fillMaxWidth().clickable(enabled = enabled, onClick = action)
+        .heightIn(min = 52.dp).padding(horizontal = 22.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(20.dp)) {
+        Icon(icon, null, tint = color, modifier = Modifier.size(22.dp))
+        Text(label, color = color, style = MaterialTheme.typography.bodyLarge)
+    }
+}

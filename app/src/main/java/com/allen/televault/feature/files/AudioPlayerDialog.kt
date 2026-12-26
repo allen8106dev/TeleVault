@@ -25,8 +25,6 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.allen.televault.data.local.CloudFileEntity
-import com.allen.televault.domain.model.humanSize
-import com.allen.televault.feature.home.MediaViewPhase
 import com.allen.televault.feature.home.VaultViewModel
 import com.allen.televault.feature.home.readyPathFor
 import com.allen.televault.feature.photos.playbackTime
@@ -69,13 +67,15 @@ internal fun AudioPlayerDialog(file: CloudFileEntity, vm: VaultViewModel, onDism
         Surface(shape = RoundedCornerShape(24.dp)) {
             Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(20.dp),
                 horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Audio player", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Surface(shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.primaryContainer) {
+                        Icon(Icons.Default.MusicNote, null, Modifier.padding(11.dp).size(24.dp))
+                    }
+                    Text(file.name, Modifier.weight(1f).padding(start = 12.dp), style = MaterialTheme.typography.titleMedium,
+                        maxLines = 2, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                    IconButton(onClick = { model.close(); onDownload(file) }) { Icon(Icons.Default.MoreVert, "Audio details and download") }
                     IconButton(onClick = onDismiss) { Icon(Icons.Default.Close, "Close audio player") }
                 }
-                Icon(Icons.Default.AudioFile, null, Modifier.size(64.dp), tint = MaterialTheme.colorScheme.primary)
-                Text(file.name, style = MaterialTheme.typography.titleMedium)
-                Text(humanSize(file.size), style = MaterialTheme.typography.bodySmall)
                 val downloadError = viewing.takeIf { it.key == file.key }?.error
                 when {
                     downloadError != null -> {
@@ -84,7 +84,6 @@ internal fun AudioPlayerDialog(file: CloudFileEntity, vm: VaultViewModel, onDism
                     }
                     path == null -> {
                         LinearProgressIndicator(Modifier.fillMaxWidth())
-                        Text(if (viewing.phase == MediaViewPhase.VERIFYING) "Verifying audio…" else "Preparing verified audio…")
                         TextButton(onClick = { model.close(); vm.cancelMedia() }) { Text("Cancel download") }
                     }
                     state.error != null -> {
@@ -100,12 +99,15 @@ internal fun AudioPlayerDialog(file: CloudFileEntity, vm: VaultViewModel, onDism
                             valueRange = 0f..state.durationMs.toFloat().coerceAtLeast(1f),
                             enabled = state.ready && state.durationMs > 0,
                             modifier = Modifier.semantics { contentDescription = "Audio position" })
-                        Text("${playbackTime(scrub?.toLong() ?: state.positionMs)} / ${playbackTime(state.durationMs)}")
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text(playbackTime(scrub?.toLong() ?: state.positionMs), style = MaterialTheme.typography.labelMedium)
+                            Text(playbackTime(state.durationMs), style = MaterialTheme.typography.labelMedium)
+                        }
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             IconButton(onClick = { model.skip(-10_000) }, enabled = state.ready && state.durationMs > 0) {
                                 Icon(Icons.Default.Replay10, "Back 10 seconds")
                             }
-                            FilledIconButton(onClick = model::toggle, enabled = state.ready, modifier = Modifier.size(56.dp)) {
+                            FilledIconButton(onClick = model::toggle, enabled = state.ready, modifier = Modifier.size(64.dp)) {
                                 Icon(if (state.playing) Icons.Default.Pause else Icons.Default.PlayArrow,
                                     if (state.playing) "Pause audio" else if (state.ended) "Replay audio" else "Play audio")
                             }
@@ -115,18 +117,15 @@ internal fun AudioPlayerDialog(file: CloudFileEntity, vm: VaultViewModel, onDism
                         }
                         var speeds by remember { mutableStateOf(false) }
                         Box {
-                            TextButton(onClick = { speeds = true }, enabled = state.ready) { Text("Speed: ${state.speed}×") }
+                            TextButton(onClick = { speeds = true }, enabled = state.ready) { Text("${state.speed.toString().removeSuffix(".0")}\u00d7") }
                             DropdownMenu(speeds, { speeds = false }) {
                                 listOf(.75f, 1f, 1.25f, 1.5f, 2f).forEach { speed ->
-                                    DropdownMenuItem(text = { Text("${speed}×") }, onClick = { model.speed(speed); speeds = false })
+                                    DropdownMenuItem(text = { Text("${speed.toString().removeSuffix(".0")}\u00d7") }, onClick = { model.speed(speed); speeds = false })
                                 }
                             }
                         }
                     }
                 }
-                Text("Playback uses a verified temporary copy. Audio pauses when you leave TeleVault.",
-                    style = MaterialTheme.typography.bodySmall)
-                TextButton(onClick = { model.close(); onDownload(file) }) { Text("Download / file details") }
             }
         }
     }

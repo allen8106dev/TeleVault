@@ -7,6 +7,8 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.*
 import androidx.compose.foundation.*
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -52,40 +54,45 @@ import java.util.Locale
 @Composable
 internal fun BackupScreen(transfers: List<BackupTransferItem>, vm: VaultViewModel, auth: AuthState, destination: Destination?, busy: Boolean, onSetupStorage: (() -> Unit)? = null) {
     var filter by rememberSaveable { mutableStateOf(TransferFilter.ALL) }
-    val visibleTransfers = remember(transfers, filter) { transfers.filter { filter.accepts(it.state) } }
-    val backup by vm.backupPrefs.collectAsStateWithLifecycle()
-    val automaticBackupIsCurrent = BackupPresentation.enabledForCurrentStorage(backup, auth.accountId, destination?.id)
+    var history by rememberSaveable(auth.accountId, destination?.id) { mutableStateOf(false) }
+    val visibleTransfers = remember(transfers, filter, history) {
+        if (!history) emptyList() else if (filter == TransferFilter.ALL) transfers else transfers.filter { filter.accepts(it.state) }
+    }
     val pageScroll = rememberLazyListState()
     com.allen.televault.core.common.TrackScrolling(pageScroll)
     LazyColumn(state = pageScroll, contentPadding = PaddingValues(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        if ((auth.step != AuthStep.READY || destination == null) && onSetupStorage != null) item {
-            Surface(Modifier.fillMaxWidth().padding(horizontal = 16.dp), shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.secondaryContainer) {
-                Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Let’s get your backup ready", style = MaterialTheme.typography.titleMedium)
-                    Text(if (auth.step != AuthStep.READY) "Connect your Telegram account to continue." else "Choose a private storage channel to continue.")
-                    Button(onClick = onSetupStorage) { Text("Continue setup") }
-                }
-            }
+        item { BackupStatus(vm, busy, onSetupStorage) }
+        if (transfers.isEmpty()) return@LazyColumn
+        item {
+            ListItem(
+                modifier = Modifier.clickable { history = !history }.padding(horizontal = 4.dp),
+                headlineContent = { Text("Transfers", fontWeight = FontWeight.SemiBold) },
+                leadingContent = { Icon(Icons.Default.History, null) },
+                trailingContent = {
+                    Icon(if (history) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                        if (history) "Hide transfers" else "Show transfers")
+                },
+            )
         }
-        item { BackupStatus(vm, transfers, busy) }
-        if (automaticBackupIsCurrent) item {
-            TextButton(onClick = vm::backupNow, enabled = !busy && !backup.paused, modifier = Modifier.padding(horizontal = 16.dp)) {
-                Icon(Icons.Default.Sync, null); Spacer(Modifier.width(8.dp)); Text("Check for new media")
-            }
-        }
-        item { Text("Recent transfers", Modifier.padding(start = 20.dp, top = 16.dp), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold) }
+        if (!history) return@LazyColumn
         item {
             Row(Modifier.horizontalScroll(com.allen.televault.core.common.rememberTrackedScrollState()).padding(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 TransferFilter.entries.forEach { value ->
-                    FilterChip(filter == value, { filter = value }, label = { Text(value.label) })
+                    FilterChip(
+                        selected = filter == value,
+                        onClick = { filter = value },
+                        label = { Text(value.label) },
+                        leadingIcon = if (filter == value) {
+                            { Icon(Icons.Default.Check, null, Modifier.size(18.dp)) }
+                        } else null,
+                    )
                 }
             }
         }
-        if (transfers.isEmpty()) item { Text("No recent transfers for this storage", Modifier.padding(horizontal = 20.dp, vertical = 12.dp), color = MaterialTheme.colorScheme.onSurfaceVariant) }
-        else if (visibleTransfers.isEmpty()) item { Text("No transfers in this view", Modifier.padding(horizontal = 20.dp, vertical = 12.dp), color = MaterialTheme.colorScheme.onSurfaceVariant) }
+        if (visibleTransfers.isEmpty()) item { Text("No transfers in this view", Modifier.padding(horizontal = 20.dp, vertical = 12.dp), color = MaterialTheme.colorScheme.onSurfaceVariant) }
         items(visibleTransfers, key = { it.id }, contentType = { "transfer" }) { transfer ->
                 val state = TransferState.valueOf(transfer.state)
-                Surface(color = MaterialTheme.colorScheme.surfaceContainerLow, shape = RoundedCornerShape(12.dp)) {
+                Surface(Modifier.fillMaxWidth().padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.surfaceContainerLow, shape = RoundedCornerShape(16.dp)) {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(if (transfer.direction == "UPLOAD") Icons.Default.Upload else Icons.Default.Download, null, tint = MaterialTheme.colorScheme.primary)
@@ -93,15 +100,15 @@ internal fun BackupScreen(transfers: List<BackupTransferItem>, vm: VaultViewMode
                             if (state == TransferState.COMPLETED) Icon(Icons.Default.CheckCircle, "Verified completion", tint = MaterialTheme.colorScheme.tertiary)
                         }
                         val fraction = if (transfer.totalBytes > 0) (transfer.transferredBytes.toFloat() / transfer.totalBytes).coerceIn(0f, 1f) else 0f
-                        Text("${transfer.direction.lowercase().replaceFirstChar { it.uppercase() }} Â· ${state.name.lowercase().replaceFirstChar { it.uppercase() }} Â· ${humanSize(transfer.totalBytes)}", style = MaterialTheme.typography.bodySmall)
+                        Text("${transfer.direction.lowercase().replaceFirstChar { it.uppercase() }} \u00b7 ${state.name.lowercase().replace('_', ' ').replaceFirstChar { it.uppercase() }} \u00b7 ${humanSize(transfer.totalBytes)}", style = MaterialTheme.typography.bodySmall)
                         if (state !in TransferRules.terminal) {
                             if (state in setOf(TransferState.PREPARING, TransferState.VERIFYING)) LinearProgressIndicator(Modifier.fillMaxWidth())
                             else LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
-                            Text(if (state == TransferState.QUEUED) "Waiting for network, constraints, or another transfer" else "${(fraction * 100).toInt()}% transferred", style = MaterialTheme.typography.labelSmall)
+                            Text(if (state == TransferState.QUEUED) "Waiting to start" else "${(fraction * 100).toInt()}% transferred", style = MaterialTheme.typography.labelSmall)
                         }
                         transfer.error?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = if (state == TransferState.FAILED) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant) }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            if (state in setOf(TransferState.FAILED, TransferState.CANCELLED)) TextButton(onClick = { vm.retry(transfer.id) }) { Icon(Icons.Default.Refresh, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Retry / reconcile") }
+                            if (state in setOf(TransferState.FAILED, TransferState.CANCELLED)) TextButton(onClick = { vm.retry(transfer.id) }) { Icon(Icons.Default.Refresh, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text(if (transfer.pendingMessageId == null) "Retry" else "Check upload") }
                             if (state !in TransferRules.terminal) TextButton(onClick = { vm.cancel(transfer.id) }) { Text("Cancel") }
                         }
                     }
@@ -117,18 +124,13 @@ private fun BackupControls(
     auth: AuthState,
     destination: Destination?,
     busy: Boolean,
-    backup: BackupPreferences,
     enabled: Boolean,
-    pending: Int,
-    uploading: Int,
+    onSetupStorage: (() -> Unit)?,
 ) {
     val index by vm.lastIndex.collectAsStateWithLifecycle()
     var setup by rememberSaveable { mutableStateOf(false) }
     var videos by rememberSaveable { mutableStateOf(false) }
     val context = LocalContext.current
-    val action = BackupPresentation.controlAction(enabled, backup.paused, pending, uploading)
-    val notifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
-    val notificationsAllowed = Build.VERSION.SDK_INT < 33 || ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
     val permissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         val imagePermission = if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_IMAGES else Manifest.permission.READ_EXTERNAL_STORAGE
         val hasImageAccess = ContextCompat.checkSelfPermission(context, imagePermission) == PackageManager.PERMISSION_GRANTED ||
@@ -140,39 +142,27 @@ private fun BackupControls(
             vm.previewBackup(videos, emptySet())
         }
     }
-    if (enabled) {
-        ListItem(headlineContent = { Text("Automatic backup") }, supportingContent = { Text(if (backup.paused) "Paused" else "On") },
-            trailingContent = { Switch(checked = true, onCheckedChange = { vm.disableBackup() }, enabled = !busy) })
-        BackupPauseResumeControl(action, enabled = !busy) { selected ->
-            vm.pauseBackup(BackupPresentation.pausedAfter(selected))
-        }
-    } else {
-        ListItem(headlineContent = { Text("Automatic backup") }, supportingContent = { Text("Off") },
-            trailingContent = { Switch(checked = false, onCheckedChange = {
-                when {
-                    auth.step != AuthStep.READY -> vm.message.value = "Connect Telegram before setting up automatic backup."
-                    destination == null -> vm.message.value = "Choose your private storage destination before setting up automatic backup."
-                    index == null -> vm.message.value = "Finish cloud recovery before setting up automatic backup. Use Rebuild cloud index below."
-                    else -> setup = true
-                }
-            }, enabled = !busy) })
-        if (index == null) {
-            Text("Choose storage and finish cloud recovery before setup.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            if (auth.step == AuthStep.READY && destination != null) {
-                OutlinedButton(onClick = vm::rebuild, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
-                    Icon(Icons.Default.Sync, null); Spacer(Modifier.width(8.dp)); Text("Rebuild cloud index")
-                }
-            }
+    val toggleBackup: (Boolean) -> Unit = { turnOn ->
+        when {
+            !turnOn -> vm.disableBackup()
+            auth.step != AuthStep.READY || destination == null -> onSetupStorage?.invoke()
+                ?: run { vm.message.value = "Connect Telegram and choose storage in Settings." }
+            index == null -> vm.rebuild()
+            else -> setup = true
         }
     }
-    if (Build.VERSION.SDK_INT >= 33 && !notificationsAllowed) {
-        Text("Transfer notifications are off.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        TextButton(onClick = { notifications.launch(Manifest.permission.POST_NOTIFICATIONS) }) { Text("Enable notifications") }
+    Row(Modifier.fillMaxWidth().toggleable(enabled, enabled = !busy, role = Role.Switch,
+        onValueChange = toggleBackup), verticalAlignment = Alignment.CenterVertically) {
+        Text("Automatic backup", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+        Switch(checked = enabled, onCheckedChange = null, enabled = !busy)
     }
     if (setup) AlertDialog(onDismissRequest = { setup = false }, title = { Text("Choose what to back up") }, text = {
         Column {
-            Text("Choose whether to include videos. You can review folders and the item count before backup starts.")
-            Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(videos, { videos = it }); Text("Include videos") }
+            Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).toggleable(videos, role = Role.Checkbox) { videos = it },
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Checkbox(videos, null)
+                Text("Include videos")
+            }
         }
     }, confirmButton = { TextButton(onClick = {
         setup = false
@@ -187,14 +177,14 @@ private fun BackupControls(
     val preview by vm.backupPreview.collectAsStateWithLifecycle()
     preview?.let { p -> AlertDialog(onDismissRequest = { vm.backupPreview.value = null }, title = { Text("Confirm initial backup") }, text = {
         Column(Modifier.verticalScroll(com.allen.televault.core.common.rememberTrackedScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("${p.count} accessible ${if (p.videos) "photos and videos" else "photos"} will be checked. Verified cloud copies are kept; new eligible media can be backed up automatically.")
+            Text("${p.count} ${if (p.videos) "photos and videos" else "photos"}. Only new items will upload.")
             if (p.limited) Text("Access is limited. These counts do not cover your entire library.", color = MaterialTheme.colorScheme.error)
-            Text("Folders (no selection means all):", fontWeight = FontWeight.SemiBold)
+            Text("Folders (all by default)", fontWeight = FontWeight.SemiBold)
             p.albums.forEach { (album, count) -> Row(verticalAlignment = Alignment.CenterVertically) {
                 Checkbox(album in p.selectedAlbums, onCheckedChange = { vm.previewBackup(p.videos, toggle(p.selectedAlbums, album)) }, enabled = !busy)
                 Text("$album · $count")
             } }
-            Text("Uploads follow Wi-Fi and charging preferences. Android may schedule large libraries across several batches.")
+
         }
     }, confirmButton = { TextButton(onClick = vm::enableBackup, enabled = !busy) { Text("Enable automatic backup") } },
         dismissButton = { TextButton(onClick = { vm.backupPreview.value = null }) { Text("Cancel") } }) }
@@ -217,7 +207,7 @@ internal fun BackupPauseResumeControl(
     onAction: (BackupControlAction) -> Unit,
 ) {
     if (action == null) return
-    OutlinedButton(onClick = { onAction(action) }, enabled = enabled, modifier = Modifier.fillMaxWidth()) {
+    TextButton(onClick = { onAction(action) }, enabled = enabled) {
         Icon(if (action == BackupControlAction.RESUME) Icons.Default.PlayArrow else Icons.Default.Pause, null)
         Spacer(Modifier.width(8.dp))
         Text(if (action == BackupControlAction.RESUME) "Resume backup" else "Pause backup")
@@ -225,10 +215,9 @@ internal fun BackupPauseResumeControl(
 }
 
 @Composable
-private fun BackupStatus(vm: VaultViewModel, transfers: List<BackupTransferItem>, busy: Boolean) {
+private fun BackupStatus(vm: VaultViewModel, busy: Boolean, onSetupStorage: (() -> Unit)?) {
     val counts by vm.backupCounts.collectAsStateWithLifecycle()
     val ambiguousTransfers by vm.ambiguousBackupTransfers.collectAsStateWithLifecycle()
-    val speed by vm.backupThroughput.collectAsStateWithLifecycle()
     val activity by vm.backupActivity.collectAsStateWithLifecycle()
     val backup by vm.backupPrefs.collectAsStateWithLifecycle()
     val prefs by vm.prefs.collectAsStateWithLifecycle()
@@ -249,8 +238,10 @@ private fun BackupStatus(vm: VaultViewModel, transfers: List<BackupTransferItem>
         if (prefs?.wifiOnly != false) add("Wi-Fi")
         if (prefs?.chargingOnly == true) add("charging")
     }.joinToString(" and ")
-    val rateLimitedTransfer = transfers.firstOrNull { it.state == "FAILED" && it.error?.contains("wait", ignoreCase = true) == true }
-    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { vm.refreshBackupCooldown(auth.accountId) }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        vm.refreshMediaAccess()
+        vm.refreshBackupCooldown(auth.accountId)
+    }
     LaunchedEffect(cooldown.accountId, cooldownRaw, lifecycle) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (cooldownRaw != null && cooldownRaw != "unknown") {
@@ -265,75 +256,42 @@ private fun BackupStatus(vm: VaultViewModel, transfers: List<BackupTransferItem>
         }
     }
     val cooldownVisible = BackupPresentation.cooldownVisible(cooldown.accountId, auth.accountId, cooldownRaw, remainingMillis)
+    val checking = activity.startsWith("Discovering") || activity.startsWith("Discovery:")
+    val needsStorage = auth.step != AuthStep.READY || destination == null
+    val needsSync = !needsStorage && index == null
     val status = when {
+        needsStorage -> "Automatic backup is off"
+        needsSync -> "Sync your library to start"
         !enabled -> "Automatic backup is off"
-        backup.paused -> "Backup is paused"
-        cooldownVisible -> "Telegram requested a cooldown"
-        counts.failed > 0 -> "Some items need attention"
-        activity.contains("Discovering", ignoreCase = true) -> "Checking your library"
-        counts.uploading > 0 -> "Backing up your photos"
-        counts.pending > 0 -> if (waitConditions.isNotBlank()) "Waiting for $waitConditions or Android scheduling" else "Waiting for network or Android scheduling"
-        discovered > 0 && completed >= discovered -> "Backup complete"
-        activity.contains("Scan finished", ignoreCase = true) && discovered == 0 -> "No items need backup"
-        activity.contains("Scan finished", ignoreCase = true) -> "Backup is up to date"
-        activity.contains("No automatic backup scan yet", ignoreCase = true) -> "Ready when you are"
-        else -> activity
+        backup.paused -> "Paused"
+        cooldownVisible -> if (cooldownRaw == "unknown") "Waiting for Telegram"
+            else "Resuming in ${BackupCooldown.formatCountdown(remainingMillis ?: 0L)}"
+        !access.any -> "Photo access needed"
+        else -> BackupPresentation.libraryStatus(counts, activity, waitConditions, access.full(backup.videos))
     }
-    val activeTransfer = BackupPresentation.currentUpload(transfers)
-    val currentFile = activeTransfer?.let(BackupPresentation::currentFileLabel)
-        ?: activity.takeIf { it.startsWith("Backing up ") }
-    val currentFileProgress = activeTransfer?.let(BackupPresentation::currentFileProgress)
+    val action = if (enabled && backup.paused) BackupControlAction.RESUME else
+        BackupPresentation.controlAction(enabled, backup.paused, counts.pending, counts.uploading)
     BackupStatusSurface {
-        Text(status, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Medium)
-        if (cooldownVisible) {
-            HorizontalDivider()
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Icon(Icons.Default.HourglassTop, null, tint = MaterialTheme.colorScheme.primary)
-                Text("Telegram cooldown", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                Text(BackupCooldown.formatCountdown(remainingMillis ?: 0L), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-            }
-            Text(BackupCooldown.cardStatus(cooldownRaw, remainingMillis, backup.paused && enabled, rateLimitedTransfer?.direction?.lowercase())
-                ?: "Telegram temporarily limited uploads.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Text(BackupCooldown.automaticResumeText(cooldownRaw, remainingMillis, enabled, backup.paused && enabled),
-                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-        if (enabled) Text("Backed up", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        if (enabled) Text("$completed / $discovered items", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-        if (enabled && discovered > 0 && !activity.contains("Discovering", ignoreCase = true)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                LinearProgressIndicator(progress = { progress }, modifier = Modifier.weight(1f))
-                Text("${(progress * 100).toInt()}%", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-            }
-        } else if (enabled && counts.uploading > 0) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                LinearProgressIndicator(modifier = Modifier.weight(1f))
+        val context = LocalContext.current
+        BackupControls(vm, auth, destination, busy, enabled, onSetupStorage)
+        Text(status, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (checking && enabled && !needsSync && !backup.paused && !cooldownVisible && access.any && counts.failed == 0) LinearProgressIndicator(Modifier.fillMaxWidth())
+        else LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text(counts.lastSuccess?.let { "Last backup  \u00b7  ${date(it)}" } ?: "No backups yet",
+                Modifier.weight(1f), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            when {
+                needsStorage && onSetupStorage != null -> TextButton(onClick = onSetupStorage, enabled = !busy) { Text("Set up") }
+                needsSync -> TextButton(onClick = vm::rebuild, enabled = !busy) { Text("Sync library") }
+                enabled && !access.any -> TextButton(onClick = {
+                    context.startActivity(android.content.Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        android.net.Uri.fromParts("package", context.packageName, null)))
+                }) { Text("Allow access") }
+                enabled && status == "Backup interrupted" -> TextButton(onClick = vm::backupNow, enabled = !busy) { Text("Try again") }
+                else -> BackupPauseResumeControl(action, enabled = !busy) { vm.pauseBackup(BackupPresentation.pausedAfter(it)) }
             }
         }
-        if (activeTransfer != null) {
-            if (currentFileProgress != null) {
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text("Current file", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    LinearProgressIndicator(progress = { currentFileProgress }, modifier = Modifier.weight(1f))
-                    Text("${(currentFileProgress * 100).toInt()}%", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-            }
-        }
-        if (enabled && counts.uploading > 0) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("Transfer rate: ${speed.filesPerMinute} files/min", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                BackupPresentation.etaLabel(counts.pending + counts.uploading, speed.filesPerMinute)?.let { eta ->
-                    Text("ETA: $eta", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-            }
-        }
-        Text(currentFile ?: if (counts.pending > 0) "Waiting for network, constraints, or Android scheduling" else "No file is uploading",
-            maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
-        if (enabled) Text(destination?.title.orEmpty(), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        if (enabled && !access.full(backup.videos)) Text("Counts cover only media Android lets TeleVault access.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        if (index == null) Text("Choose storage and finish recovery before enabling backup.", style = MaterialTheme.typography.bodySmall)
-        Text(counts.lastSuccess?.let { "Last backed up ${date(it)}" } ?: "No successful backup yet", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        if (rateLimitedTransfer != null && !cooldownVisible) Text("${rateLimitedTransfer.error} Review the affected transfer before retrying.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        if (counts.failed > 0 && enabled && !backup.paused) TextButton(onClick = vm::retryBackups) { Text("Reconcile failed items") }
+        if (counts.failed > 0 && enabled && !backup.paused) TextButton(onClick = vm::retryBackups, enabled = !busy) { Text("Retry failed uploads") }
         if (enabled && !backup.paused) ambiguousTransfers.forEach { transfer ->
             Text("Unconfirmed upload: ${transfer.name}. Telegram may already have accepted it.",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
@@ -341,8 +299,6 @@ private fun BackupStatus(vm: VaultViewModel, transfers: List<BackupTransferItem>
                 Text("Retry after checking Telegram")
             }
         }
-        HorizontalDivider()
-        BackupControls(vm, auth, destination, busy, backup, enabled, counts.pending, counts.uploading)
     }
     confirmAbsentTransfer?.let { transfer ->
         AlertDialog(

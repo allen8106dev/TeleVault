@@ -29,9 +29,29 @@ import javax.inject.Inject
 @OptIn(ExperimentalCoroutinesApi::class)
 @HiltViewModel
 class VaultViewModel @Inject constructor(val repository: VaultRepository, private val preferences: VaultPreferences, private val media: DeviceMediaRepository,
+    private val recovery: com.allen.televault.data.repository.LibraryRecovery,
     private val backup: BackupRepository, private val collections: CollectionsRepository, private val savedStateHandle: SavedStateHandle,
     private val telegramApiCredentials: TelegramApiCredentialsStore, private val peopleRepository: PeopleRepository, private val peopleAutomation: com.allen.televault.data.people.PeopleAutomation) : ViewModel() {
     private val selectedStorage = com.allen.televault.core.common.storageScope(repository.provider.auth, repository.destination)
+    val libraryCopies = selectedStorage.flatMapLatest { (account, chat) ->
+        recovery.copies(account, chat).onStart { emit(emptyList()) }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val dailyLibrary = selectedStorage.flatMapLatest { (account, chat) ->
+        recovery.automatic(account, chat).onStart { emit(false) }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
+
+    fun stopLibraryCopies(account: Long, chat: Long) = action { recovery.disable(account, chat) }
+
+    fun saveLibrary(account: Long, chat: Long, password: CharArray, daily: Boolean) =
+        action("Library copy queued. Check Backup for verified completion.") {
+            recovery.save(account, chat, password, devicePhotos.value, daily)
+        }
+
+    fun restoreLibrary(file: CloudFileEntity, password: CharArray) = action {
+        message.value = recovery.restore(file, password, devicePhotos.value)
+    }
+
     val people = selectedStorage.flatMapLatest { (account, chat) -> peopleRepository.observe(account, chat).onStart { emit(PeopleSnapshot(account, chat)) } }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), PeopleSnapshot())
     val peopleProgress = peopleRepository.progress.asStateFlow()
@@ -313,6 +333,12 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
             finally { busy.value = false }
         }
     }
+    suspend fun shouldAskForNotifications(): Boolean {
+        if (preferences.notificationPromptShown()) return false
+        preferences.markNotificationPromptShown()
+        return true
+    }
+    fun browseWithoutSetup() = action { preferences.completeOnboarding(setup = false) }
     fun completeOnboarding() = action { preferences.completeOnboarding() }
     fun completeSetup(onComplete: () -> Unit = {}) = action { preferences.completeSetup(); onComplete() }
     fun connect() { repository.provider.start() }
@@ -321,7 +347,7 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
             try {
                 telegramApiCredentials.save(apiId, apiHash)
                 repository.provider.start()
-                message.value = "Telegram API credentials saved securely on this device."
+                message.value = "Connecting to Telegram..."
             } catch (_: Exception) {
                 message.value = "Could not save these credentials. Check the API ID and 32-character hash and try again."
             }
@@ -330,24 +356,41 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
     fun authenticate(value: String) = action { repository.provider.submit(value) }
     fun cancelLogin() = action { repository.provider.cancelLogin() }
     fun logout() = action("Signed out. Your cloud files remain in Telegram.") { repository.logout() }
-    private suspend fun discoverForRecovery() {
-        candidates.value = repository.provider.discoverDestinations()
-        if (candidates.value.isEmpty()) message.value = "No eligible TeleVault storage was found in your main or archived chats. No new channel was created. Enter its channel ID if known, or create storage only if this is a new vault."
-        else message.value = "Found ${candidates.value.size} verified TeleVault storage destination${if (candidates.value.size == 1) "" else "s"}. Select the one you used before to restore its files."
+    private suspend fun discoverForRecovery(query: String = "", showEmpty: Boolean = false) {
+        val account = auth.value.accountId
+        val name = query.trim()
+        val reference = name.toLongOrNull()?.takeIf { it < 0L }
+        val matches = when {
+            name.isEmpty() -> repository.provider.discoverDestinations()
+            // Still accept an exact saved reference without requiring an ID in the UI.
+            reference != null -> listOf(repository.provider.verifyDestination(reference))
+            else -> repository.provider.searchDestinations(name)
+        }
+        if (account != auth.value.accountId) return
+        candidates.value = matches
+        if (showEmpty && matches.isEmpty()) message.value = "No private storage found. Try another name."
     }
-    fun discover() = action { discoverForRecovery() }
+    fun searchStorage(name: String) = action { discoverForRecovery(name, showEmpty = true) }
     fun select(id: Long) = action {
         repository.selectDestination(id)
         candidates.value = emptyList()
         try {
             repository.rebuildIndex(id)
-            message.value = "Storage connected and cloud index rebuilt from Telegram."
+            message.value = "Storage connected. Your library is ready."
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (error: Exception) {
-            message.value = "Storage connected, but recovery did not finish: ${VaultRepository.friendlyError(error)} Your existing local index was preserved; retry Rebuild cloud index when Telegram is available."
+            message.value = "Storage connected. Sync your library again when Telegram is available."
         }
     }
-    fun createDestination() = action("Your private TeleVault channel is ready.") { repository.createDestination() }
+    fun createDestination(name: String = "") = action {
+        repository.createDestination(name)
+        candidates.value = emptyList()
+        try {
+            repository.rebuildIndex()
+            message.value = "Your storage is ready."
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: Exception) { message.value = "Storage created. Sync your library to finish setup." }
+    }
     fun upload(uris: List<Uri>) { if (uris.isNotEmpty()) action {
         val count = repository.queueUpload(uris)
         message.value = if (count == 0) "These files are already queued or uploaded." else "$count ${if (count == 1) "file" else "files"} queued. Progress is shown in Files and Backup."
@@ -428,16 +471,16 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
         var completed = 0
         try { for (file in files) { repository.moveFile(file, folderId); completed++ }; message.value = "Moved $completed files." }
         catch (cancelled: CancellationException) { throw cancelled }
-        catch (_: Exception) { message.value = "Moved $completed of ${files.size} files. The operation stopped; rebuild the cloud index before retrying unconfirmed moves." }
+        catch (_: Exception) { message.value = "Moved $completed of ${files.size} files. The operation stopped; sync your library before retrying unconfirmed moves." }
     }
     fun deleteFiles(files: List<CloudFileEntity>) = action {
         require(files.isNotEmpty() && files.size <= 50) { "Choose up to 50 files at a time." }
         var completed = 0
         try { for (file in files) { repository.delete(file); completed++ }; message.value = "Deleted $completed cloud files. Device originals were kept." }
         catch (cancelled: CancellationException) { throw cancelled }
-        catch (_: Exception) { message.value = "Deleted $completed of ${files.size} cloud files. The operation stopped; rebuild the index before retrying unconfirmed deletions. Device originals were kept." }
+        catch (_: Exception) { message.value = "Deleted $completed of ${files.size} cloud files. The operation stopped; sync your library before retrying unconfirmed deletions. Device originals were kept." }
     }
-    fun rebuild() = action("Cloud index rebuilt from verified message metadata.") { repository.rebuildIndex() }
+    fun rebuild() = action("Library synced.") { repository.rebuildIndex() }
     fun export(file: CloudFileEntity, uri: Uri) = action("Verified copy saved to your chosen location.") { repository.export(file, uri) }
     suspend fun prepareShareUri(file: CloudFileEntity): Uri = repository.prepareShareUri(file)
     fun open(file: CloudFileEntity) = action { repository.open(file) }
@@ -458,6 +501,10 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
     fun releaseTelegramMediaCache() = action("Telegram cache check finished.") {
         repository.releaseTelegramMediaCache()
     }
+    fun refreshMediaAccess() {
+        mediaAccess.value = media.access()
+    }
+
     fun loadDevicePhotos() {
         // Activity resume and the permission callback can arrive together. Keep one MediaStore
         // cursor traversal alive instead of launching duplicate scans of the same library.
@@ -649,7 +696,9 @@ class VaultViewModel @Inject constructor(val repository: VaultRepository, privat
     /** Revalidates identity, bytes, account, destination, Telegram message, and upload state. */
     suspend fun prepareFreeUpDeletion(): List<String> {
         val state = freeSpace.value
-        val selected = state.eligible.filter { it.photo.uri in state.selectedUris }.take(100)
+        // targetSdk 37 supports up to 2,000 URIs per MediaStore delete request.
+        // Keep the remainder selected so the UI can continue with another consent batch.
+        val selected = state.eligible.filter { it.photo.uri in state.selectedUris }.take(2_000)
         check(selected.isNotEmpty()) { "Select verified items to review." }
         val safe = mutableListOf<FreeSpaceItem>()
         var skipped = 0

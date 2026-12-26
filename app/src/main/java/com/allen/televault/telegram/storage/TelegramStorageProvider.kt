@@ -52,7 +52,10 @@ class TelegramStorageProvider @Inject constructor(private val client: TdJsonClie
         return response.optLong("size", 0L).coerceAtLeast(0L)
     }
 
-    override suspend fun discoverDestinations(): List<Destination> {
+    override suspend fun discoverDestinations(): List<Destination> = searchDestinations("TeleVault")
+
+    override suspend fun searchDestinations(name: String): List<Destination> {
+        require(name.isNotBlank() && name.length <= 100)
         currentAccountId()
         val ids = LoadedChatDiscovery.find(
             loadPage = { list ->
@@ -72,7 +75,7 @@ class TelegramStorageProvider @Inject constructor(private val client: TdJsonClie
                 // Unlike searchChatsOnServer, this only searches chats now known after the
                 // main/archive lists have been loaded. TDLib returns matching chat IDs,
                 // avoiding assumptions about update ordering or list membership.
-                val chats = client.request(td("searchChats", "query" to "TeleVault", "type_filter" to null, "limit" to 100))
+                val chats = client.request(td("searchChats", "query" to name, "type_filter" to null, "limit" to 100))
                     .getJSONArray("chat_ids")
                 buildList { for (index in 0 until chats.length()) add(chats.getLong(index)) }
             },
@@ -101,9 +104,12 @@ class TelegramStorageProvider @Inject constructor(private val client: TdJsonClie
         return Destination(chatId, chat.getString("title"))
     }
 
-    override suspend fun createDestination(): Destination {
+    override suspend fun createDestination(): Destination = createNamedDestination("TeleVault")
+
+    override suspend fun createNamedDestination(title: String): Destination {
+        require(title.length in 1..100 && title.none(Char::isISOControl))
         currentAccountId()
-        val chat = client.request(td("createNewSupergroupChat", "title" to "TeleVault", "is_forum" to false,
+        val chat = client.request(td("createNewSupergroupChat", "title" to title, "is_forum" to false,
             "is_channel" to true, "description" to "Personal TeleVault storage. Keep this channel private and do not add members. Files use versioned TeleVault metadata captions.",
             "message_auto_delete_time" to 0, "for_import" to false))
         return verifyDestination(chat.getLong("id"))
@@ -165,7 +171,7 @@ class TelegramStorageProvider @Inject constructor(private val client: TdJsonClie
             }
             // Durable chat/message reference is checked after TDLib acknowledges server acceptance.
             val remote = client.request(td("getMessage", "chat_id" to chatId, "message_id" to confirmed.getLong("id")))
-            return requireNotNull(map(remote)) { "Telegram accepted the message but file metadata could not be verified. Rebuild your index before retrying." }
+            return requireNotNull(map(remote)) { "Telegram accepted the message but file metadata could not be verified. Sync your library before retrying." }
                 .also { require(it.id == metadata.id && it.sha256 == metadata.sha256) { "Cloud metadata verification failed." } }
         } catch (cancelled: CancellationException) {
             // Android can cancel a worker without user intent. Never delete a cloud message
@@ -220,7 +226,7 @@ class TelegramStorageProvider @Inject constructor(private val client: TdJsonClie
         verifyDestination(file.chatId)
         val message = client.request(td("getMessage", "chat_id" to file.chatId, "message_id" to file.messageId))
         val current = requireNotNull(map(message)) { "The stored document no longer has valid TeleVault metadata." }
-        require(current.id == file.id && current.sha256 == file.sha256) { "Cloud document metadata changed. Rebuild your index." }
+        require(current.id == file.id && current.sha256 == file.sha256) { "Cloud document metadata changed. Sync your library." }
         val fileId = current.telegramFileId
         client.trackedFiles.add(fileId)
         var complete = false
@@ -267,10 +273,10 @@ class TelegramStorageProvider @Inject constructor(private val client: TdJsonClie
             "reply_markup" to null, "caption" to td("formattedText", "text" to replacement, "entities" to org.json.JSONArray()),
             "show_caption_above_media" to false))
         val updated = TelegramMessageMapper.decode(result, file.accountId)
-            ?: error("Telegram changed the caption, but the updated metadata could not be verified. Rebuild your cloud index.")
+            ?: error("Telegram changed the caption, but the updated metadata could not be verified. Sync your library.")
         CloudMetadataEdits.requireSameContent(metadata, updated)
         require(updated.name == targetName && updated.folder == targetFolder) {
-            "Telegram returned different file metadata. Rebuild your cloud index before organizing this file."
+            "Telegram returned different file metadata. Sync your library before organizing this file."
         }
         return updated.copy(localPath = file.localPath, folderId = file.folderId)
     }
@@ -280,7 +286,7 @@ class TelegramStorageProvider @Inject constructor(private val client: TdJsonClie
         verifyDestination(file.chatId)
         val message = client.request(td("getMessage", "chat_id" to file.chatId, "message_id" to file.messageId))
         val current = requireNotNull(map(message)) { "The stored document no longer has valid TeleVault metadata." }
-        require(current.id == file.id && current.sha256 == file.sha256) { "Cloud document metadata changed. Rebuild your index." }
+        require(current.id == file.id && current.sha256 == file.sha256) { "Cloud document metadata changed. Sync your library." }
         val doc = document(message)?.optJSONObject("document") ?: return null
         val tiny = doc.optJSONObject("thumbnail")?.optJSONObject("file")
         val thumbId = tiny?.optInt("id", 0) ?: 0
@@ -345,7 +351,7 @@ class TelegramStorageProvider @Inject constructor(private val client: TdJsonClie
         require(currentAccountId() == file.accountId)
         verifyDestination(file.chatId)
         val existing = client.request(td("getMessage", "chat_id" to file.chatId, "message_id" to file.messageId))
-        CloudMetadataEdits.requireSameContent(file, requireNotNull(map(existing)) { "The cloud record changed. Rebuild the index before deleting." })
+        CloudMetadataEdits.requireSameContent(file, requireNotNull(map(existing)) { "The cloud record changed. Sync your library before deleting." })
         client.request(td("deleteMessages", "chat_id" to file.chatId, "message_ids" to JSONArray().put(file.messageId), "revoke" to true))
     }
 

@@ -27,6 +27,24 @@ data class BackupTransferItem(
 
 /** Pure presentation rules shared by the Backup screen and regression tests. */
 object BackupPresentation {
+    /** Only a finished scan and verified completion of every discovered item can report success. */
+    internal fun libraryStatus(
+        counts: com.allen.televault.data.local.BackupCounts,
+        activity: String, waitConditions: String, fullAccess: Boolean,
+    ): String = when {
+        counts.failed > 0 -> if (counts.failed == 1) "1 item needs attention" else "${counts.failed} items need attention"
+        activity.startsWith("Discovering") || activity.startsWith("Discovery:") -> "Checking photos"
+        counts.uploading > 0 -> "Backing up ${counts.completed.coerceIn(0, counts.eligible.coerceAtLeast(0))} of ${counts.eligible}"
+        counts.pending > 0 -> if (waitConditions.isBlank()) "Waiting to upload" else "Waiting for $waitConditions"
+        activity.startsWith("Scan finished") && counts.eligible == 0 -> "No new photos"
+        activity.startsWith("Scan finished") && counts.completed == counts.eligible ->
+            if (fullAccess) "Up to date" else "Selected media up to date"
+        activity.startsWith("No automatic backup scan") || activity.startsWith("No backup scan") -> "Ready to back up"
+        activity.startsWith("Waiting for") -> "Waiting to continue"
+        activity.startsWith("Backing up") -> "Finishing backup"
+        else -> "Backup interrupted"
+    }
+
     fun configuredForCurrentStorage(backup: BackupPreferences, account: Long, chat: Long?): Boolean =
         account != 0L && chat != null && backup.account == account && backup.chat == chat
 

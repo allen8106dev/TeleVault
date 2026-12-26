@@ -56,7 +56,7 @@ internal class CloudFolderRepository(
         val path = folderId?.let { folderPath(account, chat.id, it) }.orEmpty()
         val updated = updateCloudFolder(file, path)
         check(updated.id == file.id && updated.messageId == file.messageId && updated.sha256 == file.sha256 && updated.folder == path) {
-            "Telegram did not confirm the folder metadata update. Rebuild your cloud index before retrying."
+            "Telegram did not confirm the folder metadata update. Sync your library before retrying."
         }
         dao.assignFolder(file.key, targetFolder?.id, path)
     }
@@ -69,7 +69,7 @@ internal class CloudFolderRepository(
         com.allen.televault.domain.model.CloudMetadataEdits.caption(file.model(), name)
         val updated = updateCloudFolder(file, file.folder, name)
         com.allen.televault.domain.model.CloudMetadataEdits.requireSameContent(file.model(), updated)
-        check(updated.name == name) { "Rename could not be confirmed. Rebuild the cloud index." }
+        check(updated.name == name) { "Rename could not be confirmed. Sync your library." }
         dao.renameCloudFile(account, chat.id, file.key, file.id, name)
     }
 
@@ -128,7 +128,7 @@ internal class CloudFolderRepository(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
-            throw IllegalStateException("Folder rename is incomplete. Its recovery marker is saved; rebuild the cloud index when Telegram is available to finish it safely.", error)
+            throw IllegalStateException("Folder rename is incomplete. Sync your library when Telegram is available to finish it safely.", error)
         }
     }
 

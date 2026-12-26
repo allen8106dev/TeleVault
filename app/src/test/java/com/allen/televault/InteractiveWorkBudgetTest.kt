@@ -10,6 +10,27 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class InteractiveWorkBudgetTest {
+    @Test fun transientPreviewCanBeCancelledBeforeMediaStoreWorkStarts() = runBlocking {
+        val budget = InteractiveWorkBudget()
+        val owner = Any()
+        budget.scrolling(owner, true)
+        var started = false
+        val transient = async(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            budget.beforePreviewDecode()
+            started = true
+        }
+        transient.cancel()
+        transient.join()
+        assertFalse(started)
+        // A long slow scroll must still populate tiles that stay visible.
+        withTimeout(1000) { budget.beforePreviewDecode() }
+        budget.scrolling(owner, false)
+        val settled = async(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            budget.beforePreviewDecode()
+        }
+        assertTrue(settled.isCompleted)
+    }
+
     @Test fun workWaitsUntilBothScrollingAndPageMotionFinish() = runBlocking {
         val budget = InteractiveWorkBudget()
         val scroll = Any()

@@ -1,6 +1,5 @@
 package com.allen.televault.core.navigation
 
-import com.allen.televault.core.common.pageEntrance
 import androidx.compose.animation.core.tween
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -63,7 +62,7 @@ import kotlin.math.roundToInt
 private data class DrawerTab(val route: String, val label: String, val icon: ImageVector)
 private val drawerTabs = listOf(
     DrawerTab("photos", "Photos", Icons.Default.PhotoLibrary),
-    DrawerTab("files", "Files", Icons.Default.Folder),
+    DrawerTab("files", "Drive", Icons.Default.Folder),
     DrawerTab("backup", "Backup", Icons.Default.Backup),
     DrawerTab("settings", "Settings", Icons.Default.Settings),
 )
@@ -71,7 +70,29 @@ private val drawerTabs = listOf(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun TeleVaultApp(vm: VaultViewModel, prefs: Preferences) {
-    if (!prefs.onboarded) { Onboarding(vm::completeOnboarding); return }
+    if (prefs.onboarded) {
+        VaultNavigation(vm, prefs)
+    } else {
+        Onboarding(onFinish = { vm.completeOnboarding() }, onSkip = { vm.browseWithoutSetup() })
+    }
+}
+
+@Composable
+private fun TransferNotificationPermission(vm: VaultViewModel) {
+    val context = LocalContext.current
+    val notifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    LaunchedEffect(vm) {
+        if (android.os.Build.VERSION.SDK_INT >= 33 &&
+            context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED &&
+            vm.shouldAskForNotifications()) {
+            notifications.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun VaultNavigation(vm: VaultViewModel, prefs: Preferences) {
     val nav = rememberNavController()
     var setupPresented by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(prefs.setupPending) {
@@ -98,6 +119,7 @@ fun TeleVaultApp(vm: VaultViewModel, prefs: Preferences) {
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+    if (auth.step == AuthStep.READY && route != "backup") TransferNotificationPermission(vm)
     var openingDocument by remember(auth.accountId, destination?.id) { mutableStateOf<CloudFileEntity?>(null) }
     var documentJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     DisposableEffect(auth.accountId, destination?.id) { onDispose { documentJob?.cancel() } }
@@ -142,7 +164,12 @@ fun TeleVaultApp(vm: VaultViewModel, prefs: Preferences) {
     }
     val documents = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { vm.upload(it) }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(50)) { vm.upload(it) }
-    LaunchedEffect(message) { message?.let { snackbar.showSnackbar(it, duration = SnackbarDuration.Short); vm.message.value = null } }
+    LaunchedEffect(message) {
+        val text = message ?: return@LaunchedEffect
+        snackbar.currentSnackbarData?.dismiss()
+        snackbar.showSnackbar(text, duration = if (text.length > 85) SnackbarDuration.Long else SnackbarDuration.Short)
+        vm.message.compareAndSet(text, null)
+    }
     BackHandler(enabled = drawerState.isOpen) { scope.launch { drawerState.close() } }
     ModalNavigationDrawer(
         drawerState = drawerState,
@@ -169,10 +196,11 @@ fun TeleVaultApp(vm: VaultViewModel, prefs: Preferences) {
                 Box(Modifier.fillMaxSize()) {
                     SnackbarHost(
                         hostState = snackbar,
-                        modifier = Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 72.dp),
+                        modifier = Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 64.dp, start = 12.dp, end = 12.dp).widthIn(max = 520.dp),
                         snackbar = { data ->
                             var dragX by remember(data) { mutableFloatStateOf(0f) }
                             Snackbar(
+                                shape = RoundedCornerShape(18.dp),
                                 modifier = Modifier
                                     .offset { IntOffset(dragX.roundToInt(), 0) }
                                     .pointerInput(data) {
@@ -198,7 +226,7 @@ fun TeleVaultApp(vm: VaultViewModel, prefs: Preferences) {
             },
             topBar = {
                 TopAppBar(
-                    title = { Text("TeleVault", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold) },
+                    title = { Text(drawerTabs.firstOrNull { it.route == route }?.label ?: "TeleVault", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold) },
                     navigationIcon = { IconButton(onClick = { scope.launch { drawerState.open() } }, modifier = Modifier.testTag("hamburger_button")) { Icon(Icons.Default.Menu, contentDescription = "Open navigation drawer") } },
                     actions = { AccountProfileButton(accountInfo = accountInfo, onClick = { showAccountPanel = true }, modifier = Modifier.padding(end = 8.dp)) }
                 )
@@ -208,8 +236,8 @@ fun TeleVaultApp(vm: VaultViewModel, prefs: Preferences) {
             },
         ) { insets ->
             Column(Modifier.fillMaxSize().padding(insets).imePadding()) {
-                if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-                NavHost(nav, startDestination = "photos", modifier = Modifier.weight(1f).pageEntrance(route),
+                Box(Modifier.fillMaxWidth().height(4.dp)) { if (busy && route != "backup") LinearProgressIndicator(Modifier.fillMaxWidth()) }
+                NavHost(nav, startDestination = "photos", modifier = Modifier.weight(1f),
                     enterTransition = { fadeIn(tween(160)) },
                     exitTransition = { fadeOut(tween(90)) },
                     popEnterTransition = { fadeIn(tween(160)) },
@@ -282,7 +310,7 @@ private fun CloudFileOverlays(vm: VaultViewModel, account: Long, chat: Long?, de
             AlertDialog(onDismissRequest = onCloseDetails, icon = { Icon(fileIcon(current.mimeType), null) }, title = { Text(current.name, maxLines = 3, overflow = TextOverflow.Ellipsis) }, text = { Column(Modifier.verticalScroll(com.allen.televault.core.common.rememberTrackedScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text("${humanSize(current.size)} \u00b7 ${current.mimeType}")
                 Text("Stored ${date(current.uploadedAt)}", style = MaterialTheme.typography.bodySmall)
-                Text(if (current.folder.isBlank()) "My Drive" else current.folder, style = MaterialTheme.typography.bodySmall)
+                Text(if (current.folder.isBlank()) "Drive" else current.folder, style = MaterialTheme.typography.bodySmall)
                 Button(onClick = { vm.download(current) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Icon(Icons.Default.Download, null); Spacer(Modifier.width(8.dp)); Text("Download") }
                 if (current.localPath != null) OutlinedButton(onClick = { vm.open(current) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Icon(Icons.AutoMirrored.Filled.OpenInNew, null); Spacer(Modifier.width(8.dp)); Text("Open") }
                 if (current.localPath != null) OutlinedButton(onClick = { onExport(current) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Save a copy\u2026") }
@@ -298,31 +326,27 @@ private fun CloudFileOverlays(vm: VaultViewModel, account: Long, chat: Long?, de
 }
 
 @Composable
-private fun Onboarding(onFinish: () -> Unit) {
-    var page by rememberSaveable { mutableIntStateOf(0) }
-    val titles = listOf("Your files.\nYour cloud.", "Powered by your\nTelegram account.", "Back up\nwhat matters.", "Stay in control.")
-    val descriptions = listOf("A considered home for your photos, videos, and documents. Familiar to browse. Simple to keep.",
-        "Connect your own account and choose a dedicated private channel for your original files.",
-        "Choose photos and documents to back up, track each transfer, and recover your library on another device. Automatic backup is optional and can be enabled in Backup.",
-        "TeleVault is independent and not affiliated with Telegram. Cloud storage follows Telegram's terms and limits. It is not end-to-end encrypted. Keep another backup of important memories.")
-    val icons = listOf(Icons.Default.CloudQueue, Icons.Default.AccountCircle, Icons.Default.Backup, Icons.Default.VerifiedUser)
+private fun Onboarding(onFinish: () -> Unit, onSkip: () -> Unit) {
     Surface(Modifier.fillMaxSize()) {
-        Column(Modifier.safeDrawingPadding().padding(28.dp), verticalArrangement = Arrangement.SpaceBetween) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                Text("TELEVAULT", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
-                TextButton(onClick = onFinish) { Text("Skip") }
+        Column(Modifier.safeDrawingPadding().verticalScroll(rememberScrollState()).padding(28.dp),
+            verticalArrangement = Arrangement.spacedBy(22.dp)) {
+            Spacer(Modifier.height(28.dp))
+            Surface(color = MaterialTheme.colorScheme.primaryContainer, shape = RoundedCornerShape(24.dp)) {
+                Icon(Icons.Default.CloudQueue, null, Modifier.padding(20.dp).size(44.dp))
             }
-            AnimatedContent(targetState = page, label = "Onboarding") { index ->
-                Column(verticalArrangement = Arrangement.spacedBy(24.dp)) {
-                    Surface(color = MaterialTheme.colorScheme.primaryContainer, shape = RoundedCornerShape(24.dp)) { Icon(icons[index], null, Modifier.padding(30.dp).size(72.dp), tint = MaterialTheme.colorScheme.primary) }
-                    Text(titles[index], style = MaterialTheme.typography.displaySmall, fontWeight = FontWeight.Bold)
-                    Text(descriptions[index], style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
+            Text("TeleVault", style = MaterialTheme.typography.displaySmall, fontWeight = FontWeight.Bold)
+            Text("Keep your photos and files together in a private Telegram channel.",
+                style = MaterialTheme.typography.titleLarge)
+            Text("You choose what to back up. Automatic backup starts only when you turn it on.",
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Button(onClick = onFinish, modifier = Modifier.fillMaxWidth().heightIn(min = 54.dp)) {
+                Text("Get started")
+                Spacer(Modifier.width(10.dp))
+                Icon(Icons.AutoMirrored.Filled.ArrowForward, null)
             }
-            Column(verticalArrangement = Arrangement.spacedBy(24.dp)) {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { repeat(4) { index -> Box(Modifier.size(if (index == page) 28.dp else 8.dp, 5.dp).clip(RoundedCornerShape(3.dp)).background(if (index == page) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant)) } }
-                Button(onClick = { if (page < 3) page++ else onFinish() }, modifier = Modifier.fillMaxWidth().height(54.dp)) { Text(if (page == 3) "Get Started" else "Continue"); Spacer(Modifier.width(12.dp)); Icon(Icons.AutoMirrored.Filled.ArrowForward, null) }
-            }
+            TextButton(onClick = onSkip, modifier = Modifier.align(Alignment.CenterHorizontally)) { Text("Skip") }
+            Text("TeleVault is independent of Telegram. Telegram limits apply. Cloud files are not end-to-end encrypted. Keep a second copy of important files.",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }

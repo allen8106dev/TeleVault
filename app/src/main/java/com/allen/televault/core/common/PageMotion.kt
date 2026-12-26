@@ -8,29 +8,31 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.unit.dp
 
 /** Animate only the entering layer: never retain a second gallery or restart its effects. */
 @Composable
 internal fun Modifier.pageEntrance(page: Any?): Modifier {
     val progress = remember { Animatable(1f) }
+    // NavHost already fades a newly mounted destination. Only animate in-place changes.
+    val initial = remember { androidx.compose.runtime.mutableStateOf(true) }
     val owner = remember { Any() }
-    val distance = with(LocalDensity.current) { 12.dp.toPx() }
     DisposableEffect(owner) {
         onDispose { InteractiveWorkBudget.shared.scrolling(owner, false) }
     }
     LaunchedEffect(page) {
+        if (initial.value) {
+            initial.value = false
+            return@LaunchedEffect
+        }
         InteractiveWorkBudget.shared.scrolling(owner, true)
         try {
             progress.snapTo(0f)
-            progress.animateTo(1f, tween(180))
+            progress.animateTo(1f, tween(155))
         } finally {
             InteractiveWorkBudget.shared.scrolling(owner, false)
         }
     }
     return graphicsLayer {
-        alpha = .8f + .2f * progress.value
-        translationY = distance * (1f - progress.value)
+        alpha = .48f + .52f * progress.value
     }
 }

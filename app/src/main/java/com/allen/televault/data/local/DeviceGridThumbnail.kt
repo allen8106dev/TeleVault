@@ -35,6 +35,7 @@ internal data class DeviceGridThumbnail(val photo: DevicePhoto) {
 
         @RequiresApi(Build.VERSION_CODES.Q)
         override fun create(data: DeviceGridThumbnail, options: Options, imageLoader: ImageLoader): Fetcher = Fetcher {
+            com.allen.televault.core.common.InteractiveWorkBudget.shared.beforePreviewDecode()
             decodes.withPermit {
                 withContext(Dispatchers.IO) {
                     val width = (options.size.width as? Dimension.Pixels)?.px ?: 256

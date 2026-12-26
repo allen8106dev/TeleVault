@@ -32,9 +32,13 @@ class VaultPreferences @Inject constructor(@param:ApplicationContext private val
         it[longPreferencesKey("backup_chat")] = value.chat
     } }
     suspend fun cacheLimit(mb: Int) { require(mb in setOf(64, 128)); store.edit { it[intPreferencesKey("cache_mb")] = mb } }
-    suspend fun completeOnboarding() { store.edit {
+    suspend fun notificationPromptShown(): Boolean = store.data.first()[booleanPreferencesKey("transfer_notifications_asked")] == true
+    suspend fun markNotificationPromptShown() {
+        store.edit { it[booleanPreferencesKey("transfer_notifications_asked")] = true }
+    }
+    suspend fun completeOnboarding(setup: Boolean = true) { store.edit {
         it[booleanPreferencesKey("onboarded")] = true
-        it[booleanPreferencesKey("setup_pending")] = true
+        it[booleanPreferencesKey("setup_pending")] = setup
     } }
     suspend fun completeSetup() { store.edit { it[booleanPreferencesKey("setup_pending")] = false } }
     suspend fun theme(value: String) { require(value in setOf("system", "light", "dark")); store.edit { it[stringPreferencesKey("theme")] = value } }

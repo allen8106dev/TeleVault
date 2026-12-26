@@ -1,5 +1,33 @@
 # TeleVault product and architecture
 
+## Build consistency and scrolling (2026-12-27)
+
+Build variants must use the same app sources. Keep code optimization enabled for release and the local `performance` variant; use `performance` for release-like device measurements. The debug variant remains debuggable and unoptimized. On the connected Xiaomi, the optimized in-place update measured 3 janky frames out of 257 (1.17%) across eight 95 ms Photos swipes, compared with 69/120 (57.50%) on the earlier debug build. This short device result applies to that device and run; it does not establish sustained performance on other devices. Required debug assembly, 360 unit tests, lint and Android-test APK assembly passed. The connected test APK was not installed or run.
+
+## Simpler setup and navigation (2026-12-26)
+
+The primary labels are Photos, Drive, Backup and Settings. Drive retains the existing files navigation route and storage model. Keep the Photos switcher stationary during tab changes. Show one backup status, verified progress and last success, with transfer details on demand. Preserve pause, resume, retry and explicit ambiguous-send confirmation. A completed count cannot override a failed scan.
+
+Offer a single welcome screen and allow browsing without setup. Ask for notification permission once after sign-in outside Backup. Keep codes and passwords out of saved state. Storage discovery supports title search and validates every candidate. Display channel names, never require a numeric reference, and request consent before creating or switching storage. Keep the existing single-destination and duplicate-creation safeguards.
+
+Verification for this UI pass included both debug APK builds and 360 passing unit tests. Lint reported 0 errors and 55 warnings. Device interactions and live Telegram flows remain unverified.
+
+## Encrypted library recovery (2026-12-26)
+
+Only explicit consent in Settings enables a library upload or daily schedule. Archive version 1 authenticates the account, storage channel and header with AES-256-GCM. A recovery passphrase derives a key with PBKDF2-HMAC-SHA256, a 16-byte salt and 600,000 iterations. Each copy has a fresh 12-byte nonce. Daily work uses a Keystore-wrapped derived key scoped to the same account and channel. No passphrase is persisted. No login credentials or session material enter the archive.
+
+Capture People samples and decisions, album references, folder paths and stars from Room. Promote device-only face references only with matching scoped upload and source-version evidence. Route ciphertext through the existing serialized transfer queue. Persist the schedule marker with its transfer and block subsequent daily sends until verified completion. Do not prune older versions automatically. Verify size and SHA-256 before opening a copy. Authenticate and validate it before transactional merge. Re-encrypt vectors with the local Keystore key. Never enable media backup or People analysis as a side effect of recovery.
+
+Connected Android test tasks must use the isolated application ID via `-PisolatedDeviceTests=true`. Pin the intended test target before execution. Ordinary builds retain the production ID.
+
+Debug app and Android-test APK assembly passed, as did 357 host tests. Debug lint reported 0 errors and 70 warnings. Live restore, daily execution and scroll timing remain unverified.
+
+## Browsing performance and interaction (2026-12-26)
+
+Keep native grid flings and immediate warm previews. Delay cold MediaStore requests briefly during interaction so offscreen cells can cancel before decoding. People and collection grids refresh cloud windows after scroll settles. Keep timeline reconciliation off the fling path and subscribe to month selection counts only during selection. Use a single transition on initial navigation and reserve in-page motion for subsequent changes.
+
+Keep one accessible switch action per preference row. Preserve explicit upload, permission, backup and deletion consent. Use the primary destination name in the app bar and keep Photos and Collections as local tabs.
+
 ## Selecting photos (2026-12-22)
 
 Selection keeps the Memories row in the grid and disables its open action. The initial long press selects the touched item. Range selection requires movement beyond Android's touch threshold. Only dragging into the edge zone can start automatic scrolling. A stationary pointer extends the range only when the grid actually scrolls.

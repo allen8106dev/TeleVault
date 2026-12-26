@@ -1,5 +1,37 @@
 # Implementation status
 
+## Optimized in-place update and scrolling (2026-12-27)
+
+Enabled R8 optimization for release builds, matching the existing local `performance` build. Both variants consume the same app sources; the debug variant remains debuggable and unoptimized. Installed the optimized APK over `com.allen.televault` on the Xiaomi M2101K7BI with `adb install -r`. Android kept the original `firstInstallTime`; version 2.4 (`versionCode` 15) is still installed and app data was not cleared.
+
+Matched eight 95 ms Photos swipes with 350 ms between gestures on the same phone. The prior debug run reported 69/120 janky frames (57.50%), 79.21 ms main-work p95 and 99.67 ms presentation-interval p95. The updated optimized run reported 3/257 janky frames (1.17%), 2.90 ms main-work p95 and 16.78 ms presentation-interval p95. `scripts/check_scroll.py` passed its p95 comparison. These brief measurements show the optimized build removed the observed regression on this run; they do not promise zero jank or verify other devices and long-session behavior.
+
+Passed `:app:assembleDebug :app:testDebugUnitTest :app:lintDebug :app:assembleDebugAndroidTest`: 360 unit tests, zero failures/errors/skips, and lint with 0 errors and 55 warnings. The Android-test APK was assembled but connected tests were not run. Full UI walkthrough, Telegram upload/recovery, daily backup and reinstall recovery still need real-use verification.
+
+## Simpler setup and navigation (2026-12-26)
+
+Simplified Backup, Drive, file actions, audio playback, welcome, Telegram sign-in and storage selection. Removed vertical movement during Photos tab changes. A saved private channel reference still works in the name search. New channel titles retain the TeleVault prefix. Creation and selection run a scoped sync. No Room schema changes or native rebuild are required.
+
+Manual testing remains open for permission prompts, phone and email verification, keyboard layouts, private-channel creation and discovery, media playback, transfer recovery and motion on a real device. No device installation or connected test was requested for this UI pass.
+
+Verification for this UI pass included both debug APK builds and 360 passing unit tests. Lint reported 0 errors and 55 warnings. Device interactions and live Telegram flows remain unverified.
+
+## Library recovery and device testing (2026-12-26)
+
+Implemented encrypted library snapshots and optional periodic scheduling. The copies are separate documents with versioned TeleVault captions, subject to normal Telegram storage constraints. Restore adds absent faces, album items, folder paths and stars and retains existing face assignments. It does not recover the prior login, local files, deleted originals or data that never reached a saved copy. Unchanged daily snapshots are skipped. An incomplete preceding copy blocks further automatic submissions. Test a real upload, daily worker restart, reinstall, lost device links, access revocation and recovery on an isolated installation before relying on the feature.
+
+An earlier unisolated connected test reached a phone that connected during execution. The probe skipped and the test runner removed the target package during cleanup. Pre-run installation state was not established. Gradle now blocks connected Android tests without the isolated build property. No fresh installation or recovery was performed on the phone afterward.
+
+Debug app and Android-test APK assembly passed, as did 357 host tests. Debug lint reported 0 errors and 70 warnings. Live restore, daily execution and scroll timing remain unverified.
+
+## Browsing and controls (2026-12-26)
+
+The UI changes cover the primary app bar, Photos tabs, Files filters, transfer cards, Settings and account controls, plus shared light and dark colors. Background preview requests wait 64 ms during interaction before entering the two-decoder queue. The new unit test covers short-lived request cancellation, continued loading during sustained interaction and immediate idle work.
+
+The optional `scripts/check_scroll.py` comparison checks main-thread work and available presentation intervals. Synthetic checks covered passing, regression, insufficient samples and mismatched gestures. The threshold is a review signal, not a guarantee of smooth frames.
+
+The device probe skipped on the connected phone without the isolated package. The emulator had an installation timeout and a System UI hang. No usable before/after frame results, visual walkthrough or live Telegram verification were obtained. Recheck cold and warm galleries, long flings, scrubber reversals and large font sizes on a responsive device.
+
 ## Selecting photos (2026-12-22)
 
 Selection keeps the Memories row in place and waits for a deliberate drag before extending the range or starting edge scrolling. The user requested deployment without a test run. On-device gesture behavior remains unverified.

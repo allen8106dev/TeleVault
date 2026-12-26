@@ -78,7 +78,7 @@ class TdJsonClient @Inject constructor(@param:ApplicationContext private val con
             }
             scope.launch { runCatching { request(td("getAuthorizationState")) }.onSuccess { authorization(it) }.onFailure { setupFailure() } }
         } catch (_: UnsatisfiedLinkError) {
-            mutableAuth.value = AuthState(AuthStep.SETUP_REQUIRED, "The official TDLib native library is not installed for this device. Build the pinned TDLib JSONJava interface and add libtdjsonjava.so under app/src/main/jniLibs/<ABI>/. See README.md.")
+            mutableAuth.value = AuthState(AuthStep.SETUP_REQUIRED, "This build cannot connect to Telegram on this device.")
         }
     }
 
@@ -210,7 +210,7 @@ class TdJsonClient @Inject constructor(@param:ApplicationContext private val con
             AuthStep.READY -> "Connected to Telegram"
             AuthStep.CLOSING -> "Closing your session"
             AuthStep.CLOSED -> "Session closed. Connect again when you are ready."
-            else -> "This account requires an authorization step not supported in Phase 1 ($type). Complete account setup in the official Telegram app, then reconnect."
+            else -> "Finish signing in through the official Telegram app, then reconnect."
         }
         mutableAuth.value = AuthState(step, detail)
         if (step == AuthStep.STARTING && initializing.compareAndSet(false, true)) scope.launch {
@@ -257,7 +257,7 @@ class TdJsonClient @Inject constructor(@param:ApplicationContext private val con
         }
     }
 
-    private fun setupFailure() { mutableAuth.value = AuthState(AuthStep.SETUP_REQUIRED, "TDLib initialization failed. Check the Telegram API credentials in Settings and the matching native build. Existing session data has been preserved.") }
+    private fun setupFailure() { mutableAuth.value = AuthState(AuthStep.SETUP_REQUIRED, "Could not connect to Telegram. Check your API ID and hash, then try again.") }
     suspend fun submit(value: String) {
         val request = when (auth.value.step) {
             AuthStep.PHONE -> { require(value.matches(Regex("\\+[1-9][0-9]{6,14}"))) { "Include the country code, beginning with +." }; td("setAuthenticationPhoneNumber", "phone_number" to value, "settings" to td("phoneNumberAuthenticationSettings")) }
